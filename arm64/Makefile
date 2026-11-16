@@ -143,11 +143,14 @@ ulix.elf: $(OBJS) ulix.ld
 # picks the functions listed in port.manifest.  The result is compiled unchanged.
 GENFILES = $(GENDIR)/ulix-decl.h $(GENDIR)/ulix-globals.c $(GENDIR)/ulix-functions.c $(GENDIR)/ulix-init.c
 
-$(GENFILES): ../ulix-book.nw ulix-arm64.nw
+$(GENFILES): ../ulix-book.nw ulix-arm64.nw Makefile
 	mkdir -p $(GENDIR)
 	for r in ulix-decl.h ulix-globals.c ulix-functions.c ulix-init.c; do \
 	  notangle -L -R$$r ../ulix-book.nw ulix-arm64.nw 2>/dev/null | sed 's/^#line .*//' > $(GENDIR)/$$r; \
 	done
+	# the book's table of descriptors has 16 entries per process (MAX_PFD, x86 untouched): the port has 64 (ARM64-PORT.md, descriptors)
+	sed -i.bak 's|^#define MAX_PFD 16 .*|#define MAX_PFD 64   // (the book has 16; changed for the ARM64 port by the Makefile)|' $(GENDIR)/ulix-decl.h && rm $(GENDIR)/ulix-decl.h.bak
+	grep -q '^#define MAX_PFD 64' $(GENDIR)/ulix-decl.h
 
 $(GENDIR)/ulix-port.c $(GENDIR)/ulix-api.h: $(GENFILES) port.manifest tools/port.py Makefile
 	python3 tools/port.py $(GENDIR) port.manifest $(GENDIR)/ulix-port.c

@@ -405,7 +405,7 @@ static void unmap_range (u64 va, u64 len) {
 \end{itemize}
 
 <<linux_abi.c: memory>>=
-extern int u_lseek (int gfd, int offset, int whence), u_read (int gfd, void *buf, int n), u_write (int gfd, void *buf, int n), u_close (int gfd), u_reopen (int gfd);
+extern int u_lseek (int gfd, int offset, int whence), u_read (int gfd, void *buf, int n), u_write (int gfd, void *buf, int n), u_close (int gfd), u_reopen (int gfd), u_share (int gfd);
 extern int pfd2gfd (int pfd);
 #define MAP_SHARED_  0x01
 
@@ -1109,7 +1109,7 @@ static long linux_dup_from (int old, int from) {
   if (old < 0 || old >= MAX_PFD || gfd == -1) return -LE_EBADF;
   if (from < 0 || from >= MAX_PFD) return -LE_EINVAL;
   for (int pfd = from; pfd < MAX_PFD; pfd++)
-    if (t->files[pfd] == -1) { t->files[pfd] = gfd >= 0 ? u_reopen (gfd) : gfd;  copy_fd_path (gfd, t->files[pfd]);  return pfd; }
+    if (t->files[pfd] == -1) { t->files[pfd] = gfd >= 0 ? u_share (gfd) : gfd;  copy_fd_path (gfd, t->files[pfd]);  return pfd; }
   return -LE_EMFILE;
 }
 
