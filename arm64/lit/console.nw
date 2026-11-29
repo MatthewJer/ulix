@@ -217,6 +217,25 @@ The characters of the UART, the console, come here from the receive interrupt: s
 <<arch_console.c: console_input>>=
 void arch_vt_switch (int n);
 
+volatile int console_in_usb_tick = 0;        // set by the timer tick around usb_tick
+volatile int console_shell_pending = 0;      // Ctrl-] came from the USB keyboard
+
+static void console_enter_shell (void) {
+  if (!scheduler_is_active) return;
+  scheduler_is_active = false;
+  printf ("\nGoing to kernel shell\n");
+  irq_uart_to_cpu (smp_cpu ());
+  kernel_shell ();
+  irq_uart_to_cpu (0);
+  printf ("returning from kernel shell\n");
+}
+
+void arch_console_run_pending_shell (void) {
+  if (!console_shell_pending) return;
+  console_shell_pending = 0;
+  console_enter_shell ();
+}
+
 void arch_console_input (unsigned char c) {
   static int vt_prefix = 0;                  // after Ctrl-T the next digit selects a terminal
   if (vt_prefix) {
@@ -229,14 +248,8 @@ void arch_console_input (unsigned char c) {
   if (c == 0x7f) c = 0x08;
   if (c == 0x03 && (t->lflag & K_ISIG)) { console_interrupt (); return; }
   if (c == 0x1d) {                          // Ctrl-]
-    if (scheduler_is_active) {
-      scheduler_is_active = false;
-      printf ("\nGoing to kernel shell\n");
-      irq_uart_to_cpu (smp_cpu ());
-      kernel_shell ();
-      irq_uart_to_cpu (0);
-      printf ("returning from kernel shell\n");
-    }
+    if (console_in_usb_tick) console_shell_pending = 1;     // from a USB keyboard: later, when usb_tick is done (see arch_console_run_pending_shell)
+    else console_enter_shell ();
     return;
   }
   console_enqueue ((char)c);
@@ -696,13 +709,18 @@ void arch_clock_init (void) {
 }
 
 extern void usb_tick (void);
+extern volatile int console_in_usb_tick;      // arch_console.c: Ctrl-] from the USB keyboard must not start the kernel shell inside usb_tick
+extern void arch_console_run_pending_shell (void);
 extern void key_timeouts (void);              // arch_console.c: wake processes whose waiting for a key has timed out
 extern void futex_timeouts (void);            // linux_abi.c
 
 void arch_clock_tick (void) {                 // called from the timer interrupt, 100 times a second
   system_ticks++;
   key_timeouts ();
+  console_in_usb_tick = 1;
   usb_tick ();                                // usb.nw: look for the reports of a USB keyboard and mouse
+  console_in_usb_tick = 0;
   futex_timeouts ();                          // linux_abi.c: wake the threads whose sleep (futex, nanosleep) has run out
   system_time = (uint)(system_ticks / 100) + system_start_time;
-}
+  arch_console_run_pending_shell ();          // Ctrl-] on a USB keyboard: only now (usb_tick still held the lock of the event ring, so the
+}                                             // keyboard would have been dead inside the kernel shell; now the timer ticks nest and poll it)
