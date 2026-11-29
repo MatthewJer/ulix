@@ -555,8 +555,8 @@ static void set_mps (struct slot *s, int mps) {                // a full speed d
 
 static int interval_of (int speed, int binterval) {            // xHCI wants an exponent of 125 microsecond units
   if (speed >= 3) return binterval > 0 ? binterval - 1 : 0;    // high and super speed: 2^(bInterval-1) microframes
-  int frames = binterval ? binterval : 1, e = 3;               // low and full speed: bInterval milliseconds = 8 * bInterval microframes
-  while ((1 << e) < frames * 8 && e < 10) e++;
+  int micro = (binterval ? binterval : 1) * 8, e = 3;          // low and full speed: bInterval milliseconds = 8 * bInterval microframes; the controller takes powers of two,
+  while ((2 << e) <= micro && e < 10) e++;                     // so we take the next smaller one (a device that wants a report every 10 ms is asked every 8, not every 16)
   return e;
 }
 
@@ -609,10 +609,23 @@ static void hid_setup (struct slot *s, int idx, int proto, int iface, int ep_add
   h->buf = hid_buf[n][idx];
 }
 
+static void clear_tt_buffer (struct slot *s, int dci) {        // a bulk endpoint behind a transaction translator has stalled: the translator holds on to the transfer until the hub is told to forget it
+  if (!s->tt_slot) return;
+  struct slot *hub = 0;
+  for (int i = 0; i < MAXDEV; i++) if (slots[i].used && slots[i].id == s->tt_slot) hub = &slots[i];
+  if (!hub) return;
+  int n = s - slots;
+  cache_flush_inval (out_ctx[n], 4 * 4);
+  int addr = ((u32 *) out_ctx[n])[3] & 255;                    // the USB address that the controller gave the device (word 3 of the slot context)
+  int value = (dci / 2) | (addr << 4) | (2 << 11) | ((dci & 1) << 15);        // endpoint number, device address, transfer type 2 (bulk), direction (1: in)
+  control (hub, 0x23, 8, value, hub->mtt ? s->tt_port : 1, 0, 0);            // class request CLEAR_TT_BUFFER; a hub with a single translator wants port 1
+}
+
 static int clear_stall (struct slot *s, int in) {              // an endpoint that stalled: Reset Endpoint, move the dequeue pointer past the failed TRB, CLEAR_FEATURE(ENDPOINT_HALT)
   struct msc *m = &s->msc;
   int dci = in ? m->in_dci : m->out_dci;
   struct ring *r = in ? &m->in : &m->out;
+  clear_tt_buffer (s, dci);
   cmd (0, 0, (14 << 10) | (dci << 16) | (s->id << 24), 0);     // Reset Endpoint
   cmd (PA (&r->trb[r->enq]) | r->cycle, 0, (16 << 10) | (dci << 16) | (s->id << 24), 0);   // Set TR Dequeue Pointer: the next TRB we will write
   control (s, 0x02, 1, 0, (in ? 0x80 : 0) | (dci / 2), 0, 0);  // CLEAR_FEATURE, feature 0 (halt), the endpoint address
@@ -765,18 +778,22 @@ static void enumerate (int rootport, struct slot *hub, int hubport, int speed) {
   if (sl < 0) return;
   struct slot *s = &slots[sl];
   int slot_id = 0;
+  if (speed < 1 || speed > 4) { printf ("usb: port %d: unknown speed %d\n", rootport + 1, speed);  return; }
   if (cmd (0, 0, TRB_ENABLE_SLOT << 10, &slot_id) != 1 || slot_id == 0 || slot_id >= 256) { printf ("usb: no slot for the device on port %d\n", rootport + 1); return; }
   s->used = 1;  s->id = slot_id;  s->speed = speed;
   s->port = hub ? hubport : rootport;  s->rootport = rootport + 1;  s->parent_id = hub ? hub->id : 0;
   s->route = hub ? hub->route | (hubport << (4 * hub->tier)) : 0;  s->tier = hub ? hub->tier + 1 : 0;
   s->hub = s->nports = s->mtt = s->think = s->tt_slot = s->tt_port = 0;
-  if (hub && (speed == 1 || speed == 2) && hub->speed == 3) { s->tt_slot = hub->id;  s->tt_port = hubport; }       // a slow device behind a high speed hub: the hub translates
+  if (hub && (speed == 1 || speed == 2)) {                     // a slow device behind a hub: who translates?
+    if (hub->speed == 3) { s->tt_slot = hub->id;  s->tt_port = hubport; }       // the high speed hub, at the port where the device is
+    else { s->tt_slot = hub->tt_slot;  s->tt_port = hub->tt_port; }             // a full speed hub: the translator is further up (the same as for the hub itself, or none on a root port)
+  }
   s->hid[0].used = s->hid[1].used = 0;  s->msc.used = 0;
   ring_init (&s->ep0, ep0_trbs[sl], EP_RING);
   int r = address_device (s);
   if (r != 1) { printf ("usb: %s: the device did not get an address (completion code %d)\n", wh (s), r); s->used = 0; return; }
   if (control (s, 0x80, 6, 0x0100, 0, 8, 1) != 1) { printf ("usb: %s: no device descriptor\n", wh (s)); s->used = 0; return; }   // GET_DESCRIPTOR: device, the first 8 bytes
-  if (speed <= 2 && xfer_buf[7] != 8 && xfer_buf[7] >= 8) set_mps (s, xfer_buf[7]);
+  if (speed == 1 && (xfer_buf[7] == 16 || xfer_buf[7] == 32 || xfer_buf[7] == 64)) set_mps (s, xfer_buf[7]);       // full speed: 8, 16, 32 or 64 (low speed: always 8)
   if (control (s, 0x80, 6, 0x0100, 0, 18, 1) != 1) { s->used = 0; return; }
   int vendor = xfer_buf[8] | xfer_buf[9] << 8, product = xfer_buf[10] | xfer_buf[11] << 8, dclass = xfer_buf[4], dproto = xfer_buf[6];
   int config = 1, total = read_configuration (s, &config);
@@ -831,6 +848,16 @@ A hub is a device with a class of its own. After [[SET_CONFIGURATION]] the drive
 the \emph{route string} (20 bits, one nibble for the port on every hub between the controller and the device, the hub next to the controller first) and, for a slow device (low or full speed) behind a high speed hub, the slot and the port of the hub, because
 the hub \emph{translates} between the speeds (the transaction translator, TT).
 
+Details that matter for low and full speed devices:
+\begin{itemize}
+\item A slow device behind a high speed hub gets the slot and the port of that hub. Behind a full speed hub (which has no translator of its own) the device gets what the hub itself has got: the translator that is further up, or none if the hub sits on a root port.
+\item A high speed hub that has one translator per port (class code of the hub: protocol 2) begins with a single one for all ports; only [[SET_INTERFACE]] with alternate setting 1 switches it to one per port. The controller is told about it (flag MTT) only if that worked.
+\item A device on a root port needs no translator: the controller speaks low or full speed itself. Its speed is in the port register after the reset (1 full, 2 low, 3 high, 4 super speed; the same numbers go into the slot context).
+\item Endpoint 0 of a low speed device has 8 bytes. A full speed device has 8, 16, 32 or 64: we start with 8, read the first 8 bytes of the device descriptor (the size is byte 7) and tell the controller ([[Evaluate Context]]).
+\item The interval of an interrupt endpoint is given in milliseconds for low and full speed and in powers of two of 125 microseconds for the controller; we round \emph{down} to a power of two (an endpoint that asks for 10 ms is polled every 8 ms), because a device must not be polled less often than it wants.
+\item After a stall of a bulk endpoint behind a translator the hub is told to forget the transfer ([[CLEAR_TT_BUFFER]]), before the endpoint is reset.
+\end{itemize}
+
 Not done: hubs that report changes through their interrupt endpoint (the ports are looked at by [[mount]]: [[usb_rescan]]), SuperSpeed hubs.
 
 <<xhci.c: hubs>>=
@@ -840,7 +867,9 @@ static int hub_attach (struct slot *s, int config, int proto) {
   if (control (s, 0xa0, 6, 0x2900, 0, 9, 1) != 1) return -1;                        // GET_DESCRIPTOR: the hub descriptor
   int nports = xfer_buf[2], chars = xfer_buf[3] | xfer_buf[4] << 8, power_good = xfer_buf[5];
   if (nports < 1 || nports > 15 || s->tier > 3) return -1;
-  s->hub = 1;  s->nports = nports;  s->mtt = proto == 2;  s->think = (chars >> 5) & 3;
+  s->hub = 1;  s->nports = nports;  s->mtt = 0;  s->think = s->speed == 3 ? (chars >> 5) & 3 : 0;      // (only a high speed hub has transaction translators)
+  if (s->speed == 3 && proto == 2 && control (s, 0x01, 11, 1, 0, 0, 0) == 1) s->mtt = 1;     // a hub with one translator per port starts with one for all: SET_INTERFACE 0, alternate setting 1 switches
+
   int n = s - slots;
   u8 *in = in_ctx[n];
   for (int i = 0; i < (int) sizeof in_ctx[n]; i++) in[i] = 0;
