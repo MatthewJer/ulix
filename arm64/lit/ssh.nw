@@ -1101,6 +1101,7 @@ int main (int argc, char **argv) {
     }
   }
   if (sock >= 0) session_end ();                                    // (stopped in the middle of a session: hang up)
+  tcp_unlisten (SSH_PORT);  tcp_unlisten (SCP_PORT);                // both ports are free again
   return 0;
 }
 

@@ -1061,6 +1061,21 @@ int net_test (void) {
   CHECK (udp_send (IP (10, 0, 2, 2), 5557, 4000, (const u8 *)hello, 15) == 0, "UDP datagram sent to the host (10.0.2.2 is the host, port 5557)");
 
   CHECK (echo_start () == 0, "the echo service is open on port 7 (UDP and TCP)");
+  // the table of listening ports (issue #153): a port that is given back can be used again. Port 7 (echo) holds one entry of 16.
+  int listened = 0;
+  for (int p = 6000; p < 6020; p++) { if (tcp_listen (p) == 0) listened++;  tcp_unlisten (p); }
+  CHECK (listened == 20, "twenty different ports can listen one after the other, each given back (tcp_unlisten)");
+  int opened = 0;
+  for (int p = 6000; p < 6030; p++) if (tcp_listen (p) == 0) opened++;
+  CHECK (opened == 15, "the table has 16 entries: with port 7 open, 15 more ports fit");
+  CHECK (tcp_listen (6100) == -1, "the 17th listening port is refused (-1)");
+  tcp_unlisten (6000);
+  CHECK (tcp_listen (6100) == 0, "a port that was given back makes room for another one");
+  tcp_unlisten (6555);                                     // (a port that does not listen: nothing happens)
+  for (int p = 6000; p < 6030; p++) tcp_unlisten (p);
+  tcp_unlisten (6100);
+  CHECK (tcp_listen (6000) == 0, "after giving everything back the table is empty again");
+  tcp_unlisten (6000);
   printf ("net: ready for the host\n");                    // tools/net_test.py waits for this line
   WAIT (echo_udp_datagrams == 3 && echo_tcp_connections == 2 && udp6_answer_len, 60000);
   CHECK (echo_udp_datagrams == 3, "three UDP datagrams from the host arrived and were echoed");

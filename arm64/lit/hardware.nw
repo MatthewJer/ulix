@@ -909,6 +909,7 @@ extern void book_scheduler (context_t *r, int source);
 extern int  book_u_kill (int pid, int signo);
 extern void pipes_before_kill (int pid, int signo);
 extern void net_before_kill (int pid);                 // net_syscalls.c: leave the queue of the network waiters
+extern void net_ports_before_kill (int pid, int signo);   // net_syscalls.c: a process that ends gives its listening ports back
 extern void futex_before_kill (int pid);               // linux_abi.c: leave the queue of the futex waiters
 extern void pty_before_kill (int pid, int signo);      // pty.c: a signal that ends the holder of the pseudo terminal ends the session
 extern void arch_sync_ttbr0 (void);
@@ -1121,6 +1122,7 @@ static void before_kill (int pid, int signo) {
   if (signo == SIGKILL || signo == SIGSTOP || (signo > 0 && signo != SIGCHLD && signo != SIGCONT && thread_table[pid].sighandlers[signo] == SIG_DFL)) locks_before_kill (pid);   // (a signal that ends or stops the thread)
   pipes_before_kill (pid, signo);            // pipes.c: leave the pipe queue, close the pipe ends of a process that ends
   net_before_kill (pid);                     // net_syscalls.c: leave the queue of the network waiters
+  net_ports_before_kill (pid, signo);        // net_syscalls.c: the listening ports of a process that ends
   futex_before_kill (pid);                   // linux_abi.c: leave the queue of the futex waiters (a signal ends the wait)
   pty_before_kill (pid, signo);              // pty.c: the holder of the pseudo terminal ends: hang up the session
 }

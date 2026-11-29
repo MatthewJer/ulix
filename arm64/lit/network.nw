@@ -123,6 +123,7 @@ void tcp_timer (void);                                        // called by net.c
 
 typedef struct tcp_conn tcp_conn;                             // one connection (the structure is private to tcp.c)
 int  tcp_listen (u16 port);                                   // accept connections to this port: 0 = ok
+void tcp_unlisten (u16 port);                                 // stop accepting connections to this port (and drop those that nobody has accepted)
 tcp_conn *tcp_accept (u16 port);                              // a new connection to a listening port, or 0 if none is waiting
 int  tcp_pending (u16 port);                                  // 1 if tcp_accept () would return a connection now (poll and select ask this)
 void tcp_peer (tcp_conn *c, u32 *ip, u16 *port);              // the address of the other side
@@ -1348,7 +1349,7 @@ The complete file is put together from these parts:
 
 #define BUFFER      4096                  // bytes of the receive buffer and of the send buffer of every connection
 #define CONNS       8
-#define LISTENERS   4
+#define LISTENERS   16                    // ports that accept connections (the services take three, a Python server one or two, tests the rest)
 #define MSS         1460                  // the largest segment we send or accept (Ethernet 1500 - IP 20 - TCP 20)
 #define RTO_MS      250                   // how long to wait for an acknowledgement before sending again (doubles with every retry)
 #define MAX_RETRIES 8
@@ -1479,6 +1480,17 @@ int tcp_listen (u16 port) {
   for (int i = 0; i < LISTENERS; i++) if (listeners[i] == port) return 0;        // (a server that is started again takes over its port)
   for (int i = 0; i < LISTENERS; i++) if (!listeners[i]) { listeners[i] = port; return 0; }
   return -1;
+}
+
+// The port is free again. A connection that was started for it and that nobody has accepted has no one to talk to: it is closed
+// (one that is still in the handshake simply ends, an established one says goodbye with a FIN).
+void tcp_unlisten (u16 port) {
+  for (int i = 0; i < LISTENERS; i++) if (listeners[i] == port) listeners[i] = 0;
+  for (int i = 0; i < CONNS; i++)
+    if (conns[i].state != CLOSED && conns[i].from_listener && !conns[i].accepted && conns[i].local_port == port) {
+      conns[i].accepted = 1;                       // (nobody may accept it any more)
+      tcp_close (&conns[i]);
+    }
 }
 
 tcp_conn *tcp_connect (u32 ip, u16 port) {

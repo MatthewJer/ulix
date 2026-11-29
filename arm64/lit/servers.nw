@@ -33,6 +33,7 @@ server side needs two more calls, and the rest stays the same: a connection that
     tcp_listen (port)                accept connections to this port: 0 = ok, -1 = no room, -2 = only root may use ports below 1024 (630)
     tcp_accept (port, timeout_ms)    wait for the next client: a socket (then tcp_send, tcp_recv, tcp_close),
                                      -1 = no room for another socket, -2 = time over (631)
+    tcp_unlisten (port)              stop accepting connections to this port: 0 = ok, -1 = not opened by this process (637)
 \end{verbatim}\end{quote}
 
 \paragraph{Why the port and not a socket number.} The Unix \texttt{listen} works on a socket that \texttt{socket} and \texttt{bind} have
@@ -40,8 +41,8 @@ made before. The TCP code of Ulix knows no such object: a listener is only a por
 all it takes, and a student can see at once what it does. (\texttt{socket}, \texttt{bind} and friends are a matter for the Linux
 interface of the kernel, which has to offer the system calls of musl anyway; they are not part of this step.) The price: two programs cannot listen on the same
 port, and a second \texttt{tcp\_listen} for a port that is already open succeeds without doing anything. That is what lets a server
-that was ended and started again take over its port. (A port stays open after its server has ended; connections that arrive in the
-meantime wait for the next server.)
+that was ended and started again take over its port. (A server that ends gives its port back with \texttt{tcp\_unlisten (port)}; the kernel does it
+for a server that was killed. Connections that nobody has accepted are closed then.)
 
 \paragraph{Only root opens low ports.} As on every Unix, ports below 1024 are reserved for the administrator: whoever listens on port
 23 or 22 decides what a user's password is typed into. The system call looks at the effective user ID (the same test as \texttt{net\_set}).
@@ -95,6 +96,42 @@ extern int       tcp_listen (unsigned short port);
 extern tcp_conn *tcp_accept (unsigned short port);
 @
 
+\paragraph{Giving the port back.} A port that a program has opened is closed again when the program says so (\texttt{tcp\_unlisten}, next to the
+two calls) or when it ends without saying so. The kernel therefore writes down who opened which port (\texttt{prog\_ports}). A process that is killed by a
+signal that ends it gives its ports back at once (\texttt{net\_ports\_before\_kill}, called with the other clean-up of a kill). One that ends in another way
+(it returns from \texttt{main} without the call, or a fault ends it) is found the next time somebody calls \texttt{tcp\_listen}, in the same lazy way as
+\texttt{free\_socket} finds the sockets of dead processes. Without this every server that was started once kept its port for ever (issue \#153).
+
+<<net_syscalls.c: servers>>=
+#define PROG_PORTS 8
+static struct { unsigned short port;  int owner; } prog_ports[PROG_PORTS];       // port 0: the entry is free
+extern void tcp_unlisten (unsigned short port);
+extern int  signal_ends_process (TCB *t, int signo);                             // pipes.c
+
+static void release_port (int i) { tcp_unlisten (prog_ports[i].port);  prog_ports[i].port = 0; }
+
+static void reap_ports (void) {                                                    // the ports of processes that have ended
+  for (int i = 0; i < PROG_PORTS; i++)
+    if (prog_ports[i].port && !alive (prog_ports[i].owner)) release_port (i);
+}
+
+static void own_port (int port) {                                                  // the calling process has opened the port (or taken it over)
+  int free_entry = -1;
+  for (int i = 0; i < PROG_PORTS; i++) {
+    if (prog_ports[i].port == port) { prog_ports[i].owner = current_task;  return; }
+    if (!prog_ports[i].port && free_entry < 0) free_entry = i;
+  }
+  if (free_entry >= 0) { prog_ports[free_entry].port = port;  prog_ports[free_entry].owner = current_task; }     // (no room: the port stays open, as before)
+}
+
+void net_ports_before_kill (int pid, int signo) {
+  if (pid < 3 || pid >= MAX_THREADS || !thread_table[pid].used || signo < 1 || signo > 31) return;
+  if (!signal_ends_process (&thread_table[pid], signo)) return;
+  for (int i = 0; i < PROG_PORTS; i++)
+    if (prog_ports[i].port && prog_ports[i].owner == pid) release_port (i);
+}
+
+@
 The two system calls. \texttt{tcp\_accept} first needs a free socket slot (\texttt{free\_socket} also closes the sockets of processes that
 have ended); it then asks the TCP code for a new connection to the port and sleeps while there is none. A timeout below zero waits
 for ever.
@@ -104,7 +141,18 @@ void syscall_tcp_listen (context_t *r) {
   int port = (int)r->ebx;
   if (port < 1 || port > 65535) eax_return (-1);
   if (port < 1024 && !is_root ()) eax_return (-2);
-  eax_return (tcp_listen (port));
+  reap_ports ();                                   // (a port whose server has ended without saying so is free again)
+  int rc = tcp_listen (port);
+  if (rc == 0) own_port (port);
+  eax_return (rc);
+}
+
+// The server says that it is done with its port (every server does it when it ends); only the process that has opened it may.
+void syscall_tcp_unlisten (context_t *r) {
+  int port = (int)r->ebx;
+  for (int i = 0; i < PROG_PORTS; i++)
+    if (prog_ports[i].port == port && prog_ports[i].owner == current_task) { release_port (i);  eax_return (0); }
+  eax_return (-1);
 }
 
 void syscall_tcp_accept (context_t *r) {
@@ -130,6 +178,8 @@ void syscall_tcp_accept (context_t *r) {
 #define __NR_tcp_listen   630
 #define __NR_tcp_accept   631
 static inline int tcp_listen (int port)                  { return syscall2 (__NR_tcp_listen, port); }                       // 0 = ok, -1 = no room, -2 = only root may use ports below 1024
+#define __NR_tcp_unlisten 637
+static inline int tcp_unlisten (int port)                { return syscall2 (__NR_tcp_unlisten, port); }                     // 0 = ok, -1 = this process has not opened the port
 static inline int tcp_accept (int port, int timeout_ms)  { return syscall3 (__NR_tcp_accept, port, timeout_ms); }           // a socket, -1 = no room, -2 = time over; timeout -1: wait for ever
 @
 
@@ -175,6 +225,7 @@ int main (int argc, char **argv) {
     echo (sock);
     tcp_close (sock);
   }
+  tcp_unlisten (port);                                     // the port is free again
   return 0;
 }
 @
@@ -727,6 +778,7 @@ int main (int argc, char **argv) {
     }
   }
   if (sock >= 0) session_end ();                // (stopped in the middle of a session: hang up)
+  tcp_unlisten (TELNET_PORT);                   // the port is free again
   return 0;
 }
 @
@@ -773,7 +825,7 @@ What the simple versions leave out, on purpose:
   ring buffer.
 \item \emph{A signal does not interrupt a system call}, so a server looks at its flag at least once a second (\texttt{service stop} takes up to a second). See the section on
   \texttt{tcp\_accept}.
-\item \emph{A port stays open when its server has ended.} Connections that arrive meanwhile wait for the next server (and are lost when the table of connections is full).
+\item \emph{A port is closed when its server ends.} A client that comes in the gap is refused (reset); there is no queue that waits for the next server.
 \item \emph{Not tested on the Raspberry Pi.} Everything in this chapter was tested under qemu (\texttt{virtio-net}); the GENET driver and the board's timing have not seen it. The
   board test of issue \#130 (``the telnet session on the Pi'') and \#129 (``SSH from a real client'') cover it and must be repeated with this version.
 \end{itemize}

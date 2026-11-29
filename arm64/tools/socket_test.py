@@ -114,9 +114,9 @@ try:
     print(out[-3000:])
     check(out.count('user ok:') == 24 and 'user FAIL' not in out, 'all 24 socket checks of the program passed')
     check('not implemented' not in out, 'no Linux system call that the kernel does not have')
-    out = s.run('/musl/sockext 10.0.2.2 %d %d %d' % (tcp.getsockname()[1], udp.getsockname()[1], udp6.getsockname()[1]), r'(?s)user (ok|FAIL):.*a non-blocking connect that works|Killed', 'sockext runs', timeout=120)
+    out = s.run('/musl/sockext 10.0.2.2 %d %d %d' % (tcp.getsockname()[1], udp.getsockname()[1], udp6.getsockname()[1]), r'(?s)user (ok|FAIL):.*still open through dup|Killed', 'sockext runs', timeout=120)
     print(out[-4000:])
-    check(out.count('user ok:') == 32 and 'user FAIL' not in out, 'all 32 checks of sockext passed (IPv6 UDP, sendmsg/recvmsg, MSG_PEEK, SO_RCVTIMEO, SO_ERROR)')
+    check(out.count('user ok:') == 36 and 'user FAIL' not in out, 'all 36 checks of sockext passed (IPv6 UDP, sendmsg/recvmsg, MSG_PEEK, SO_RCVTIMEO, SO_ERROR, listening ports given back)')
     check('not implemented' not in out, 'no Linux system call that the kernel does not have (sockext)')
     # musl's resolver asks the name server of qemu (10.0.2.3, /etc/resolv.conf: put there by DHCP or by the disk), which asks the resolver of the host
     if host_answers_localhost ():

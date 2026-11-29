@@ -46,6 +46,7 @@ extern int  tcp_read (tcp_conn *c, u8 *buf, int max), tcp_write (tcp_conn *c, co
 extern void tcp_close (tcp_conn *c);
 extern u32  tcp_id (tcp_conn *c);
 extern int  tcp_listen (u16 port), tcp_pending (u16 port);
+extern void tcp_unlisten (u16 port);
 extern tcp_conn *tcp_accept (u16 port);
 extern void tcp_peer (tcp_conn *c, u32 *ip, u16 *port);
 typedef void (*udp_handler) (u32 src_ip, u16 src_port, const u8 *data, int len);
@@ -169,7 +170,15 @@ int sock_new (int family, int type, int nonblock) {
   return -1;
 }
 
+// the port of a listening socket is given back, unless another socket still listens on it (a server that started again has taken it over)
+static void stop_listening (struct sock *s) {
+  for (int i = 0; i < MAX_SOCKS; i++)
+    if (&socks[i] != s && socks[i].used && socks[i].listening && socks[i].local_port == s->local_port) return;
+  tcp_unlisten (s->local_port);
+}
+
 static void sock_release (struct sock *s) {
+  if (s->listening) stop_listening (s);
   if (s->local && !s->peer_gone) socks[s->peer].peer_gone = 1;      // the other end now sees the end of the stream (and EPIPE when it writes)
   if (s->type == SOCK_STREAM_ && s->c) { if (tcp_id (s->c) == s->id) tcp_close (s->c);  s->c = 0; }
   if (s->type == SOCK_DGRAM_ && s->local_port) { if (s->v6) udp6_unbind (s->local_port);  else udp_unbind (s->local_port); }
@@ -514,8 +523,10 @@ int sock_shutdown (int gfd, int how) {
 A server socket is a stream socket that was bound to a port and then told \texttt{listen}: the TCP code of the kernel is asked to accept connections to that port
 (\texttt{tcp\_listen}, the same call as the one of the programs of chapter \ref{ch:servers}), and \texttt{accept} takes the next one. The connection becomes a socket of its
 own, an ordinary stream socket that is already connected. \texttt{accept} waits like every other wait of this chapter (or answers \texttt{EAGAIN} on a non-blocking socket),
-and \texttt{poll} and \texttt{select} call a listening socket readable when a connection is waiting (Python's \texttt{socketserver} asks exactly that every half second). The port stays
-open for the TCP code after the socket is closed, as with the calls \texttt{tcp\_listen} and \texttt{tcp\_accept}: a server that starts again takes it over.
+and \texttt{poll} and \texttt{select} call a listening socket readable when a connection is waiting (Python's \texttt{socketserver} asks exactly that every half second). The port is
+given back (\texttt{tcp\_unlisten}) when the last user of the socket closes it, or when the process that has it is killed, unless another socket
+listens on the same port (a server that started again has taken it over, or a \texttt{fork} shares the descriptor: then the socket has more than one user, and
+\texttt{refs} says so). Without this the table of ports of the TCP code, which has room for 16, filled up and \texttt{listen} failed with \texttt{ENOBUFS} (issue \#153).
 
 <<sockets.c>>=
 extern int dbg_on;                                                                          // DBG-HTTP
@@ -759,6 +770,34 @@ int main (int argc, char **argv) {
   CHECK (poll (&pf, 1, 5000) == 1 && (pf.revents & POLLOUT) && !(pf.revents & POLLERR) && getsockopt (s, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0,
          "a non-blocking connect that works: POLLOUT, no POLLERR, SO_ERROR 0");
   close (s);
+
+  // listening sockets give their ports back (issue #153). The table of the TCP code has 16 entries, three of them taken by the services:
+  // twenty servers one after the other (the way Python's tests bind to port 0, listen and close) only work when close () frees the entry
+  struct sockaddr_in any = { .sin_family = AF_INET };                // port 0: the kernel chooses
+  int listened = 0;
+  for (int k = 0; k < 20; k++) {
+    s = socket (AF_INET, SOCK_STREAM, 0);
+    if (bind (s, (struct sockaddr *) &any, sizeof any) == 0 && listen (s, 1) == 0) listened++;
+    close (s);
+  }
+  CHECK (listened == 20, "20 sockets that bind to port 0, listen and close: every listen () works (close gives the port back)");
+  int many[10], open_ones = 0;
+  for (int k = 0; k < 10; k++) {                                     // (ten at the same time: more than the four of the first version)
+    many[k] = socket (AF_INET, SOCK_STREAM, 0);
+    if (bind (many[k], (struct sockaddr *) &any, sizeof any) == 0 && listen (many[k], 1) == 0) open_ones++;
+  }
+  CHECK (open_ones == 10, "ten listening sockets at the same time");
+  for (int k = 0; k < 10; k++) close (many[k]);
+  s = socket (AF_INET, SOCK_STREAM, 0);
+  int listen_again = bind (s, (struct sockaddr *) &any, sizeof any) == 0 && listen (s, 1) == 0;
+  CHECK (listen_again, "after closing all of them there is room again");
+  int twin = dup (s);                                                // the same socket twice (as after a fork): the port stays while one descriptor is left
+  close (s);
+  errno = 0;
+  fcntl (twin, F_SETFL, O_NONBLOCK);
+  int ac = accept (twin, 0, 0);
+  CHECK (ac == -1 && errno == EAGAIN, "a socket that is still open through dup () keeps listening (accept: EAGAIN, not EINVAL)");
+  close (twin);
   return fails;
 }
 @

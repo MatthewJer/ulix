@@ -447,7 +447,7 @@ static void mode_fs (const char *dir) {
 <<libc/stress.c>>=
 static void mode_sock (const char *host, int tcpport, int udpport) {
   while (running ()) {
-    int sv[2], kind = rnd (4);
+    int sv[2], kind = rnd (5);
     if (kind <= 1) {                                          // socket pair: data both ways, a peer that leaves
       if (socketpair (AF_UNIX, SOCK_STREAM, 0, sv) < 0) { FAIL ("socketpair");  continue; }
       pid_t p = fork ();
@@ -470,6 +470,18 @@ static void mode_sock (const char *host, int tcpport, int udpport) {
       }
       if (kind == 1) kill (p, SIGKILL);
       close (sv[0]);
+      int st;
+      reap (p, &st, 20);
+    } else if (kind == 4) {                                   // a server that listens, shares its socket with a child, and goes (issue #153)
+      int s = socket (AF_INET, SOCK_STREAM, 0);
+      struct sockaddr_in a = { .sin_family = AF_INET };         // port 0: a free one
+      if (s < 0) { FAIL ("socket");  continue; }
+      CHECK (bind (s, (struct sockaddr *) &a, sizeof a) == 0 && listen (s, 1) == 0, "listen: a port is free again after every server has gone");
+      pid_t p = fork ();
+      if (p < 0) { NOFORK;  close (s);  continue; }
+      if (p == 0) { if (rnd (2)) _exit (0);  for (;;) sleep (1); }      // the child ends at once, or is killed below
+      close (s);                                              // (the child still has the socket: the port stays until it has gone, too)
+      kill (p, SIGKILL);
       int st;
       reap (p, &st, 20);
     } else if (host) {                                        // the host's echo servers

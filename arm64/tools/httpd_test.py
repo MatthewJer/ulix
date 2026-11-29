@@ -88,6 +88,13 @@ try:
     check(r.stdout == '200', 'any path gets the page')
     s.send('\x03')                                         # Ctrl-C ends the server
     s.expect(PROMPT, 'Ctrl-C ends the server and the shell is back', timeout=60)
+    # issue #153: the killed server gave its port back (before, every server that was killed kept its entry in the table of listening ports for ever)
+    s.send('/musl/python /musl/hello_http.py\r')
+    s.expect(r'serving hello world on port 8080', 'the server is started again after Ctrl-C (port 8080 can be used again)', timeout=240)
+    r = subprocess.run(['curl', '-s', '-m', '60', '-i', 'http://127.0.0.1:5531/'], capture_output=True, text=True)
+    check('200 OK' in r.stdout and '<h1>hello world</h1>' in r.stdout, 'the restarted server answers')
+    s.send('\x03')
+    s.expect(PROMPT, 'Ctrl-C ends the restarted server', timeout=60)
     s.pump(0.5)
     if b'EXCEPTION' in s.log or b'killed:' in s.log:
         print('  FAIL: kernel exception or process killed by a fault'); fails += 1
