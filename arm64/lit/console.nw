@@ -181,7 +181,11 @@ static void kill_job (int vt, int whole_session) {
   job_signal (vt, whole_session, SIGKILL);
 }
 
-void console_winch (int vt) { job_signal (vt, 0, SIGWINCH); }    // pty.c: the client of a remote session has changed its window; nano and ncurses redraw
+extern void arch_vt_pty_resize (void);                           // arch_vt.c: paint the screen of the session again, for the new size
+void console_winch (int vt) {                                    // pty.c: the client of a remote session has changed its window
+  if (!tio_raw_out[vt]) arch_vt_pty_resize ();                   // (a program in raw mode, nano, draws its own screen: it gets SIGWINCH and redraws)
+  job_signal (vt, 0, SIGWINCH);
+}
 
 static void console_interrupt (void) { kill_job (cur_vt, 0); }
 
@@ -476,6 +480,13 @@ void arch_vt_pty_attach (void) {                // a session begins: it gets the
   pty_end ();
 }
 
+void arch_vt_pty_resize (void) {                // the client has changed its window: the status line moves, the scroll region changes
+  psynced = 0;                                  // (not synced: host_repaint clears the window and sets the scroll region again)
+  pty_begin ();
+  host_repaint (pty_vt);
+  pty_end ();
+}
+
 @
 \subsection{output}
 
@@ -541,8 +552,8 @@ void vt_clrscr (void) {
   int t = process_terminal ();
   memsetw ((word *)vt[t].mem, BLANK, VT_SIZE / 2);
   vt[t].x = vt[t].y = 0;
-  if (t == cur_vt) host_repaint (t);
-  if (t == pty_vt) { pty_begin ();  host_repaint (t);  pty_end (); }
+  if (t == cur_vt) { synced = 0;  host_repaint (t); }     // not synced: clear the whole window (it may be bigger than the model)
+  if (t == pty_vt) { pty_begin ();  synced = 0;  host_repaint (t);  pty_end (); }
 }
 
 void vt_get_xy (char *x, char *y) {

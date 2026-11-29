@@ -140,6 +140,19 @@ try:
     check(t3.expect(r"winsize: 30 x 100\s", 30), "a new NAWS: the program gets SIGWINCH and sees 30 rows by 100 columns")
     t3.send("\r\n")
     t3.expect(r"root@ulix\[\d+\]:/root# ", 30)
+
+    # issue #154: clear and the status line follow the window of the client (here 30 rows by 100 columns)
+    t3.pump(1)                                                 # (the prompt of the line above has arrived)
+    t3.text = ""
+    t3.send("clear\r\n")
+    check(t3.expect(r"(?s)clear.*root@ulix\[\d+\]:/root# ", 30), "clear runs in the shell")
+    check("\033[2J" in t3.text and "\033[1;29r" in t3.text, "clear clears the window and sets the scroll region to 29 lines (the window without the status line)")
+    check("\033[30;1H" in t3.text, "the status line is on line 30, the last line of the window")
+    m = re.search(r"\033\[30;1H\033\[0;97;44m(.*?)\033\[0m", t3.text)
+    check(m is not None and len(m.group(1)) == 100, "the status line is as wide as the window (100 columns)")
+    t3.text = ""
+    t3.send(naws(90, 20))                                      # the client changes its window: the screen is painted again
+    check(t3.expect(r"\033\[20;1H", 30) and "\033[1;19r" in t3.text, "a new NAWS (90 by 20) paints the screen again: scroll region of 19 lines, status line on line 20")
     t3.close()
 finally:
     qemu.kill(); qemu.wait()
