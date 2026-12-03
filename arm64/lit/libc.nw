@@ -162,6 +162,7 @@ extern void syscall_resign (context_t *r), syscall_sigreturn (context_t *r);
 extern void arch_resign (void), arch_poll_pause (void);
 extern int  pfd2gfd (int pfd);
 extern int  is_sock (int gfd), sock_is_nonblock (int gfd);                // sockets.c (used by fcntl and ioctl)
+extern long audio_ioctl (int gfd, unsigned long req, void *arg);              // pipes.c: /dev/audio (chapter "Sound")
 extern void sock_set_nonblock (int gfd, int on);
 extern int  sock_pair (int *g0, int *g1, int nonblock);
 extern int  sock_listen (int gfd, int backlog), sock_accept (int gfd, int *new_gfd, unsigned *ip, unsigned short *port, int nonblock_new);
@@ -1433,6 +1434,11 @@ static long linux_openat (context_t *r, int dirfd, const char *path, int flags) 
 #define FIONBIO 0x5421
 
 static long linux_ioctl (int fd, unsigned long req, unsigned short *ws) {
+  if (req >= 0x4101 && req <= 0x4103) {                        // AUDIO_SETRATE, AUDIO_DRAIN, AUDIO_GETSTAT
+    if (req != 0x4102 && !user_ok ((u64) ws, req == 0x4101 ? 4 : 20, req == 0x4103)) return -LE_EFAULT;
+    long r = audio_ioctl (pfd2gfd (fd), req, ws);
+    return r == -25 ? -LE_ENOTTY : r;
+  }
   if (req == FIONBIO && is_sock (pfd2gfd (fd))) {              // non-blocking mode of a socket: *(int *) arg
     if (!user_ok ((u64) ws, 4, 0)) return -LE_EFAULT;
     sock_set_nonblock (pfd2gfd (fd), *(int *) ws != 0);

@@ -713,6 +713,7 @@ extern volatile int console_in_usb_tick;      // arch_console.c: Ctrl-] from the
 extern void arch_console_run_pending_shell (void);
 extern void key_timeouts (void);              // arch_console.c: wake processes whose waiting for a key has timed out
 extern void futex_timeouts (void);            // linux_abi.c
+extern void audio_tick (void);                // audio.c (chapter "Sound")
 
 void arch_clock_tick (void) {                 // called from the timer interrupt, 100 times a second
   system_ticks++;
@@ -720,6 +721,7 @@ void arch_clock_tick (void) {                 // called from the timer interrupt
   console_in_usb_tick = 1;
   usb_tick ();                                // usb.nw: look for the reports of a USB keyboard and mouse
   console_in_usb_tick = 0;
+  audio_tick ();                              // audio.c: start a short sound; without PWM, "play" it at the right speed
   futex_timeouts ();                          // linux_abi.c: wake the threads whose sleep (futex, nanosleep) has run out
   system_time = (uint)(system_ticks / 100) + system_start_time;
   arch_console_run_pending_shell ();          // Ctrl-] on a USB keyboard: only now (usb_tick still held the lock of the event ring, so the

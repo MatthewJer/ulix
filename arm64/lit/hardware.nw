@@ -575,6 +575,7 @@ extern void arch_signal_check (void *frame);
 extern void arch_note_user_state (void *frame, int from_user);   // DBG-HTTP arch_thread.c: remember where the interrupted program was (for [[ps]] of the kernel shell)
 extern void dbg_tick (int from_user, unsigned long elr);          // DBG-HTTP dbg_http.c: the heartbeat on the console
 extern void uart_rx_irq (void);
+extern int  audio_irq;  extern void audio_pwm_irq (void);      // pwmaudio.c: the DMA channel of the sound
 extern void uart_rx_enable (void);
 extern void sdisk_irq (void);
 extern int  netd_irq;
@@ -679,6 +680,7 @@ static void exc_handler_locked (struct frame *f, int kind) {
     else if (irq == IRQ_UART) { if (book_scheduler_on) uart_rx_irq (); }
     else if (netd_irq && irq == (u32)netd_irq) { if (book_scheduler_on) { netd_interrupt (); disk_woke_someone = 1; } }      // the network card
     else if (plat.uart2 && irq == (u32)plat.uart2_irq) sdisk_irq ();          // the serial disk
+    else if (audio_irq && irq == (u32)audio_irq) { if (book_scheduler_on) { audio_pwm_irq (); disk_woke_someone = 1; } }   // sound
     else if (blk_is_irq ((int)irq)) { if (book_scheduler_on) { hd_interrupt (); disk_woke_someone = 1; } else blk_irq_ack (); }   // the disk
     else if (irq < 16) ;                    // software interrupt from another CPU: entering the kernel was the point
     else if (irq < 1020) printf ("spurious IRQ %u\n", irq);
