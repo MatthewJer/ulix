@@ -378,17 +378,24 @@ void audio_pwm_irq (void) {
 @
 
 The driver is only used on a BCM2711, recognised by the address of its mailbox, which the device tree gave us (the peripherals around it are
-in the same GByte, which [[platform_map]] has mapped already). qemu's [[raspi4b]] has the right addresses but no PWM: a register that does
-not keep what is written to it tells the two apart.
+in the same GByte, which [[platform_map]] has mapped already). qemu's [[raspi4b]] has the right addresses but no PWM, and an access to the
+missing register raises a bus error (a synchronous external abort), which would stop the kernel. So the probe sets [[expect_fault]], the
+flag of the kernel tests with which the exception handler skips the faulting instruction, and counts the faults. A register that faults, or
+does not keep what is written to it, means: no PWM.
 
 <<pwmaudio.c>>=
 static const struct audio_driver pwm_driver = { "PWM1 on the 3.5 mm jack", pwm_start, pwm_stop, pwm_dump };
+extern volatile int expect_fault, faults;   // irq.c
 
 const struct audio_driver *pwm_probe (void) {
   if (plat.mbox != PERI + 0x00b880) return 0;
+  expect_fault = 1;  faults = 0;
   PWM_RNG1 = 1234;
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
   u32 back = PWM_RNG1;
-  if (back != 1234) { printf ("audio: no PWM1 here (the range register reads %u)\n", back);  return 0; }
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  expect_fault = 0;
+  if (faults || back != 1234) { printf ("audio: no PWM1 here (%d bus errors)\n", faults);  return 0; }
   audio_irq = 32 + 80 + DMA_CHANNEL;
   return &pwm_driver;
 }
