@@ -12,7 +12,7 @@ OBJCOPY = $(CROSS)objcopy
 CFLAGS = -I$(GENDIR) -mno-outline-atomics -O0 -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
 
 # the programs linked with musl besides /muslhello64: they live in the directory /musl of the disk (see lit/libc.nw)
-MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize
+MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest
 
 # the Python interpreter (third_party/cpython, chapter "Python" of lit/libc.nw, issue #59): make PYTHON=0 leaves it out. It is part of the
 # system when the submodule is checked out (git submodule update --init third_party/cpython) and a Python 3.12 is on the host.
@@ -76,7 +76,7 @@ check-submodules:
 all: check-submodules
 .PHONY: check-submodules
 
-OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdcard.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbd.o fat.o fatvfs.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o \
+OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdcard.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbd.o input.o fat.o fatvfs.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o \
        bookfs_test.o thread_test.o proc_test.o kmain.o
 
 all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-shell.bin $(DISK) $(GENDIR)/disk_expected.h
@@ -281,6 +281,7 @@ $(GENDIR)/font.c: tools/bdf2c.py $(FONTS)
 fbfont.o: $(GENDIR)/font.c fb.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 sdcard.o: delay.h
+input.o usbhid.o pipes.o: input.h
 
 %.o: %.S $(GENDIR)/ulix-decl.h
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -409,6 +410,10 @@ pcheck: ulix.bin ulix-console.bin ulix-shell.bin ulix-net.bin kernel8.img kernel
 # The serial disk: the kernel tests with a second serial port, which tools/serial_disk.py serves from a copy of disk3.img
 sdisk-test: ulix.bin $(DISK) $(DISK3)
 	python3 tools/sdisk_test.py ulix.bin $(DISK) $(DISK3)
+
+# /dev/input: keys and mouse of qemu's USB devices reach a program (chapter "Input Events")
+input-test: ulix-shell.bin $(DISK)
+	python3 tools/input_test.py ulix-shell.bin $(DISK)
 
 # the network thread (netd): the console kernel with "netecho" answers on port 7 while it runs its program
 netd-test: ulix-console.bin $(DISK)

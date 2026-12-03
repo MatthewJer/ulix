@@ -1198,6 +1198,8 @@ Alt and F1 to F10 switch the virtual terminal (like Ctrl-T and a digit on the se
 #include "ulix.h"
 #include "plat.h"
 #include "usb.h"
+#define KERNEL
+#include "input.h"
 
 extern void arch_console_input (unsigned char c);             // arch_console.c: a character arrives, from the UART or from here
 extern void arch_vt_switch (int n);
@@ -1312,13 +1314,26 @@ static void key_down (int u, int mods) {
 static u8 prev[8];
 static int rep_key = 0, rep_mods = 0, rep_ticks = 0;
 
+static int report_has (const u8 *r, int k) {
+  for (int i = 2; i < 8; i++) if (r[i] == k) return 1;
+  return 0;
+}
+
+static void key_events (const u8 *r) {                         // what changed since prev: modifiers (usage 0xE0 ..) first, then releases and presses
+  for (int i = 0; i < 8; i++) if ((r[0] ^ prev[0]) & (1 @<< i)) input_put (INPUT_KEY, 0xe0 + i, (r[0] >> i) & 1, 0);
+  for (int i = 2; i < 8; i++) if (prev[i] >= 4 && !report_has (r, prev[i])) input_put (INPUT_KEY, prev[i], 0, 0);
+  for (int i = 2; i < 8; i++) if (r[i] >= 4 && !report_has (prev, r[i])) input_put (INPUT_KEY, r[i], 1, 0);
+}
+
 void usb_keyboard_report (const u8 *r, int n) {
   if (n < 8) return;
+  if (r[2] == 1) return;                                       // roll-over error: too many keys, the report says nothing
   if (!layout_checked) {                                       // (the command line is known only after the device tree is read: look when the first key comes)
     const char *p = plat_cmdline ();
     for (; *p; p++) if ((p == plat_cmdline () || p[-1] == ' ') && p[0] == 'k' && p[1] == 'e' && p[2] == 'y' && p[3] == 'm' && p[4] == 'a' && p[5] == 'p' && p[6] == '=') layout_de = !(p[7] == 'u');
     layout_checked = 1;
   }
+  key_events (r);
   int still = 0;
   for (int i = 2; i < 8; i++) {
     int k = r[i];
@@ -1339,41 +1354,23 @@ void usb_keys_tick (void) {                                    // key repeat: af
 }
 @
 
-\paragraph{The mouse.} A boot protocol report has the buttons (bit 0: left, 1: right, 2: middle), the movement to the right and downward as signed bytes, and, if the mouse has a wheel, the wheel. We collect
-the position and the buttons and put what happened into a small ring of \emph{input events}, which any later user (a window system, for instance) can take: [[input_get]] returns the next one. With [[debug=usb]] they are printed.
+\paragraph{The mouse.} A boot protocol report has the buttons (bit 0: left, 1: right, 2: middle), the movement to the right and downward as signed bytes, and, if the mouse has a wheel, the wheel. What happened
+becomes \emph{input events} that programs read from \texttt{/dev/input} (chapter~\ref{ch:input}). With [[debug=usb]] they are printed.
 
 <<usbhid.c>>=
-struct input_event { int kind, a, b; };                        // kind 1: movement by (a, b); 2: button a (0 left, 1 right, 2 middle) is b (1 down, 0 up); 3: wheel by a
-#define NEVENTS 64
-static struct input_event events[NEVENTS];
-static int ev_head = 0, ev_tail = 0;
 int mouse_x = 0, mouse_y = 0, mouse_buttons = 0;
 extern int usb_debug;
-
-static void input_put (int kind, int a, int b) {
-  int next = (ev_head + 1) % NEVENTS;
-  if (next == ev_tail) return;                                 // full: drop it
-  events[ev_head].kind = kind;  events[ev_head].a = a;  events[ev_head].b = b;
-  ev_head = next;
-}
-
-int input_get (int *kind, int *a, int *b) {                    // 0: nothing there
-  if (ev_tail == ev_head) return 0;
-  *kind = events[ev_tail].kind;  *a = events[ev_tail].a;  *b = events[ev_tail].b;
-  ev_tail = (ev_tail + 1) % NEVENTS;
-  return 1;
-}
 
 void usb_mouse_report (const u8 *r, int n) {
   if (n < 3) return;
   int dx = (signed char) r[1], dy = (signed char) r[2];
-  if (dx || dy) { mouse_x += dx;  mouse_y += dy;  input_put (1, dx, dy);  if (usb_debug) printf ("mouse: move %d %d (at %d %d)\n", dx, dy, mouse_x, mouse_y); }
+  if (dx || dy) { mouse_x += dx;  mouse_y += dy;  input_put (INPUT_MOVE, 0, dx, dy);  if (usb_debug) printf ("mouse: move %d %d (at %d %d)\n", dx, dy, mouse_x, mouse_y); }
   for (int b = 0; b < 3; b++) {
     int down = (r[0] >> b) & 1, was = (mouse_buttons >> b) & 1;
-    if (down != was) { input_put (2, b, down);  if (usb_debug) printf ("mouse: button %d %s\n", b, down ? "down" : "up"); }
+    if (down != was) { input_put (INPUT_BUTTON, b, down, 0);  if (usb_debug) printf ("mouse: button %d %s\n", b, down ? "down" : "up"); }
   }
   mouse_buttons = r[0] & 7;
-  if (n >= 4 && (signed char) r[3]) { input_put (3, (signed char) r[3], 0);  if (usb_debug) printf ("mouse: wheel %d\n", (signed char) r[3]); }
+  if (n >= 4 && (signed char) r[3]) { input_put (INPUT_WHEEL, 0, (signed char) r[3], 0);  if (usb_debug) printf ("mouse: wheel %d\n", (signed char) r[3]); }
 }
 @
 

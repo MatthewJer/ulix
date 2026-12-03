@@ -1166,3 +1166,13 @@ Test: `make stress-test` (modes `fs:/tmp` and `mmap` at 4:1:64 hit all of them).
 **Tested** in qemu only: `make usb-test` (`tools/usb_hotplug_test.py`; hub, keyboard, mouse and stick plugged and pulled twice through the monitor, ten plugs of a keyboard on a root port).
 
 **Open.** Nothing of this ran on a board. A transfer error on a keyboard or mouse endpoint leaves it halted until the device is plugged in again. Open files of a pulled stick are not tied to the volume: a descriptor kept across a new mount may point to another file. A stick pulled during a transfer holds the CPU for up to 2 s (the bulk timeout busy-waits). At most 8 device slots, hubs included. No SuperSpeed hubs.
+
+## 74. Input events (branch `m4-input-events`; chapter `lit/input.nw`; issue #68)
+
+**What.** One event format for input devices (`input.h`: time, type, code, value, value2; types key, button, move, wheel) and one file, `/dev/input` (a virtual device like `/dev/kmsg`). `read` returns whole events and waits, or fails with `EAGAIN` with `O_NONBLOCK` (`open` or `fcntl`); `poll` and `select` work. The USB keyboard reports presses and releases (USB usage numbers, modifiers as 0xE0 to 0xE7) besides typing into the terminal as before; the mouse reports movement, buttons and wheel. This replaces the ring in `usbhid.c` that no program could read. `/musl/evtest [read|poll|select]` prints the events.
+
+**Why so simple.** One ring, one writer (timer interrupt), one reader (the window server), so no lock. A blocking read looks again every tick, like `ppoll`; the USB driver is polled once per tick anyway.
+
+**Tested.** `make input-test` (qemu `virt`, `usb-kbd` and `usb-mouse`, keys and mouse through the monitor). Not tested on the board.
+
+**Open.** No exclusive grab (keys reach the terminal and `/dev/input` at the same time, so a window server has to discard its terminal input); two readers share the events; a full ring (256) drops new events, possibly a release; no release when a device is unplugged while a key is held; the keyboard layout is not applied to the events; two keyboards share one "previous report"; `FIONBIO` does not work on `/dev/input`.

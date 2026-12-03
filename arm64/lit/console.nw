@@ -714,6 +714,8 @@ extern void arch_console_run_pending_shell (void);
 extern void key_timeouts (void);              // arch_console.c: wake processes whose waiting for a key has timed out
 extern void futex_timeouts (void);            // linux_abi.c
 
+unsigned arch_input_ms (void) { return (unsigned) system_ticks * 10; }   // time stamp of the input events (input.c)
+
 void arch_clock_tick (void) {                 // called from the timer interrupt, 100 times a second
   system_ticks++;
   key_timeouts ();
