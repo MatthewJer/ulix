@@ -104,20 +104,25 @@ extern int arch_cow_fault (u64 va);
 extern int arch_user_fault (u64 va);
 extern char __kernel_end[];
 
-#define MAX_RAM     (2UL @<< 30)             // the table of frame reference counts has room for 2 GByte
 #define RAM_START   (plat.ram_base)         // from the device tree
 #define RAM_SIZE    (plat.ram_size)
+#define BANK_END(i) (plat.bank[i].base + plat.bank[i].size)
 
 @
 \subsection{frame allocator: bump pointer first, free list for released frames}
 
 <<mmu.c: next_free>>=
-static u64 next_free;                       // physical address
-static unsigned short frame_refs[MAX_RAM / PAGE_SIZE];     // how many page table entries use a frame (COW)
+static u64 next_free;                       // physical address of the first frame that was never used ...
+static int next_bank;                       // ... and the bank it lies in
+static unsigned short *frame_refs;          // how many page table entries use a frame (COW); an entry for every frame from RAM_START to the end of the last bank
 #define REFS(pa)  frame_refs[((pa) - RAM_START) / PAGE_SIZE]
 static u64 free_list = 0;                   // singly linked through the frames themselves
 static long free_list_len = 0;              // how many frames are in it
-long frames_available (void) { return free_list_len + (long) ((RAM_START + RAM_SIZE - next_free) / PAGE_SIZE); }   // frames that can be allocated without evicting a page
+long frames_available (void) {              // frames that can be allocated without evicting a page
+  long n = free_list_len + (long) ((BANK_END (next_bank) - next_free) / PAGE_SIZE);
+  for (int i = next_bank + 1; i < plat.nbanks; i++) n += plat.bank[i].size / PAGE_SIZE;
+  return n;
+}
 long frames_in_use = 0;
 
 u64 arch_ram_frames (void) { return plat.ram_size / PAGE_SIZE; }
@@ -125,6 +130,12 @@ u64 arch_ram_frames (void) { return plat.ram_size / PAGE_SIZE; }
 @
 The kernel map (TTBR1) covers the first GByte of RAM and of devices from the boot code; the others are added
 as 1 GByte blocks: all RAM, and the GByte of each device that the device tree names.
+
+RAM can lie in several banks, and on a Raspberry Pi with 4 or 8 GByte the fourth GByte holds both RAM (up to [[0xfc000000]]) and the
+peripherals (above). The boot code has mapped that GByte as one block of device memory; the RAM in it could then not be cached, and
+unaligned accesses would fault. So [[split_block]] replaces the block by a table of 512 blocks of 2 MByte, each normal or device memory.
+A block that is in use may not be turned into a table directly: the architecture demands that the entry is first made invalid and the
+TLB flushed (``break before make''). Nothing is printed in between, because the UART is in that GByte.
 
 <<mmu.c: kernel_l1>>=
 extern u64 kernel_l1[512];
@@ -134,9 +145,29 @@ static void map_block (u64 pa, int device) {
   kernel_l1[i] = (i @<< 30) | 1 | (device ? (PTE_ATTR (0) | PTE_AF | PTE_PXN | PTE_UXN) : (PTE_ATTR (1) | PTE_SH | PTE_AF));
 }
 
+static u64 split_l2[512] __attribute__ ((aligned (4096)));
+static void split_block (u64 i) {
+  if (split_l2[0]) { printf ("RAM: a second GByte with RAM and devices, its RAM stays device memory\n"); return; }
+  for (u64 j = 0; j < 512; j++) {
+    u64 pa = (i @<< 30) + (j @<< 21);
+    split_l2[j] = pa | 1 | (plat_is_ram (pa, 1UL @<< 21) ? (PTE_ATTR (1) | PTE_SH | PTE_AF) : (PTE_ATTR (0) | PTE_AF | PTE_PXN | PTE_UXN));
+  }
+  kernel_l1[i] = 0;
+  __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
+  kernel_l1[i] = PA (split_l2) | PTE_TABLE;
+  __asm__ volatile ("dsb ishst; isb" ::: "memory");
+}
+
+static void map_ram (u64 base, u64 size) {
+  for (u64 i = base >> 30; i < 512 && (i @<< 30) < base + size; i++) {
+    u64 e = kernel_l1[i];
+    if (!(e & 1)) map_block (i @<< 30, 0);
+    else if ((e & 3) == 1 && (e & PTE_ATTR (7)) == PTE_ATTR (0)) split_block (i);     // a device block of the boot tables
+  }
+}
+
 void platform_map (void) {
-  if (plat.ram_size > MAX_RAM) { printf ("RAM: using %lu of %lu MByte\n", MAX_RAM >> 20, plat.ram_size >> 20); plat.ram_size = MAX_RAM; }
-  for (u64 pa = plat.ram_base & ~((1UL @<< 30) - 1); pa < plat.ram_base + plat.ram_size; pa += 1UL @<< 30) map_block (pa, 0);
+  for (int i = 0; i < plat.nbanks; i++) map_ram (plat.bank[i].base, plat.bank[i].size);
   map_block (plat.gicd, 1);  map_block (plat.gicc, 1);  map_block (plat.gicr, 1);  map_block (plat.gicr + plat.gicr_size, 1);
   map_block (plat.uart, 1);  map_block (plat.rtc, 1);  map_block (plat.sdhci, 1);  map_block (plat.genet, 1);  map_block (plat.rng, 1);  map_block (plat.mbox, 1);
   for (int i = 0; i < plat.nvirtio; i++) map_block (plat.virtio[i], 1);
@@ -148,23 +179,35 @@ void arch_map_device (u64 pa) {                    // a driver that finds its de
   __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
 }
 
-void kstack_reserve (int n);
-void frames_init (void) {
-  next_free = (PA (__kernel_end) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-  printf ("RAM: %lu MByte at 0x%lx, kernel ends at 0x%lx, first free frame 0x%lx\n",
-          RAM_SIZE >> 20, RAM_START, PA (__kernel_end), next_free);
-  kstack_reserve (16);                      // kernel stacks for the first processes, whatever happens to the RAM later
-}
-
 static void zero_page (void *p) {
   u64 *q = p;
   for (int i = 0; i < PAGE_SIZE / 8; i++) q[i] = 0;
 }
 
-static u64 bump (void) {                    // 0 when RAM is used up
-  if (next_free + PAGE_SIZE > RAM_START + RAM_SIZE) return 0;
+void kstack_reserve (int n);
+void frames_init (void) {
+  next_free = (PA (__kernel_end) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+  for (next_bank = 0; next_bank < plat.nbanks - 1 && next_free >= BANK_END (next_bank); next_bank++) ;
+  u64 bytes = (BANK_END (plat.nbanks - 1) - RAM_START) / PAGE_SIZE * sizeof *frame_refs;    // 4 MByte for 8 GByte
+  frame_refs = KVA (next_free);                           // (right behind the kernel)
+  for (u64 i = 0; i < bytes; i += PAGE_SIZE) { zero_page (KVA (next_free));  next_free += PAGE_SIZE; }
+  for (int i = 0; i < plat.nbanks; i++) printf ("RAM bank %d: %lu MByte at 0x%lx\n", i, plat.bank[i].size >> 20, plat.bank[i].base);
+  printf ("RAM: %lu MByte at 0x%lx, kernel ends at 0x%lx, first free frame 0x%lx\n",
+          RAM_SIZE >> 20, RAM_START, PA (__kernel_end), next_free);
+  kstack_reserve (16);                      // kernel stacks for the first processes, whatever happens to the RAM later
+}
+
+// n contiguous frames that were never used, 0 if there are none. What is left of a bank that is too small for them becomes free frames.
+static u64 bump (int n) {
+  while (next_free + n * PAGE_SIZE > BANK_END (next_bank)) {
+    if (next_bank == plat.nbanks - 1) return 0;
+    for (; next_free < BANK_END (next_bank); next_free += PAGE_SIZE) {
+      *(u64 *)KVA (next_free) = free_list;  free_list = next_free;  free_list_len++;
+    }
+    next_free = plat.bank[++next_bank].base;
+  }
   u64 pa = next_free;
-  next_free += PAGE_SIZE;
+  next_free += n * PAGE_SIZE;
   return pa;
 }
 
@@ -184,7 +227,7 @@ u64 alloc_frame_try (void) {
       free_list = *(u64 *)KVA (pa);
       free_list_len--;
     } else {
-      pa = bump ();
+      pa = bump (1);
     }
     if (pa) {
       zero_page (KVA (pa));
@@ -208,6 +251,9 @@ u64 alloc_frame (void) {                    // for callers that cannot handle a 
 }
 
 @
+Devices reach RAM by themselves (DMA), and some cannot address all of it (the mailbox of the Pi takes addresses below 1 GByte). Their
+buffers are static ones of the kernel or are taken with [[alloc_frames_contig]] at boot time, so they lie at the bottom of the first bank.
+
 Kernel stacks are 4 contiguous frames, and contiguous frames can only come from the bump area.  So a stack that is
 given back is kept in a list and used again (when a process has taken all RAM and gives it back, the free list holds
 single frames only), and a few stacks are put aside at boot.  alloc returns 0 when there is no stack.
@@ -222,9 +268,8 @@ u64 kstack_alloc (void) {
     pa = kstack_pool;
     kstack_pool = *(u64 *)KVA (pa);
   } else {
-    if (next_free + KSTACK_FRAMES * PAGE_SIZE > RAM_START + RAM_SIZE) return 0;
-    pa = next_free;
-    next_free += KSTACK_FRAMES * PAGE_SIZE;
+    pa = bump (KSTACK_FRAMES);
+    if (!pa) return 0;
   }
   for (int i = 0; i < KSTACK_FRAMES; i++) { zero_page (KVA (pa + i * PAGE_SIZE)); REFS (pa + i * PAGE_SIZE) = 1; }
   frames_in_use += KSTACK_FRAMES;
@@ -243,11 +288,9 @@ void kstack_reserve (int n) {               // put n stacks aside (called once a
 }
 
 u64 alloc_frames_contig (int n) {           // (boot time) only the bump area is contiguous
-  u64 first = bump ();
+  u64 first = bump (n);
   if (!first) { printf ("out of memory\n"); for (;;) ; }
-  zero_page (KVA (first));
-  REFS (first) = 1;
-  for (int i = 1; i < n; i++) { u64 pa = bump (); if (!pa) { printf ("out of memory\n"); for (;;) ; } zero_page (KVA (pa)); REFS (pa) = 1; }
+  for (int i = 0; i < n; i++) { zero_page (KVA (first + i * PAGE_SIZE)); REFS (first + i * PAGE_SIZE) = 1; }
   frames_in_use += n;
   return first;
 }
