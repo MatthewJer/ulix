@@ -141,6 +141,120 @@ int fb_init (int want_w, int want_h) {
   fb.base = (u8 *) KVA (fb.pa);
   return 0;
 }
+
+<<fb.c: the device /dev/fb0>>
+@
+\section{The frame buffer in a program: \texttt{/dev/fb0}}
+\label{sec:fbdev}
+
+A program that draws (a picture viewer, a game, a graphical toolkit) should not make a system call for every pixel. It opens
+[[/dev/fb0]] and maps the buffer into its own address space with [[mmap]]; from then on a store into memory is a pixel on the screen.
+Before that it has to know what the memory means. We answer the two questions of the Linux frame buffer interface, because programs and
+libraries already ask them (only the numbers and the layout of the structures are taken over, no code): [[FBIOGET_VSCREENINFO]]
+([[0x4600]]) gives width, height, bits per pixel and where red, green and blue sit in a pixel, [[FBIOGET_FSCREENINFO]] ([[0x4602]])
+the length of the buffer and the bytes per line (the \emph{pitch}). The pixel in line $y$ and column $x$ is at byte
+$y\cdot$pitch${}+4x$.
+
+The mapping itself is in [[linux_mmap]] (chapter on musl). Three things differ from other memory:
+\begin{itemize}
+\item the frames belong to the graphics processor, not to the frame allocator: they are not counted, not freed and not paged out
+  ([[free_frame]], chapter \ref{ch:memory}); after [[fork]] parent and child draw on the same screen;
+\item the program's mapping is \emph{not cached} (MAIR attribute 2), so it needs no cache maintenance. The kernel's own mapping stays
+  cached and the console writes its lines back after drawing; mixing the two is tolerable only because of that, and a program and the
+  console should not draw on the same pixels at the same time;
+\item the offset and length must lie inside the buffer, the mapping must be [[MAP_SHARED]] and cannot be executable.
+\end{itemize}
+There is one screen and no owner: every process may open it, and the console keeps writing its text over what a program drew.
+
+<<fb.c: the device /dev/fb0>>=
+int fb_present (void) { return fb.base != 0; }
+
+// the physical address of the bytes off ... off+len of the buffer for mmap (len: whole pages), 0 if they are not all in it
+u64 fb_map_pa (u64 off, u64 len) {
+  u64 size = (fb.size + 4095) & ~4095UL;
+  if (!fb.base || (fb.pa & 4095) || off > size || len > size - off) return 0;
+  return fb.pa + off;
+}
+
+// the two structures of the Linux interface, as arrays of 32 bit words
+int fb_ioctl (unsigned long req, void *arg) {
+  u32 *w = arg;
+  if (!fb.base) return 0;
+  if (req == 0x4600) {                                 // struct fb_var_screeninfo, 160 bytes
+    for (int i = 0; i < 40; i++) w[i] = 0;
+    w[0] = w[2] = fb.w;  w[1] = w[3] = fb.h;           // visible and virtual size
+    w[6] = 32;                                         // bits per pixel
+    w[8] = 16;  w[9] = 8;                              // red: bit offset and length
+    w[11] = 8;  w[12] = 8;                             // green
+    w[14] = 0;  w[15] = 8;                             // blue
+  } else {                                             // struct fb_fix_screeninfo, 80 bytes
+    for (int i = 0; i < 20; i++) w[i] = 0;
+    const char *id = "ulixfb";
+    for (int i = 0; id[i]; i++) ((char *) arg)[i] = id[i];
+    w[4] = (u32) fb.pa;                                // smem_start
+    w[6] = fb.size;                                    // smem_len
+    w[9] = 2;                                          // visual: true colour
+    w[12] = fb.pitch;                                  // line_length
+  }
+  return 1;
+}
+@
+\section{A demonstration: \texttt{libc/fbdemo.c}}
+\label{src:libc/fbdemo.c}
+
+[[/musl/fbdemo]] asks for the format, maps the buffer and draws three bars, red, green and blue, in the upper half of the screen. A
+child process then draws a white square through the mapping that it inherited, which checks that [[fork]] shares the screen. With an
+argument the program waits that many seconds before it unmaps and ends. [[tools/fbmap_test.py]] runs it on the emulated Pi and looks at a
+screen dump.
+
+<<libc/fbdemo.c>>=
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+// the parts of Linux's framebuffer structures that we use (musl has no <linux/fb.h>)
+struct color { uint32_t offset, length, msb_right; };
+struct var_info { uint32_t xres, yres, xres_virtual, yres_virtual, xoffset, yoffset, bits_per_pixel, grayscale;
+                  struct color red, green, blue, transp;  uint32_t rest[20]; };
+struct fix_info { char id[16];  unsigned long smem_start;  uint32_t smem_len, type, type_aux, visual;
+                  uint16_t xpanstep, ypanstep, ywrapstep;  uint32_t line_length;  uint8_t rest[28]; };
+_Static_assert (sizeof (struct var_info) == 160 && sizeof (struct fix_info) == 80, "layout of the framebuffer structures");
+#define FBIOGET_VSCREENINFO 0x4600
+#define FBIOGET_FSCREENINFO 0x4602
+
+int main (int argc, char **argv) {
+  struct var_info var;
+  struct fix_info fix;
+  int fd = open ("/dev/fb0", O_RDWR);
+  if (fd < 0 || ioctl (fd, FBIOGET_VSCREENINFO, &var) || ioctl (fd, FBIOGET_FSCREENINFO, &fix)) { puts ("fbdemo: no screen");  return 1; }
+  printf ("fbdemo: %u x %u, %u bits, pitch %u, red at %u, green at %u, blue at %u\n", var.xres, var.yres, var.bits_per_pixel,
+          fix.line_length, var.red.offset, var.green.offset, var.blue.offset);
+  uint8_t *screen = mmap (0, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (screen == MAP_FAILED) { perror ("fbdemo: mmap");  return 1; }
+  for (unsigned y = 0; y < var.yres / 2; y++) {
+    uint32_t *line = (uint32_t *) (screen + (size_t) y * fix.line_length);
+    for (unsigned x = 0; x < var.xres; x++) line[x] = 0xffu << (x < var.xres / 3 ? 16 : x < 2 * var.xres / 3 ? 8 : 0);
+  }
+  if (fork () == 0) {
+    for (unsigned y = 10; y < 50; y++)
+      for (unsigned x = 10; x < 50; x++) *(uint32_t *) (screen + (size_t) y * fix.line_length + 4 * x) = 0xffffff;
+    _exit (0);
+  }
+  wait (0);
+  int shared = *(uint32_t *) (screen + 20 * fix.line_length + 80) == 0xffffff;
+  int bad = mmap (0, fix.smem_len + 8192, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED;
+  printf ("fbdemo: drawn, child's square %s, too long mapping %s\n", shared ? "seen" : "MISSING", bad ? "refused" : "ACCEPTED");
+  fflush (stdout);
+  if (argc > 1) sleep (atoi (argv[1]));
+  munmap (screen, fix.smem_len);
+  puts ("fbdemo: done");
+  return 0;
+}
 @
 \section{The terminal on the screen (see \texttt{fbcon.c})}
 \label{src:fbcon.c}

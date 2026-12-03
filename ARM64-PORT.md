@@ -1169,3 +1169,16 @@ with 8 GByte, with two NUMA banks of 64 MByte, and with 4 GByte and the Pi's boo
 **Untested on hardware: the 4 GByte and 8 GByte models** (the maintainer has none); their layout is assumed from the firmware's
 documentation. Open: `/memreserve/` and `/reserved-memory` are not read; `/dev/kmem` shows the first bank only; qemu does not show a real
 hole in the fourth GByte, and its raspi4b reports one bank of 960 MByte.
+
+## 74. The frame buffer mapped into a program (branch `m4-ram-fbmmap`; issue #69; chapter `lit/video.nw`)
+
+`/dev/fb0` answers `FBIOGET_VSCREENINFO` (width, height, bits per pixel, colour positions) and `FBIOGET_FSCREENINFO` (length, pitch) with the
+numbers and structure layout of Linux's frame buffer interface, so that existing programs and libraries can ask; `mmap` with `MAP_SHARED`
+maps the buffer. The pages are not cached (MAIR attribute 2), so a program needs no cache maintenance. Frames outside RAM are not reference
+counted, freed or paged out, which makes `fork`, `munmap` and `exit` work without further cases.
+
+Tested: `/musl/fbdemo` and `cd arm64 && python3 tools/fbmap_test.py kernel8-shell.img sd.img` (qemu raspi4b, screen dump).
+
+Open: **not tried on the board**; qemu does not model caches, so the mix of the kernel's cached and the program's uncached mapping is
+unproven. No owner of the screen (any user may open it, the console keeps drawing). No panning, mode setting or `read`/`write` on the
+device. A system call that writes into the mapping goes through the kernel's cached mapping and may not appear at once.

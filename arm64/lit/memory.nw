@@ -30,7 +30,7 @@ typedef unsigned long u64;
 #define PTE_VALID   0x1UL
 #define PTE_TABLE   0x3UL
 #define PTE_PAGE    0x3UL                   // level 3: bits[1:0] = 11
-#define PTE_ATTR(n) ((u64)(n) @<< 2)         // MAIR index: 0 = device, 1 = normal
+#define PTE_ATTR(n) ((u64)(n) @<< 2)         // MAIR index: 0 = device, 1 = normal, 2 = normal, not cached (a mapped frame buffer)
 #define PTE_AP_USER (1UL @<< 6)              // AP[1]: accessible from EL0
 #define PTE_RO      (1UL @<< 7)              // AP[2]: read-only
 #define PTE_SH      (3UL @<< 8)
@@ -296,10 +296,13 @@ u64 alloc_frames_contig (int n) {           // (boot time) only the bump area is
 }
 
 @
-give up one reference; the frame is free when nobody uses it any more
+give up one reference; the frame is free when nobody uses it any more. A page table can also point at memory that is not RAM of the
+allocator, the frame buffer that a program has mapped (chapter \ref{ch:video}): such a frame has no reference count, is never freed and,
+with a count of 0, never paged out.
 
 <<mmu.c: free_frame>>=
 void free_frame (u64 pa) {
+  if (!plat_is_ram (pa, PAGE_SIZE)) return;
   if (REFS (pa) == 0) { printf ("[kernel] BUG: free_frame (0x%lx) of a frame that is free already (caller 0x%lx)\n", pa, (u64) __builtin_return_address (0));  return; }
   if (--REFS (pa) > 0) return;
   *(u64 *)KVA (pa) = free_list;
@@ -308,8 +311,8 @@ void free_frame (u64 pa) {
   frames_in_use--;
 }
 
-void get_frame (u64 pa)       { REFS (pa)++; }                  // one more user of the frame (fork shares pages)
-int  frame_refcount (u64 pa)  { return REFS (pa); }
+void get_frame (u64 pa)       { if (plat_is_ram (pa, PAGE_SIZE)) REFS (pa)++; }          // one more user of the frame (fork shares pages)
+int  frame_refcount (u64 pa)  { return plat_is_ram (pa, PAGE_SIZE) ? REFS (pa) : 0; }
 
 @
 \subsection{page tables}

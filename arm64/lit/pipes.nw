@@ -144,8 +144,8 @@ does not know them), but \texttt{open} finds them.
 
 <<pipes.c: virtual devices>>=
 #define FS_VDEV   5                           // /dev/null, /dev/zero, /dev/random and /dev/urandom
-static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg" };
-enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEVS };
+static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg", "/dev/fb0" };
+enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEV_FB, VDEVS };
 
 // /dev/kmsg: the kernel log, the last 16 KByte that the console showed, from the oldest on. Opening it starts at the beginning, a read returns what is there and 0 at the end
 // (so that cat stops). One reader at a time.
@@ -164,10 +164,13 @@ static int cpustat_text (char *out) {
 }
 
 static int is_vdev (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_VDEV; }
+int is_fbdev (int gfd) { return gfd == ((FS_VDEV << 8) | VDEV_FB); }      // /dev/fb0: mmap and ioctl (chapter "Screen")
+extern int fb_present (void);
 
 static int vdev_read (int gfd, void *buf, int n) {
   switch (gfd & 0xff) {
     case VDEV_NULL: return 0;                                            // end of file
+    case VDEV_FB: return 0;                                              // the pixels are reached with mmap, not read
     case VDEV_ZERO: memset (buf, 0, n);  return n;
     case VDEV_KMSG: {
       unsigned oldest = klog_head > KLOG_SIZE ? klog_head - KLOG_SIZE : 0;
@@ -195,7 +198,7 @@ static int vdev_write (int gfd, void *buf, int n) { return n; }          // ever
 int u_open (char *path, int oflag, int open_link) {
   char kp0[FS_PATH];  path = (char *) kpath (path, kp0);
   for (int k = 0; k < VDEVS; k++)
-    if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_KMSG) kmsg_pos = 0;  return (FS_VDEV << 8) | k; }
+    if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_FB && !fb_present ()) break;  if (k == VDEV_KMSG) kmsg_pos = 0;  return (FS_VDEV << 8) | k; }
   fs_enter ();  int r = book_u_open (path, oflag, open_link);  fs_leave ();
   return r;
 }
