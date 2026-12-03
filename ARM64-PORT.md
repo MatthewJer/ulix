@@ -1192,7 +1192,7 @@ with 8 GByte, with two NUMA banks of 64 MByte, and with 4 GByte and the Pi's boo
 documentation. Open: `/memreserve/` and `/reserved-memory` are not read; `/dev/kmem` shows the first bank only; qemu does not show a real
 hole in the fourth GByte, and its raspi4b reports one bank of 960 MByte.
 
-## 74. The frame buffer mapped into a program (branch `m4-ram-fbmmap`; issue #69; chapter `lit/video.nw`)
+## 76. The frame buffer mapped into a program (branch `m4-ram-fbmmap`; issue #69; chapter `lit/video.nw`)
 
 `/dev/fb0` answers `FBIOGET_VSCREENINFO` (width, height, bits per pixel, colour positions) and `FBIOGET_FSCREENINFO` (length, pitch) with the
 numbers and structure layout of Linux's frame buffer interface, so that existing programs and libraries can ask; `mmap` with `MAP_SHARED`
