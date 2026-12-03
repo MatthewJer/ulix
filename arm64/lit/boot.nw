@@ -468,10 +468,14 @@ The complete file is put together from these parts:
 
 #define MAX_CPUS    8
 #define MAX_VIRTIO  32
+#define MAX_BANKS   8
+
+struct bank { u64 base, size; };             // a piece of RAM without holes
 
 struct platform {
   int dt_ok;                     // 1: values come from a device tree, 0: defaults of the qemu "virt" machine
-  u64 ram_base, ram_size;
+  u64 ram_base, ram_size;        // the lowest address of RAM, and the RAM of all banks together
+  int nbanks;  struct bank bank[MAX_BANKS];      // sorted by address
   int gic_version;               // 2 or 3
   u64 gicd, gicc, gicr, gicr_size;
   u64 uart;  int uart_irq;       // PL011 and its interrupt number (INTID)
@@ -496,6 +500,7 @@ extern struct platform plat;
 extern u64 boot_dtb;
 
 void dt_init (u64 blob_pa);
+int  plat_is_ram (u64 pa, u64 size);
 #endif
 
 @
@@ -856,7 +861,7 @@ void kmain (void) {
   printf ("Running at EL%d, sizeof(void*) = %d, kmain at 0x%lx (upper half)\n",
           (int)(el >> 2), (int)sizeof (void *), (u64)kmain);
   if (plat.dt_ok)
-    printf ("Device tree: %d MByte RAM at 0x%lx, %d CPU(s), GICv%d, %d virtio device(s)\n", (int)(plat.ram_size >> 20), plat.ram_base,
+    printf ("Device tree: %d MByte RAM at 0x%lx in %d bank(s), %d CPU(s), GICv%d, %d virtio device(s)\n", (int)(plat.ram_size >> 20), plat.ram_base, plat.nbanks,
             plat.ncpus, plat.gic_version, plat.nvirtio);
   else
     printf ("No device tree: using the defaults of the qemu virt machine\n");

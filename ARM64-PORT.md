@@ -1175,4 +1175,19 @@ Test: `make stress-test` (modes `fs:/tmp` and `mmap` at 4:1:64 hit all of them).
 
 **Tested.** `make input-test` (qemu `virt`, `usb-kbd` and `usb-mouse`, keys and mouse through the monitor). Not tested on the board.
 
-**Open.** No exclusive grab (keys reach the terminal and `/dev/input` at the same time, so a window server has to discard its terminal input); two readers share the events; a full ring (256) drops new events, possibly a release; no release when a device is unplugged while a key is held; the keyboard layout is not applied to the events; two keyboards share one "previous report"; `FIONBIO` does not work on `/dev/input`.
+**Open.** No exclusive grab (keys reach the terminal and `/dev/input` at the same time, so a window server has to discard its terminal input); two readers share the events; a full ring (256) drops new events, possibly a release; the keyboard layout is not applied to the events; two keyboards share one "previous report"; `FIONBIO` does not work on `/dev/input`.
+
+## 75. Every RAM size of the Pi 4B (branch `m4-ram-fbmmap`; issue #70)
+
+`dt.c` collects all entries of all memory nodes as *banks* (sorted, cut to 2 MByte); before, only one entry survived and RAM was capped at
+2 GByte. The frame allocator walks from bank to bank, and the table of reference counts is made at boot, as big as the span of RAM needs
+(4 MByte for 8 GByte). If RAM shares a GByte with devices (the fourth GByte of a Pi with 4 or 8 GByte, mapped as device memory by the boot
+code), that block is split into 2 MByte blocks. DMA buffers are static or taken at boot, so they stay at the bottom of the first bank.
+`free` computes in 64 bit.
+
+Tested: `sh arm64/tools/dt_host_test.sh` (trees like those of the firmware for 1, 2, 4, 8 GByte); kernel tests in qemu on raspi4b, on virt
+with 8 GByte, with two NUMA banks of 64 MByte, and with 4 GByte and the Pi's boot tables (forces the split).
+
+**Untested on hardware: the 4 GByte and 8 GByte models** (the maintainer has none); their layout is assumed from the firmware's
+documentation. Open: `/memreserve/` and `/reserved-memory` are not read; `/dev/kmem` shows the first bank only; qemu does not show a real
+hole in the fourth GByte, and its raspi4b reports one bank of 960 MByte.
