@@ -256,7 +256,7 @@ static int vdev_write (int gfd, void *buf, int n) {
 int u_open (char *path, int oflag, int open_link) {
   char kp0[FS_PATH];  path = (char *) kpath (path, kp0);
   for (int k = 0; k < VDEVS; k++)
-    if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_KMSG) kmsg_pos = 0;  if (k == VDEV_INPUT) input_flush ();  return (FS_VDEV << 8) | k; }
+    if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_FB && !fb_present ()) break;  if (k == VDEV_KMSG) kmsg_pos = 0;  if (k == VDEV_INPUT) input_flush ();  if (k == VDEV_AUDIO) audio_open ();  return (FS_VDEV << 8) | k; }
   fs_enter ();  int r = book_u_open (path, oflag, open_link);  fs_leave ();
   return r;
 }

@@ -38,7 +38,7 @@ try:
     expect(s, b'$ ', 'a shell prompt', 200)
     log = b''
     for c in b'/musl/fbdemo 8\r': s.send(bytes([c])); time.sleep(0.05)
-    expect(s, b'too long mapping', 'fbdemo mapped the buffer and drew')
+    expect(s, b'too long mapping refused', 'fbdemo mapped the buffer and drew')
     for l in log.split(b'\n'):
         if b'fbdemo:' in l: print('        ' + l.decode(errors='replace').strip())
     check(b"child's square seen, too long mapping refused" in log, 'fork shares the screen; a mapping past the end is refused')
