@@ -162,6 +162,7 @@ extern void syscall_resign (context_t *r), syscall_sigreturn (context_t *r);
 extern void arch_resign (void), arch_poll_pause (void);
 extern int  pfd2gfd (int pfd);
 extern int  is_sock (int gfd), sock_is_nonblock (int gfd);                // sockets.c (used by fcntl and ioctl)
+extern long audio_ioctl (int gfd, unsigned long req, void *arg);              // pipes.c: /dev/audio (chapter "Sound")
 extern void sock_set_nonblock (int gfd, int on);
 extern int  is_input (int gfd), input_pending (void);       // pipes.c, input.c: /dev/input
 extern void input_set_nonblock (int pfd, int on);
@@ -1457,6 +1458,11 @@ static long linux_ioctl (int fd, unsigned long req, unsigned short *ws) {
   if ((req == 0x4600 || req == 0x4602) && is_fbdev (pfd2gfd (fd))) {        // FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO
     if (!user_ok ((u64) ws, req == 0x4600 ? 160 : 80, 1)) return -LE_EFAULT;
     return fb_ioctl (req, ws) ? 0 : -LE_ENOTTY;
+  }
+  if (req >= 0x4101 && req <= 0x4103) {                        // AUDIO_SETRATE, AUDIO_DRAIN, AUDIO_GETSTAT
+    if (req != 0x4102 && !user_ok ((u64) ws, req == 0x4101 ? 4 : 20, req == 0x4103)) return -LE_EFAULT;
+    long r = audio_ioctl (pfd2gfd (fd), req, ws);
+    return r == -25 ? -LE_ENOTTY : r;
   }
   if (req == FIONBIO && is_sock (pfd2gfd (fd))) {              // non-blocking mode of a socket: *(int *) arg
     if (!user_ok ((u64) ws, 4, 0)) return -LE_EFAULT;

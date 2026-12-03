@@ -136,3 +136,8 @@ libc/stress.c
 input.h
 input.c
 libc/evtest.c
+audioring.h
+audio.h
+audio.c
+pwmaudio.c
+libc/play.c

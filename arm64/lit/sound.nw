@@ -1,0 +1,521 @@
+\chapter{Sound: /dev/audio and PWM audio}
+\label{ch:sound}
+
+A program makes a sound by writing numbers: the \emph{samples} of the wave, a few ten thousand per second. Ulix takes one format only:
+signed 16 bit, little endian, two channels (left, right), 44100 or 48000 \emph{frames} (pairs of samples) per second. The idea of the interface
+is that of the BSD [[audio(4)]] driver: open [[/dev/audio]], set the rate with [[ioctl]], [[write]] the samples, and the write sleeps while
+there is no room. There is no recording, no volume control and no mixing: two programs that write at once are heard interleaved.
+
+\section{Which hardware, and where the code comes from}
+
+The Pi~4B can make sound over HDMI, over I2S, over USB and on the 3.5\,mm jack. The jack is the simplest: it is connected (through a small
+filter) to the two outputs of the pulse width modulator PWM1 on GPIO~40 and~41. A PWM output switches a pin on and off very fast; the
+fraction of the time it is on, averaged by the filter, is the voltage. So a sample is simply the number of clock cycles, out of a fixed
+\emph{range}, for which the pin is high.
+
+The audio drivers of FreeBSD ([[bcm2835_audio.c]]) and NetBSD ([[bcm2835_vcaudio.c]]) for the Pi do not touch this hardware: they send the
+samples to the firmware of the graphics processor (VCHIQ), which this project excludes. FreeBSD and NetBSD do have PWM drivers
+([[bcm2835_pwm.c]]), but not for sound. Circle has working sound drivers, but is GPL-3.0 and was not used. The driver below is therefore
+new code, written from the \emph{BCM2711 ARM Peripherals} datasheet (PWM, DMA, GPIO, [[PACTL_CS]]); the clock manager registers, which the
+datasheet leaves out, are the well-known ones of the BCM2835.
+
+\section{The ring buffer}
+\label{src:audioring.h}
+
+Between the program and the hardware sits a ring of frames. The program puts frames in, the driver takes them out, one \emph{period} at a
+time. If there are not enough, the rest of the period is silence (an \emph{underrun}). A frame is one 32 bit word: the left sample in the low
+half, the right one in the high half, exactly the bytes that the program writes. The two indexes only ever grow; their difference is the
+fill level. The file has no kernel code in it, so that it can be tested on the host ([[tools/audio_ring_test.c]]).
+
+<<audioring.h>>=
+#ifndef AUDIORING_H
+#define AUDIORING_H
+#define RING_FRAMES 8192u                  // a power of two; 170 ms at 48 kHz
+
+struct audio_ring {
+  unsigned int head, tail;                 // frames ever put in, frames ever taken out
+  unsigned int frame[RING_FRAMES];
+};
+
+static inline unsigned ring_count (const struct audio_ring *r) { return r->head - r->tail; }
+
+static inline unsigned ring_put (struct audio_ring *r, const unsigned int *f, unsigned n) {       // returns how many fitted
+  unsigned room = RING_FRAMES - ring_count (r);
+  if (n > room) n = room;
+  for (unsigned i = 0; i < n; i++) r->frame[r->head++ % RING_FRAMES] = f[i];
+  return n;
+}
+
+static inline unsigned ring_get (struct audio_ring *r, unsigned int *f, unsigned n) {   // fills all n (with silence), returns how many were real
+  unsigned have = ring_count (r);
+  if (have > n) have = n;
+  for (unsigned i = 0; i < n; i++) f[i] = i < have ? r->frame[r->tail++ % RING_FRAMES] : 0;
+  return have;
+}
+#endif
+@
+
+\section{The device and its drivers}
+
+A driver has three functions: [[start]] the output at a rate, [[stop]] it, and (for diagnosis) [[dump]] its registers. While it runs it
+calls [[audio_period]] whenever it wants the next period. When several periods in a row were empty, everything has been played and the
+output is stopped.
+
+\label{src:audio.h}
+<<audio.h>>=
+#ifndef AUDIO_H
+#define AUDIO_H
+#define AUDIO_PERIOD   1024                // frames that a driver fetches at once (21 ms at 48 kHz)
+#define AUDIO_SETRATE  0x4101              // ioctl: int *, 44100 or 48000 (waits until the sound before it is over)
+#define AUDIO_DRAIN    0x4102              // ioctl: wait until everything has been played
+#define AUDIO_GETSTAT  0x4103              // ioctl: struct audio_stat *
+
+struct audio_stat { unsigned int rate, played, underruns, running, pwm; };   // frames fetched, short periods, 1: output runs, 1: real PWM
+
+struct audio_driver {
+  const char *name;
+  int  (*start) (int rate);                // 0: running
+  void (*stop) (void);
+  void (*dump) (void);
+};
+
+extern int audio_irq;                      // interrupt number of the DMA channel, 0: none
+void audio_open (void);
+int  audio_write (const void *buf, int n); // takes what fits, returns the bytes taken (0: full), -1: the output is broken
+int  audio_idle (void);                    // 1: nothing left to play
+void audio_set_rate (int rate);            // only while idle
+void audio_stat_get (struct audio_stat *s);
+void audio_tick (void);                    // from the timer, 100 times a second
+int  audio_period (unsigned int *frames);  // for the driver: the next period; 0: stop now
+void audio_pwm_irq (void);
+const struct audio_driver *pwm_probe (void);   // 0: this machine has no PWM audio
+extern void pipe_wake (void);              // pipes.c: the writers that sleep look again
+#endif
+@
+
+\label{src:audio.c}
+The output does not start with the first byte: the driver would find a nearly empty ring and play a gap. It starts when the ring holds
+four periods, or, for a short sound, when nothing has been written for a few timer ticks.
+
+<<audio.c>>=
+#include "ulix.h"
+#include "audio.h"
+#include "audioring.h"
+
+static struct audio_ring ring;
+static const struct audio_driver *drv;
+static struct audio_stat st = { 48000, 0, 0, 0, 0 };
+static int quiet_periods;                  // periods in a row without any frame
+static int ticks_since_write, ticks_since_period;
+static int broken;                         // the hardware stopped asking for data
+static unsigned char carry[4];             // a write may end in the middle of a frame
+static int ncarry;
+
+<<the null driver>>
+
+void audio_open (void) {
+  if (!drv) {                              // the first open looks for the hardware
+    drv = pwm_probe ();
+    st.pwm = drv != 0;
+    if (!drv) drv = &null_driver;
+    printf ("audio: driver %s\n", drv->name);
+  }
+  broken = 0;  ncarry = 0;
+}
+
+static void start (void) {
+  quiet_periods = 0;  ticks_since_period = 0;
+  st.running = 1;
+  printf ("audio: start, %u Hz, %u frames waiting\n", st.rate, ring_count (&ring));
+  if (drv->start (st.rate) != 0) { printf ("audio: the driver did not start\n");  st.running = 0;  broken = 1;  ring.tail = ring.head; }
+}
+
+static void stop (void) {
+  drv->stop ();
+  st.running = 0;
+  printf ("audio: stop, %u frames played since boot, %u underruns\n", st.played, st.underruns);
+  pipe_wake ();
+}
+
+int audio_period (unsigned int *frames) {
+  unsigned real = ring_get (&ring, frames, AUDIO_PERIOD);
+  ticks_since_period = 0;
+  st.played += real;
+  if (real == 0) quiet_periods++;
+  else { quiet_periods = 0;  if (real < AUDIO_PERIOD) st.underruns++; }
+  if (real) pipe_wake ();                  // there is room again
+  if (quiet_periods > 4) { stop ();  return 0; }          // more than the buffers of any driver: all has been heard
+  return 1;
+}
+
+int audio_write (const void *buf, int n) {
+  const unsigned char *p = buf;
+  int done = 0;
+  if (broken) return -1;
+  ticks_since_write = 0;
+  while (done < n && ring_count (&ring) < RING_FRAMES) {
+    unsigned int f[128];  unsigned k = 0;  // copy first: reading the program's buffer may fault
+    while (k < 128 && ring_count (&ring) + k < RING_FRAMES && done < n) {
+      carry[ncarry++] = p[done++];
+      if (ncarry == 4) { f[k++] = carry[0] | carry[1] << 8 | carry[2] << 16 | (unsigned) carry[3] << 24;  ncarry = 0; }
+    }
+    ring_put (&ring, f, k);
+  }
+  if (!st.running && ring_count (&ring) >= 4 * AUDIO_PERIOD) start ();
+  return done;
+}
+
+void audio_tick (void) {
+  if (!drv) return;
+  if (!st.running) {
+    if (ring_count (&ring) > 0 && ++ticks_since_write >= 5) start ();
+    return;
+  }
+  if (drv == &null_driver) { null_tick ();  return; }
+  if (++ticks_since_period > 100) {        // a second without a request: say what the registers look like and give up
+    printf ("audio: no DMA interrupt for a second\n");
+    drv->dump ();
+    broken = 1;  ring.tail = ring.head;
+    stop ();
+  }
+}
+
+int audio_idle (void) { return !st.running && ring_count (&ring) == 0; }
+void audio_set_rate (int rate) { st.rate = rate; }
+void audio_stat_get (struct audio_stat *s) { *s = st; }
+@
+
+Without PWM hardware (qemu's [[virt]] machine, and also [[raspi4b]], which does not emulate the PWM) the \emph{null driver} takes the
+frames at the right speed, paced by the timer, and throws them away. Everything above the driver, including the sleeping writer, can so be
+tested without hardware.
+
+<<the null driver>>=
+static int null_due;                       // frames that "have been played" and are not fetched yet
+static int  null_start (int rate) { null_due = 0;  return 0; }
+static void null_stop (void) { }
+static void null_dump (void) { }
+static const struct audio_driver null_driver = { "null (no PWM here: the samples are thrown away)", null_start, null_stop, null_dump };
+
+static void null_tick (void) {
+  static unsigned int scratch[AUDIO_PERIOD];
+  null_due += st.rate / 100;
+  while (null_due >= AUDIO_PERIOD) {
+    null_due -= AUDIO_PERIOD;
+    if (!audio_period (scratch)) return;
+  }
+}
+@
+
+\section{The PWM driver of the Pi 4B}
+\label{src:pwmaudio.c}
+
+Five pieces of hardware have to be set up:
+\begin{enumerate}
+\item \textbf{GPIO}: pins 40 and 41 get their function ALT0, [[PWM1_0]] and [[PWM1_1]].
+\item \textbf{Clock manager}: the PWM clock is PLLD (750\,MHz on the BCM2711) divided by 6, 125\,MHz. One sample lasts [[range]] cycles, so
+the range is 125\,MHz divided by the rate: 2604 at 48\,kHz (a little more than 11 bits). The 54\,MHz oscillator would leave only 10 bits.
+\item \textbf{PWM1}: both channels take their values from one FIFO, alternately: first channel~1, then channel~2. When the FIFO runs low it
+asks for data with a \emph{DREQ} signal.
+\item \textbf{DMA}: channel 5 copies memory to the FIFO, paced by DREQ~1. DREQ~1 is shared with a display interface; bit~23 of [[PACTL_CS]]
+gives it to PWM1.
+\item \textbf{Interrupt}: channel 5 is SPI~85 of the GIC, interrupt 117.
+\end{enumerate}
+
+The DMA engine reads its orders from \emph{control blocks} in memory. Four blocks, one per buffer, form a circle, and each raises an
+interrupt when it is done; the handler refills every buffer that the engine has left (more than one if an interrupt was late). The engine is
+not coherent with the caches, so buffers and control blocks are written back after every change. It sees memory at [[0xC0000000]] (the
+first GByte, past the cache of the graphics processor) and the peripherals at [[0x7E000000]], not at the addresses of the cores.
+
+The messages of the driver end up in [[/dev/kmsg]]. If a sound is not audible, they tell whether the clock runs, whether interrupts arrive
+and at which rate.
+
+<<pwmaudio.c>>=
+#include "ulix.h"
+#include "plat.h"
+#include "gic.h"
+#include "cache.h"
+#include "delay.h"
+#include "audio.h"
+
+#define PERI        0xFE000000UL
+#define REG(off)    (*(volatile u32 *)(KERNEL_VA + PERI + (off)))
+#define DMA_CHANNEL 5
+#define DMA_CS      REG (0x007000 + 0x100 * DMA_CHANNEL + 0x00)
+#define DMA_CONBLK  REG (0x007000 + 0x100 * DMA_CHANNEL + 0x04)
+#define DMA_DEBUG   REG (0x007000 + 0x100 * DMA_CHANNEL + 0x20)
+#define DMA_ENABLE  REG (0x007ff0)
+#define CM_PWMCTL   REG (0x1010a0)
+#define CM_PWMDIV   REG (0x1010a4)
+#define GPFSEL4     REG (0x200010)
+#define PACTL_CS    REG (0x204e00)
+#define PWM_CTL     REG (0x20c800)
+#define PWM_STA     REG (0x20c804)
+#define PWM_DMAC    REG (0x20c808)
+#define PWM_RNG1    REG (0x20c810)
+#define PWM_RNG2    REG (0x20c820)
+#define PWM_FIFO_BUS 0x7e20c818u           // the FIFO as the DMA engine sees it
+
+#define CM_PASSWD   0x5a000000u            // writes to the clock manager are ignored without it
+#define CM_SRC_PLLD 6
+#define CM_ENAB     0x10
+#define CM_BUSY     0x80
+#define PWM_CLOCK   125000000              // 750 MHz / 6
+
+#define CTL_PWEN1   (1u << 0)
+#define CTL_USEF1   (1u << 5)
+#define CTL_CLRF    (1u << 6)
+#define CTL_PWEN2   (1u << 8)
+#define CTL_USEF2   (1u << 13)
+
+#define CS_ACTIVE   (1u << 0)
+#define CS_END      (1u << 1)
+#define CS_INT      (1u << 2)
+#define CS_GO       (CS_ACTIVE | (8u << 16) | (15u << 20) | (1u << 28))    // priorities; wait for outstanding writes
+#define CS_RESET    (1u << 31)
+#define TI          ((1u << 0) | (1u << 3) | (1u << 6) | (1u << 8) | (1u << 16))   // interrupt, wait for answer, paced by DREQ at the destination, count up the source, DREQ 1
+
+#define BUFFERS     4
+#define BUS(p)      ((u32) (PA (p) | 0xC0000000UL))
+
+struct control_block { u32 ti, source, dest, length, stride, next, pad[2]; };
+static struct control_block cb[BUFFERS] __attribute__ ((aligned (64)));
+static u32 words[BUFFERS][2 * AUDIO_PERIOD] __attribute__ ((aligned (64)));     // channel 1, channel 2, channel 1 ...
+static u32 range;
+static int next_buffer;                    // the oldest buffer that has not been refilled
+static u32 interrupts;
+static u64 started_at;
+int audio_irq;
+
+static u64 microseconds (void) {
+  u64 f, c;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f));
+  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (c));
+  return c / (f / 1000000);
+}
+
+static void pwm_dump (void) {
+  printf ("audio: CM ctl %x div %x, GPFSEL4 %x, PACTL %x\n", CM_PWMCTL, CM_PWMDIV, GPFSEL4, PACTL_CS);
+  printf ("audio: PWM ctl %x sta %x dmac %x range %u %u\n", PWM_CTL, PWM_STA, PWM_DMAC, PWM_RNG1, PWM_RNG2);
+  printf ("audio: DMA cs %x conblk %x debug %x enable %x, %u interrupts\n", DMA_CS, DMA_CONBLK, DMA_DEBUG, DMA_ENABLE, interrupts);
+}
+@
+
+A sample is signed, a PWM value counts from 0 to [[range]]: silence is half of the range. Which of the two channels is the left one of the
+jack is a matter of the board's wiring; the test program below says what it plays where, and if the answer is the wrong way round, the two
+lines in [[fill]] are exchanged.
+
+<<pwmaudio.c>>=
+static int fill (int b) {
+  static unsigned int frames[AUDIO_PERIOD];
+  if (!audio_period (frames)) return 0;
+  for (int i = 0; i < AUDIO_PERIOD; i++) {
+    int left = (short) (frames[i] & 0xffff), right = (short) (frames[i] >> 16);
+    words[b][2 * i]     = (u32) (left + 32768) * range >> 16;
+    words[b][2 * i + 1] = (u32) (right + 32768) * range >> 16;
+  }
+  cache_clean (words[b], sizeof words[b]);
+  return 1;
+}
+
+static int pwm_start (int rate) {
+  range = (PWM_CLOCK + rate / 2) / rate;
+  GPFSEL4 = (GPFSEL4 & ~0x3fu) | 4 | (4 << 3);          // GPIO 40 and 41: ALT0
+
+  PWM_CTL = 0;  delay_us (10);                          // the PWM must be off while its clock changes
+  CM_PWMCTL = CM_PASSWD | CM_SRC_PLLD;                  // clock off
+  for (int t = 0; (CM_PWMCTL & CM_BUSY) && t < 1000; t++) delay_us (1);
+  CM_PWMDIV = CM_PASSWD | (6 << 12);
+  CM_PWMCTL = CM_PASSWD | CM_SRC_PLLD;
+  CM_PWMCTL = CM_PASSWD | CM_SRC_PLLD | CM_ENAB;
+  delay_us (100);
+  if (!(CM_PWMCTL & CM_BUSY)) { printf ("audio: the PWM clock does not run\n");  pwm_dump ();  return -1; }
+
+  PWM_RNG1 = range;  PWM_RNG2 = range;
+  PWM_CTL = CTL_CLRF;  delay_us (10);
+  PWM_STA = ~0u;                                        // forget old errors
+  PWM_DMAC = (1u << 31) | (7 << 8) | 7;                 // DMA on; panic and request thresholds
+  PACTL_CS |= 1u << 23;                                 // DREQ 1 belongs to PWM1
+
+  DMA_ENABLE |= 1u << DMA_CHANNEL;
+  DMA_CS = CS_RESET;  delay_us (10);
+  DMA_DEBUG = 7;                                        // clear the error bits
+  DMA_CS = CS_END | CS_INT;
+  next_buffer = 0;  interrupts = 0;
+  for (int b = 0; b < BUFFERS; b++) {
+    cb[b] = (struct control_block) { TI, BUS (words[b]), PWM_FIFO_BUS, sizeof words[b], 0, BUS (&cb[(b + 1) % BUFFERS]), {0, 0} };
+    if (!fill (b)) return 0;                            // (cannot happen: the first periods hold what was written)
+  }
+  cache_clean (cb, sizeof cb);
+  DMA_CONBLK = BUS (&cb[0]);
+  gic_enable (audio_irq);
+  started_at = microseconds ();
+  DMA_CS = CS_GO;
+  PWM_CTL = CTL_PWEN1 | CTL_USEF1 | CTL_PWEN2 | CTL_USEF2;
+  pwm_dump ();
+  return 0;
+}
+
+static void pwm_stop (void) {
+  u64 us = microseconds () - started_at;
+  if (interrupts && us) printf ("audio: %u interrupts in %u ms: the output ran at about %u Hz\n", interrupts, (u32) (us / 1000),
+                                (u32) ((u64) interrupts * AUDIO_PERIOD * 1000000 / us));
+  DMA_CS = CS_RESET;
+  PWM_CTL = 0;
+}
+
+void audio_pwm_irq (void) {
+  u32 cs = DMA_CS;
+  if (!(cs & CS_INT)) return;
+  DMA_CS = CS_GO | CS_INT | CS_END;                     // acknowledge, keep running
+  interrupts++;
+  if (interrupts == 1) printf ("audio: first DMA interrupt, cs %x, PWM sta %x\n", cs, PWM_STA);
+  u32 current = DMA_CONBLK;
+  for (int n = 0; n < BUFFERS && BUS (&cb[next_buffer]) != current; n++) {
+    if (!fill (next_buffer)) return;                    // all played: audio_period has stopped us
+    next_buffer = (next_buffer + 1) % BUFFERS;
+  }
+}
+@
+
+The driver is only used on a BCM2711, recognised by the address of its mailbox, which the device tree gave us (the peripherals around it are
+in the same GByte, which [[platform_map]] has mapped already). qemu's [[raspi4b]] has the right addresses but no PWM: a register that does
+not keep what is written to it tells the two apart.
+
+<<pwmaudio.c>>=
+static const struct audio_driver pwm_driver = { "PWM1 on the 3.5 mm jack", pwm_start, pwm_stop, pwm_dump };
+
+const struct audio_driver *pwm_probe (void) {
+  if (plat.mbox != PERI + 0x00b880) return 0;
+  PWM_RNG1 = 1234;
+  u32 back = PWM_RNG1;
+  if (back != 1234) { printf ("audio: no PWM1 here (the range register reads %u)\n", back);  return 0; }
+  audio_irq = 32 + 80 + DMA_CHANNEL;
+  return &pwm_driver;
+}
+@
+
+\section{A test program: \texttt{play}}
+\label{src:libc/play.c}
+
+[[/musl/play]] plays a sine tone: one second on the left, one on the right, one on both, so that swapped or dead channels are heard.
+[[play FILE.wav]] plays a WAV file with 16 bit PCM, one or two channels, 44.1 or 48\,kHz. [[play -w FILE.wav]] first writes a small WAV file
+(four rising notes, mono, 44.1\,kHz) and plays it, so no binary file is needed on the disk.
+
+<<libc/play.c>>=
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#define AUDIO_SETRATE 0x4101
+#define AUDIO_DRAIN   0x4102
+#define AUDIO_GETSTAT 0x4103
+struct audio_stat { unsigned rate, played, underruns, running, pwm; };
+
+static int audio;
+
+static void die (const char *what) { printf ("play: %s\n", what);  exit (1); }
+
+static void send (const short *s, int bytes) {
+  const char *p = (const char *) s;
+  while (bytes > 0) {
+    int k = write (audio, p, bytes);
+    if (k <= 0) die ("write to /dev/audio failed (see cat /dev/kmsg)");
+    p += k;  bytes -= k;
+  }
+}
+
+static void set_rate (int rate) {
+  if (ioctl (audio, AUDIO_SETRATE, &rate) != 0) die ("only 44100 and 48000 Hz");
+}
+
+static void tone (double hz, int rate, int left, int right) {          // one second
+  static short buf[2 * 480];
+  for (int done = 0; done < rate; ) {
+    int n = rate - done < 480 ? rate - done : 480;
+    for (int i = 0; i < n; i++) {
+      short v = (short) (8000 * sin (2 * M_PI * hz * (done + i) / rate));
+      buf[2 * i] = left ? v : 0;  buf[2 * i + 1] = right ? v : 0;
+    }
+    send (buf, 4 * n);
+    done += n;
+  }
+}
+@
+
+A WAV file is a list of chunks, each with a name of four letters and a length; [[fmt ]] describes the samples, [[data]] holds them.
+
+<<libc/play.c>>=
+static unsigned le (const unsigned char *p, int n) { unsigned v = 0;  while (n--) v = v << 8 | p[n];  return v; }
+static void put (unsigned char *p, unsigned v, int n) { while (n--) { *p++ = v;  v >>= 8; } }
+
+static void write_wav (const char *name) {
+  enum { RATE = 44100, N = RATE };                      // one second
+  static short s[N];
+  unsigned char h[44];
+  memcpy (h, "RIFF....WAVEfmt ", 16);
+  put (h + 4, 36 + sizeof s, 4);  put (h + 16, 16, 4);  put (h + 20, 1, 2);  put (h + 22, 1, 2);
+  put (h + 24, RATE, 4);  put (h + 28, 2 * RATE, 4);  put (h + 32, 2, 2);  put (h + 34, 16, 2);
+  memcpy (h + 36, "data", 4);  put (h + 40, sizeof s, 4);
+  static const double notes[4] = { 523.25, 659.25, 783.99, 1046.5 };
+  for (int i = 0; i < N; i++) s[i] = (short) (8000 * sin (2 * M_PI * notes[i / (N / 4 + 1)] * i / RATE));
+  FILE *f = fopen (name, "w");
+  if (!f || fwrite (h, 1, 44, f) != 44 || fwrite (s, 1, sizeof s, f) != sizeof s || fclose (f)) die ("cannot write the file");
+}
+
+static void play_wav (const char *name) {
+  unsigned char h[12], c[8], fmt[16];
+  static short in[512], out[1024];
+  int channels = 0;
+  FILE *f = fopen (name, "r");
+  if (!f) die ("cannot open the file");
+  if (fread (h, 1, 12, f) != 12 || memcmp (h, "RIFF", 4) || memcmp (h + 8, "WAVE", 4)) die ("not a WAV file");
+  while (fread (c, 1, 8, f) == 8) {
+    unsigned len = le (c + 4, 4);
+    if (!memcmp (c, "fmt ", 4) && len >= 16) {
+      if (fread (fmt, 1, 16, f) != 16) die ("short file");
+      channels = le (fmt + 2, 2);
+      if (le (fmt, 2) != 1 || le (fmt + 14, 2) != 16 || channels < 1 || channels > 2) die ("only 16 bit PCM, mono or stereo");
+      set_rate (le (fmt + 4, 4));
+      fseek (f, len - 16 + (len & 1), SEEK_CUR);
+    } else if (!memcmp (c, "data", 4) && channels) {
+      while (len >= 2) {
+        int want = len < sizeof in ? len : sizeof in;
+        int n = fread (in, 1, want, f) / 2;
+        if (n <= 0) break;
+        len -= 2 * n;
+        if (channels == 2) send (in, 2 * n);
+        else {
+          for (int i = 0; i < n; i++) out[2 * i] = out[2 * i + 1] = in[i];
+          send (out, 4 * n);
+        }
+      }
+      fclose (f);
+      return;
+    } else fseek (f, len + (len & 1), SEEK_CUR);
+  }
+  die ("no data in the file");
+}
+
+int main (int argc, char **argv) {
+  audio = open ("/dev/audio", O_WRONLY);
+  if (audio < 0) die ("cannot open /dev/audio");
+  if (argc == 3 && !strcmp (argv[1], "-w")) { write_wav (argv[2]);  play_wav (argv[2]); }
+  else if (argc == 2) play_wav (argv[1]);
+  else if (argc == 1) {
+    set_rate (48000);
+    puts ("left");   tone (440, 48000, 1, 0);
+    puts ("right");  tone (440, 48000, 0, 1);
+    puts ("both");   tone (880, 48000, 1, 1);
+  } else die ("usage: play [FILE.wav | -w FILE.wav]");
+  ioctl (audio, AUDIO_DRAIN, 0);
+  struct audio_stat st;
+  if (ioctl (audio, AUDIO_GETSTAT, &st) == 0)
+    printf ("play: done, %u Hz, %u frames since boot, %u underruns, %s\n", st.rate, st.played, st.underruns, st.pwm ? "PWM" : "null driver");
+  close (audio);
+  return 0;
+}
+@

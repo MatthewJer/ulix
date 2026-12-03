@@ -173,3 +173,8 @@ input.h
 input.c
 libc/evtest.c
 libc/fbdemo.c
+audio.c
+audio.h
+audioring.h
+pwmaudio.c
+libc/play.c

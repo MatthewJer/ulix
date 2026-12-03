@@ -144,8 +144,8 @@ does not know them), but \texttt{open} finds them.
 
 <<pipes.c: virtual devices>>=
 #define FS_VDEV   5                           // /dev/null, /dev/zero, /dev/random and /dev/urandom
-static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg", "/dev/input", "/dev/fb0" };
-enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEV_INPUT, VDEV_FB, VDEVS };
+static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg", "/dev/input", "/dev/fb0", "/dev/audio" };
+enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEV_INPUT, VDEV_FB, VDEV_AUDIO, VDEVS };
 #define VDEV_NONBLOCK 0x80                    // a bit in the number: /dev/input opened non-blocking (chapter "Input Events")
 
 // /dev/kmsg: the kernel log, the last 16 KByte that the console showed, from the oldest on. Opening it starts at the beginning, a read returns what is there and 0 at the end
@@ -192,6 +192,7 @@ void input_set_nonblock (int pfd, int on) {   // the flag is part of the descrip
 
 static int vdev_read (int gfd, void *buf, int n) {
   switch (gfd & 0x7f) {
+    case VDEV_AUDIO:                                                   // (there is no recording)
     case VDEV_NULL: return 0;                                            // end of file
     case VDEV_INPUT: return input_read (gfd, buf, n);
     case VDEV_FB: return 0;                                              // the pixels are reached with mmap, not read
@@ -217,7 +218,40 @@ static int vdev_read (int gfd, void *buf, int n) {
   }
 }
 
-static int vdev_write (int gfd, void *buf, int n) { return n; }          // everything is accepted (a write to /dev/random adds nothing)
+// /dev/audio (chapter "Sound"): a writer sleeps in pipe_queue while the ring is full, the audio interrupt wakes it
+void pipe_wake (void) { pipe_wake_all (); }
+static int audio_sleep (void) {                                          // 0: look again; -1: cannot wait (or a signal came)
+  if (!can_sleep ()) return -1;
+  if (signal_interrupts ()) { set_errno (4);  return -1; }               // EINTR
+  block (&pipe_queue, TSTATE_WAITPIPE);
+  arch_resign ();
+  return 0;
+}
+static int audio_drain (void) {
+  while (!audio_idle ()) if (audio_sleep () < 0) return -4;              // -EINTR
+  return 0;
+}
+long audio_ioctl (int gfd, unsigned long req, void *arg) {               // for linux_ioctl, which has checked arg; -25 (ENOTTY): not this
+  if (gfd != ((FS_VDEV << 8) | VDEV_AUDIO)) return -25;
+  if (req == AUDIO_DRAIN) return audio_drain ();
+  if (req == AUDIO_GETSTAT) { struct audio_stat s;  audio_stat_get (&s);  memcpy (arg, &s, sizeof s);  return 0; }
+  int rate = *(int *) arg;
+  if (rate != 44100 && rate != 48000) return -22;                        // EINVAL
+  if (audio_drain () < 0) return -4;
+  audio_set_rate (rate);
+  return 0;
+}
+
+static int vdev_write (int gfd, void *buf, int n) {
+  if ((gfd & 0xff) != VDEV_AUDIO) return n;                              // everything is accepted (a write to /dev/random adds nothing)
+  for (int done = 0; ; ) {
+    int k = audio_write ((char *) buf + done, n - done);
+    if (k < 0) { set_errno (5);  return done ? done : -1; }              // EIO
+    done += k;
+    if (done == n) return n;
+    if (k == 0 && audio_sleep () < 0) return done ? done : -1;
+  }
+}
 
 int u_open (char *path, int oflag, int open_link) {
   char kp0[FS_PATH];  path = (char *) kpath (path, kp0);
@@ -442,6 +476,7 @@ void syscall_dup2 (context_t *r) {
 #define hash pipes_hash                            // (the book's header defines a function of this name: keep it out of the link)
 #include "ulix-api.h"
 #undef hash
+#include "audio.h"
 
 extern int  book_u_read (int fd, void *buf, int nbyte);       // the book's functions, renamed by the Makefile
 extern int  book_u_write (int fd, void *buf, int nbyte);
