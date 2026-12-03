@@ -139,7 +139,7 @@ at_el1:
         str     x3, [x5, x7, lsl #3]
 
         // ---- MMU configuration
-        ldr     x0, =0xff00             // MAIR: attr0 = device-nGnRnE, attr1 = normal write-back
+        ldr     x0, =0x44ff00           // MAIR: attr0 = device-nGnRnE, attr1 = normal write-back, attr2 = normal, not cached
         msr     mair_el1, x0
         ldr     x0, =((16) | (1 @<< 8) | (1 @<< 10) | (3 @<< 12) | (0 @<< 14) | \
                       (16 @<< 16) | (1 @<< 24) | (1 @<< 26) | (3 @<< 28) | (2 @<< 30))
@@ -182,7 +182,7 @@ sec_at_el1:
         mov     x0, #(3 @<< 20)          // enable FP/SIMD
         msr     cpacr_el1, x0
         isb
-        ldr     x0, =0xff00
+        ldr     x0, =0x44ff00
         msr     mair_el1, x0
         adr     x1, secondary_tcr       // the boot CPU's TCR_EL1 (saved after it set everything up)
         ldr     x0, [x1]

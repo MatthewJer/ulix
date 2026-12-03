@@ -144,8 +144,8 @@ does not know them), but \texttt{open} finds them.
 
 <<pipes.c: virtual devices>>=
 #define FS_VDEV   5                           // /dev/null, /dev/zero, /dev/random and /dev/urandom
-static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg", "/dev/input" };
-enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEV_INPUT, VDEVS };
+static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg", "/dev/input", "/dev/fb0" };
+enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEV_INPUT, VDEV_FB, VDEVS };
 #define VDEV_NONBLOCK 0x80                    // a bit in the number: /dev/input opened non-blocking (chapter "Input Events")
 
 // /dev/kmsg: the kernel log, the last 16 KByte that the console showed, from the oldest on. Opening it starts at the beginning, a read returns what is there and 0 at the end
@@ -165,6 +165,8 @@ static int cpustat_text (char *out) {
 }
 
 static int is_vdev (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_VDEV; }
+int is_fbdev (int gfd) { return gfd == ((FS_VDEV << 8) | VDEV_FB); }      // /dev/fb0: mmap and ioctl (chapter "Screen")
+extern int fb_present (void);
 
 #define KERNEL
 #include "input.h"
@@ -192,6 +194,7 @@ static int vdev_read (int gfd, void *buf, int n) {
   switch (gfd & 0x7f) {
     case VDEV_NULL: return 0;                                            // end of file
     case VDEV_INPUT: return input_read (gfd, buf, n);
+    case VDEV_FB: return 0;                                              // the pixels are reached with mmap, not read
     case VDEV_ZERO: memset (buf, 0, n);  return n;
     case VDEV_KMSG: {
       unsigned oldest = klog_head > KLOG_SIZE ? klog_head - KLOG_SIZE : 0;

@@ -553,6 +553,9 @@ static void fmap_writeback (struct fmap *f, u64 lo, u64 hi) {
 
 static long linux_mprotect (u64 addr, u64 len, int prot);
 
+extern int is_fbdev (int gfd);
+extern u64 fb_map_pa (u64 off, u64 len);                    // fb.c
+
 static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off) {
   u64 l0 = arch_as_l0 (current_as), flagbits = prot_flags (prot);
   if (!len) return -LE_EINVAL;
@@ -565,6 +568,11 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     if (fd < 0 || gfd < 0) return -LE_EBADF;
     if (off & 4095) return -LE_EINVAL;
   }
+  u64 fbpa = 0;
+  if (gfd >= 0 && is_fbdev (gfd)) {                               // the screen: the pages are the frame buffer itself
+    if (!(flags & MAP_SHARED_) || (prot & PROT_EXEC) || !(fbpa = fb_map_pa (off, len))) return -LE_EINVAL;
+    gfd = -1;
+  }
   u64 base;
   if (flags & MAP_FIXED) {
     if ((addr & 4095) || addr < MMAP_LO || addr + len > MMAP_HI) return -LE_EINVAL;
@@ -576,6 +584,11 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
   }
   u64 pageflags = (gfd >= 0 ? PAGE_URW : flagbits) | ((flags & MAP_SHARED_) ? PTE_SHARED : 0);   // (a file is read in first: writable for now)
   for (u64 va = base; va < base + len; va += 4096) {
+    if (fbpa) {                                                   // not cached: what the program writes is on the screen
+      pageflags = (pageflags & ~PTE_ATTR (7)) | PTE_ATTR (2);
+      if (map_page_in (l0, va, fbpa + (va - base), pageflags) != 0) { unmap_range (base, va - base);  return -LE_ENOMEM; }
+      continue;
+    }
     u64 pa = alloc_frame_try ();                                  // zeroed; swaps a page out if the RAM is full
     if (!pa || map_page_in (l0, va, pa, pageflags) != 0) {
       printf ("[kernel] mmap: %s at page %lu of %lu (frames in use: %ld)\n", pa ? "cannot map" : "no free frame", (va - base) >> 12, len >> 12, frames_in_use);
@@ -631,6 +644,7 @@ static long linux_mprotect (u64 addr, u64 len, int prot) {
     if (!(*e & PTE_VALID) && page_in (current_as, va >> 12) != 0) return -LE_ENOMEM;
     e = pte_of (l0, va);
     u64 old = *e, pa = old & PTE_ADDR, ne = pa | flagbits | (old & PTE_SHARED);
+    if ((old & PTE_ATTR (7)) == PTE_ATTR (2)) ne = (ne & ~PTE_ATTR (7)) | PTE_ATTR (2);    // a frame buffer stays uncached
     if ((old & PTE_COW) && (ne & PTE_RO) == 0) ne |= PTE_RO | PTE_COW;   // a shared page stays shared until it is written
     else if (old & PTE_COW) ne |= PTE_COW;
     *e = ne;
@@ -1436,7 +1450,14 @@ static long linux_openat (context_t *r, int dirfd, const char *path, int flags) 
 
 #define FIONBIO 0x5421
 
+extern int is_fbdev (int gfd);
+extern int fb_ioctl (unsigned long req, void *arg);            // fb.c: the size of the answer, or 0
+
 static long linux_ioctl (int fd, unsigned long req, unsigned short *ws) {
+  if ((req == 0x4600 || req == 0x4602) && is_fbdev (pfd2gfd (fd))) {        // FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO
+    if (!user_ok ((u64) ws, req == 0x4600 ? 160 : 80, 1)) return -LE_EFAULT;
+    return fb_ioctl (req, ws) ? 0 : -LE_ENOTTY;
+  }
   if (req == FIONBIO && is_sock (pfd2gfd (fd))) {              // non-blocking mode of a socket: *(int *) arg
     if (!user_ok ((u64) ws, 4, 0)) return -LE_EFAULT;
     sock_set_nonblock (pfd2gfd (fd), *(int *) ws != 0);

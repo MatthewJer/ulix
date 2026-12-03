@@ -172,3 +172,4 @@ arm64/dist/
 input.h
 input.c
 libc/evtest.c
+libc/fbdemo.c
