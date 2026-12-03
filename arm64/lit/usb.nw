@@ -18,7 +18,9 @@ connected in a roundabout way: a chip (the VIA VL805) sits on the PCI Express bu
 
 The driver polls: the timer calls [[usb_tick]] a hundred times a second, which reads the event ring. No interrupt handler is needed for a keyboard, and it keeps the code short.
 
-Not done: hubs (a keyboard must sit directly on a port of the controller), isochronous and bulk transfers (USB sticks, audio), the LEDs of the keyboard, interrupts.
+Work that takes long (setting up a device that was plugged in, looking at the ports) is done by a kernel thread, ``usbd'' ({\it section \ref{src:usbd.c}}).
+
+Not done: interrupts, isochronous transfers (audio), SuperSpeed hubs.
 
 @
 \section{PCI Express, the generic host (see \texttt{pci.c})}
@@ -241,8 +243,16 @@ void usb_tick (void);                  // from the timer: look at the event ring
 void usb_keyboard_report (const u8 *r, int n);
 void usb_mouse_report (const u8 *r, int n);
 void usb_keys_tick (void);             // key repeat
-void usb_rescan (void);                // look for devices that were plugged in or taken out (from a process)
-int  usb_disks (void);                 // USB sticks: how many were found (one number each, never reused), and for disk n:
+void usb_rescan (void);                // look for devices that were plugged in or taken out (from a process: mount)
+int  usb_present (void);               // is there a controller?
+void usb_hotplug (void);               // from the thread usbd: devices that came, devices that went
+void usb_update_leds (void);           // from the thread usbd: the LEDs of the keyboards
+int  usb_keyboard_leds (void);         // usbhid.c: bit 0 Num Lock, bit 1 Caps Lock (the bits of the output report)
+void usbd_start (void);                // usbd.c: start the thread
+void usbd_tick (void);                 // every timer tick: wakes the thread now and then
+unsigned usb_disk_changes (void);      // counts the sticks that came and went
+int  usb_disk_take_new (int n);        // 1 once for a stick that was just plugged in
+int  usb_disks (void);                 // USB sticks: the highest number in use plus one, and for disk n:
 int  usb_disk_present (int n);
 u64  usb_disk_sectors (int n);
 const char *usb_disk_name (int n);     // "usb0"
@@ -271,6 +281,8 @@ There are three kinds: the \emph{command ring} (we produce commands, the control
 <<xhci.c: includes and registers>>
 
 <<xhci.c: rings>>
+
+<<xhci.c: waiting>>
 
 <<xhci.c: commands>>
 
@@ -336,6 +348,7 @@ static inline void wr64 (volatile u8 *p, int off, u64 v) { wr32 (p, off, (u32) v
 #define PORT_ENABLED   (1 << 1)
 #define PORT_RESET     (1 << 4)
 #define PORT_RESET_DONE (1 << 21)
+#define PORT_CHANGED_CONNECT (1 << 17)
 #define PORT_SPEED(v)  (((v) >> 10) & 15)                     // 1 full, 2 low, 3 high, 4 super speed
 #define PORT_KEEP(v)   ((v) & ~((1u << 1) | (0x7fu << 17) | (1u << 31)))     // PED and the change bits are "write 1 to clear": write them as 0
 @
@@ -379,6 +392,33 @@ static struct ring cmd_ring;
 static int ev_deq = 0, ev_cycle = 1;                           // the consumer side of the event ring
 @
 
+\subsection{One at a time, and waiting without holding up the machine}
+The command ring, the buffer for descriptors ([[xfer_buf]]) and the table of slots exist once, and three kinds of callers use them: the thread ``usbd'' (devices that come and go),
+a process that runs [[mount]] and a process that reads or writes a stick. [[usb_lock]] lets in one of them at a time. The timer does \emph{not} take it: [[usb_tick]] only reads the event ring, which has its own small lock.
+
+Setting up a device means waiting: 100~ms until the plug has settled, up to half a second until a hub has power. A busy loop ([[delay_us]]) would stop everything for that time, because kernel code runs
+with the big kernel lock held and interrupts masked. So [[usb_msleep]] gives the CPU away in a loop until the time is over. Before the thread is started (while the system boots) there is nobody to give it to,
+and it simply waits.
+
+<<xhci.c: waiting>>=
+extern void arch_resign (void), arch_poll_pause (void);        // arch_thread.c: let others run, and let interrupts in
+
+static int may_yield = 0;                                      // the threads are running (set by usb_hotplug)
+
+static u64 counter (void) { u64 t;  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (t));  return t; }
+static u64 counter_hz (void) { u64 f;  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f));  return f; }
+
+static void usb_msleep (int ms) {
+  if (!may_yield) { delay_us (ms * 1000);  return; }
+  u64 end = counter () + counter_hz () / 1000 * ms;
+  while (counter () < end) { arch_resign ();  arch_poll_pause (); }
+}
+
+static volatile int usb_busy = 0;
+
+static void usb_lock (void)   { while (__sync_lock_test_and_set (&usb_busy, 1)) { arch_resign ();  arch_poll_pause (); } }
+static void usb_unlock (void) { __sync_lock_release (&usb_busy); }
+@
 \subsection{Commands and events}
 A command is a TRB in the command ring; when it is done the controller writes a \emph{command completion event} that contains the address of the command and a
 \emph{completion code} (1 = success). The driver polls the event ring until it sees it. Events that arrive meanwhile (a transfer finished) are handled, too, so nothing gets lost: [[ev_poll]] hands every
@@ -445,6 +485,7 @@ with ``interrupt on completion''). Then the doorbell of the slot, target 1.
 <<xhci.c: control transfers>>=
 struct hid_ep {                                                // an interrupt-in endpoint that delivers keyboard or mouse reports
   int used, dci, proto, iface, mps, interval;                  // proto: 1 keyboard, 2 mouse; the interface number, max packet size and bInterval of the endpoint
+  int leds;                                                    // keyboard: what its LEDs show (-1: not told yet)
   struct ring ring;
   u8 *buf;
 };
@@ -499,11 +540,17 @@ static void transfer_event (int slot, int dci, int code, u32 residual) {
   }
 }
 
+static void reset_ep0 (struct slot *s) {                       // after a STALL (or a bus error) endpoint 0 is halted: Reset Endpoint, then skip what is left of the transfer
+  cmd (0, 0, (14 << 10) | (1 << 16) | (s->id << 24), 0);
+  cmd (PA (&s->ep0.trb[s->ep0.enq]) | s->ep0.cycle, 0, (16 << 10) | (1 << 16) | (s->id << 24), 0);
+}
+
 static int control (struct slot *s, int type, int req, int value, int index, int len, int dir_in) {     // returns the completion code; data in xfer_buf
   u64 setup = (u64) (type & 255) | ((u64) (req & 255) << 8) | ((u64) (value & 0xffff) << 16) | ((u64) (index & 0xffff) << 32) | ((u64) (len & 0xffff) << 48);
   int trt = len == 0 ? 0 : (dir_in ? 3 : 2);
   s->ep0_done = 0;
-  if (len && dir_in) { for (int i = 0; i < len; i++) xfer_buf[i] = 0;  cache_clean (xfer_buf, len); }
+  if (len && dir_in) for (int i = 0; i < len; i++) xfer_buf[i] = 0;
+  if (len) cache_clean (xfer_buf, len);
   ring_put (&s->ep0, setup, 8, (TRB_SETUP << 10) | (1 << 6) | (trt << 16));                 // immediate data
   if (len) ring_put (&s->ep0, PA (xfer_buf), len, (TRB_DATA << 10) | ((dir_in ? 1 : 0) << 16));
   ring_put (&s->ep0, 0, 0, (TRB_STATUS << 10) | (1 << 5) | ((len && dir_in) ? 0 : (1 << 16)));  // interrupt on completion; the direction is the opposite one
@@ -511,7 +558,9 @@ static int control (struct slot *s, int type, int req, int value, int index, int
   for (int t = 0; t < 1000000 && !s->ep0_done; t++) { ev_poll ();  delay_us (1); }
   if (!s->ep0_done) return -1;
   if (len && dir_in) cache_flush_inval (xfer_buf, len);
-  return s->ep0_code;
+  int code = s->ep0_code;
+  if (code == 3 || code == 4 || code == 6) reset_ep0 (s);      // babble, bus error, stall
+  return code;
 }
 @
 
@@ -601,7 +650,7 @@ static int configure_endpoints (struct slot *s) {
 static void hid_setup (struct slot *s, int idx, int proto, int iface, int ep_addr, int mps, int binterval) {
   int n = s - slots;
   struct hid_ep *h = &s->hid[idx];
-  h->used = 1;  h->proto = proto;  h->iface = iface;
+  h->used = 1;  h->proto = proto;  h->iface = iface;  h->leds = -1;
   h->dci = (ep_addr & 15) * 2 + 1;                             // an IN endpoint
   h->mps = mps & 0x7ff;  if (h->mps > 64) h->mps = 64;         // (the buffers are 64 bytes; boot reports have 8)
   h->interval = binterval;
@@ -683,8 +732,10 @@ static int scsi (struct slot *s, const u8 *cdb, int cdblen, u8 *data, u32 len, i
 }
 
 #define MAXUSBDISK 4
-static struct { int present, slot; u64 sectors; char name[8]; } udisk[MAXUSBDISK];
+static struct { int present, fresh, slot; u64 sectors; char name[8]; } udisk[MAXUSBDISK];
 static int nudisk = 0;
+static unsigned disk_changes = 0;
+extern int fatfs_disk_in_use (int n);                          // fatvfs.c: is a volume of disk n still mounted?
 
 static void msc_attach (struct slot *s) {
   u8 cdb[16], buf[36];
@@ -700,15 +751,20 @@ static void msc_attach (struct slot *s) {
     cdb[0] = 0x03;  cdb[4] = 18;
     scsi (s, cdb, 6, buf, 18, 1);
     for (int i = 0; i < 16; i++) cdb[i] = 0;
-    delay_us (100000);
+    usb_msleep (100);
   }
   cdb[0] = 0x25;                                               // READ CAPACITY (10): the last block number and the block size, big endian
   u8 cap[8];
   if (!ready || scsi (s, cdb, 10, cap, 8, 1) != 0) { printf ("usb: the stick does not tell its size\n"); s->msc.used = 0; return; }
   u64 sectors = (u64) be32v (cap) + 1;
   u32 bsize = be32v (cap + 4);
-  if (bsize != 512 || nudisk >= MAXUSBDISK) { printf ("usb: block size %u is not supported (512 only)\n", bsize); s->msc.used = 0; return; }
-  int n = nudisk++;
+  if (bsize != 512) { printf ("usb: block size %u is not supported (512 only)\n", bsize); s->msc.used = 0; return; }
+  int n = 0;                                                   // the lowest free number (not one whose volumes are still mounted: they would read the new stick)
+  while (n < MAXUSBDISK && (udisk[n].present || fatfs_disk_in_use (n))) n++;
+  if (n == MAXUSBDISK) { printf ("usb: too many sticks\n"); s->msc.used = 0; return; }
+  if (n >= nudisk) nudisk = n + 1;
+  disk_changes++;
+  udisk[n].fresh = 1;
   udisk[n].present = 1;  udisk[n].slot = s - slots;  udisk[n].sectors = sectors;
   udisk[n].name[0] = 'u'; udisk[n].name[1] = 's'; udisk[n].name[2] = 'b'; udisk[n].name[3] = '0' + n; udisk[n].name[4] = 0;
   s->msc.disk = n;
@@ -716,16 +772,16 @@ static void msc_attach (struct slot *s) {
 }
 
 int usb_disks (void) { return nudisk; }
+unsigned usb_disk_changes (void) { return disk_changes; }
+int usb_disk_take_new (int n) { if (!usb_disk_present (n) || !udisk[n].fresh) return 0;  udisk[n].fresh = 0;  return 1; }
 int usb_disk_present (int n) { return n >= 0 && n < nudisk && udisk[n].present; }
 u64 usb_disk_sectors (int n) { return usb_disk_present (n) ? udisk[n].sectors : 0; }
 const char *usb_disk_name (int n) { return n >= 0 && n < nudisk ? udisk[n].name : ""; }
 
-static volatile int msc_lock = 0;
-
 static int disk_io (int n, u64 lba, void *buf, u32 cnt, int write) {     // 0: done
-  if (!usb_disk_present (n) || lba + cnt > udisk[n].sectors) return -1;
+  usb_lock ();
+  if (!usb_disk_present (n) || lba + cnt > udisk[n].sectors) { usb_unlock ();  return -1; }     // (asked with the lock held: the stick may just have gone)
   struct slot *s = &slots[udisk[n].slot];
-  while (__sync_lock_test_and_set (&msc_lock, 1)) ;
   int r = 0;
   u8 *p = buf;
   while (cnt > 0 && r == 0) {
@@ -734,7 +790,7 @@ static int disk_io (int n, u64 lba, void *buf, u32 cnt, int write) {     // 0: d
     r = scsi (s, cdb, 10, p, k * 512, !write);
     p += k * 512;  lba += k;  cnt -= k;
   }
-  __sync_lock_release (&msc_lock);
+  usb_unlock ();
   return r == 0 ? 0 : -1;
 }
 
@@ -742,11 +798,10 @@ int usb_disk_read (int n, u64 lba, void *buf, u32 cnt)  { return disk_io (n, lba
 int usb_disk_write (int n, u64 lba, void *buf, u32 cnt) { return disk_io (n, lba, buf, cnt, 1); }
 
 void usb_disk_sync (int n) {                                   // SYNCHRONIZE CACHE: the stick writes what it holds in its cache (before it is taken out)
-  if (!usb_disk_present (n)) return;
   u8 cdb[10] = { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-  while (__sync_lock_test_and_set (&msc_lock, 1)) ;
-  scsi (&slots[udisk[n].slot], cdb, 10, 0, 0, 0);
-  __sync_lock_release (&msc_lock);
+  usb_lock ();
+  if (usb_disk_present (n)) scsi (&slots[udisk[n].slot], cdb, 10, 0, 0, 0);
+  usb_unlock ();
 }
 
 static int read_configuration (struct slot *s, int *config) {   // the whole configuration descriptor into xfer_buf: returns its length, 0 if not
@@ -772,6 +827,13 @@ static const char *wh (struct slot *s) {                      // "port 2" or "po
 static void scan_hub (struct slot *h);
 static int hub_attach (struct slot *s, int config, int proto);
 
+static void disable_slot (struct slot *s) {                    // the slot goes back to the controller (it has only a few)
+  s->hid[0].used = s->hid[1].used = 0;  s->msc.used = 0;
+  cmd (0, 0, (10 << 10) | (s->id << 24), 0);                   // Disable Slot
+  dcbaa[s->id] = 0;  cache_clean (&dcbaa[s->id], 8);
+  s->used = 0;
+}
+
 static void enumerate (int rootport, struct slot *hub, int hubport, int speed) {       // a device on a root port, or on a port of a hub
   int sl = -1;
   for (int i = 0; i < MAXDEV; i++) if (!slots[i].used) { sl = i; break; }
@@ -791,14 +853,14 @@ static void enumerate (int rootport, struct slot *hub, int hubport, int speed) {
   s->hid[0].used = s->hid[1].used = 0;  s->msc.used = 0;
   ring_init (&s->ep0, ep0_trbs[sl], EP_RING);
   int r = address_device (s);
-  if (r != 1) { printf ("usb: %s: the device did not get an address (completion code %d)\n", wh (s), r); s->used = 0; return; }
-  if (control (s, 0x80, 6, 0x0100, 0, 8, 1) != 1) { printf ("usb: %s: no device descriptor\n", wh (s)); s->used = 0; return; }   // GET_DESCRIPTOR: device, the first 8 bytes
+  if (r != 1) { printf ("usb: %s: the device did not get an address (completion code %d)\n", wh (s), r); disable_slot (s); return; }
+  if (control (s, 0x80, 6, 0x0100, 0, 8, 1) != 1) { printf ("usb: %s: no device descriptor\n", wh (s)); disable_slot (s); return; }   // GET_DESCRIPTOR: device, the first 8 bytes
   if (speed == 1 && (xfer_buf[7] == 16 || xfer_buf[7] == 32 || xfer_buf[7] == 64)) set_mps (s, xfer_buf[7]);       // full speed: 8, 16, 32 or 64 (low speed: always 8)
-  if (control (s, 0x80, 6, 0x0100, 0, 18, 1) != 1) { s->used = 0; return; }
+  if (control (s, 0x80, 6, 0x0100, 0, 18, 1) != 1) { disable_slot (s); return; }
   int vendor = xfer_buf[8] | xfer_buf[9] << 8, product = xfer_buf[10] | xfer_buf[11] << 8, dclass = xfer_buf[4], dproto = xfer_buf[6];
   int config = 1, total = read_configuration (s, &config);
-  if (!total) { s->used = 0; return; }
-  if (dclass == 9) { if (hub_attach (s, config, dproto) != 0) { printf ("usb: %s: the hub (%04x:%04x) does not work\n", wh (s), vendor, product); s->used = 0; } return; }      // a hub: its ports are looked at
+  if (!total) { disable_slot (s); return; }
+  if (dclass == 9) { if (hub_attach (s, config, dproto) != 0) { printf ("usb: %s: the hub (%04x:%04x) does not work\n", wh (s), vendor, product); disable_slot (s); } return; }      // a hub: its ports are looked at
   int nhid = 0, iface = -1, iclass = 0, isub = 0, iproto = 0, msc_if = -1, got_in = 0, got_out = 0;
   struct msc *m = &s->msc;
   for (int p = 0; p + 2 <= total && xfer_buf[p] >= 2; p += xfer_buf[p]) {                  // the interfaces and their endpoints
@@ -819,13 +881,13 @@ static void enumerate (int rootport, struct slot *hub, int hubport, int speed) {
     }
   }
   if (got_in && got_out) { m->used = 1;  m->iface = msc_if;  ring_init (&m->in, msc_trbs[sl][0], 64);  ring_init (&m->out, msc_trbs[sl][1], 64);  m->tag = 0; }
-  if (nhid == 0 && !m->used) { printf ("usb: %s: device %04x:%04x is not a keyboard, a mouse or a stick (not supported)\n", wh (s), vendor, product); s->used = 0; return; }
-  if (control (s, 0, 9, config, 0, 0, 0) != 1) { printf ("usb: %s: SET_CONFIGURATION failed\n", wh (s)); s->used = 0; return; }
+  if (nhid == 0 && !m->used) { printf ("usb: %s: device %04x:%04x is not a keyboard, a mouse or a stick (not supported)\n", wh (s), vendor, product); disable_slot (s); return; }
+  if (control (s, 0, 9, config, 0, 0, 0) != 1) { printf ("usb: %s: SET_CONFIGURATION failed\n", wh (s)); disable_slot (s); return; }
   for (int i = 0; i < nhid; i++) {
     control (s, 0x21, 0x0b, 0, s->hid[i].iface, 0, 0);         // SET_PROTOCOL: the boot protocol (a device in it already may stall: no matter)
     control (s, 0x21, 0x0a, 0, s->hid[i].iface, 0, 0);         // SET_IDLE: report only when something changes
   }
-  if (configure_endpoints (s) != 1) { printf ("usb: %s: Configure Endpoint failed\n", wh (s)); s->used = 0; return; }
+  if (configure_endpoints (s) != 1) { printf ("usb: %s: Configure Endpoint failed\n", wh (s)); disable_slot (s); return; }
   if (m->used) msc_attach (s);
   for (int i = 0; i < nhid; i++) {
     struct hid_ep *h = &s->hid[i];
@@ -858,7 +920,12 @@ Details that matter for low and full speed devices:
 \item After a stall of a bulk endpoint behind a translator the hub is told to forget the transfer ([[CLEAR_TT_BUFFER]]), before the endpoint is reset.
 \end{itemize}
 
-Not done: hubs that report changes through their interrupt endpoint (the ports are looked at by [[mount]]: [[usb_rescan]]), SuperSpeed hubs.
+\paragraph{Changes at a hub.} A hub has an interrupt endpoint that reports which ports have changed. The driver does not use it: it asks every port with [[GET_STATUS]], twice a second
+({\it section \ref{src:usbd.c}}). The reason is simplicity. The same function, [[scan_hub]], already serves the start and [[mount]]; the ports of the controller itself have to be looked at anyway; and after a
+report of the endpoint the driver would still have to ask the ports. The price is a few short control transfers per second, and a delay of up to half a second that nobody notices when plugging in a keyboard.
+The \emph{change bit} of a port tells that something happened between two looks, so a device that was pulled out and another one plugged in is not mistaken for the old one.
+
+Not done: SuperSpeed hubs, the interrupt endpoint.
 
 <<xhci.c: hubs>>=
 static int hub_attach (struct slot *s, int config, int proto) {
@@ -879,15 +946,16 @@ static int hub_attach (struct slot *s, int config, int proto) {
   int r = cmd (PA (in), 0, (TRB_CONFIGURE_EP << 10) | (s->id << 24), 0);            // Configure Endpoint: this slot is a hub
   if (r != 1) { printf ("usb: %s: the controller does not accept the hub (completion code %d)\n", wh (s), r);  return -1; }
   for (int p = 1; p <= nports; p++) control (s, 0x23, 3, 8, p, 0, 0);               // SET_FEATURE PORT_POWER
-  delay_us ((power_good * 2 + 100) * 1000);
+  usb_msleep (power_good * 2 + 100);
   printf ("usb: %s: hub with %d ports\n", wh (s), nports);
   scan_hub (s);
   return 0;
 }
 
-static void hub_port_status (struct slot *h, int p, int *status, int *change) {      // GET_STATUS of port p: four bytes, status and change
-  if (control (h, 0xa3, 0, 0, p, 4, 1) != 1) { *status = *change = 0;  return; }
+static int hub_port_status (struct slot *h, int p, int *status, int *change) {      // GET_STATUS of port p: four bytes, status and change; -1: the hub does not answer
+  if (control (h, 0xa3, 0, 0, p, 4, 1) != 1) { *status = *change = 0;  return -1; }
   *status = xfer_buf[0] | xfer_buf[1] << 8;  *change = xfer_buf[2] | xfer_buf[3] << 8;
+  return 0;
 }
 
 static struct slot *child_of (struct slot *h, int p) {
@@ -901,17 +969,23 @@ static void scan_hub (struct slot *h) {                          // new devices 
   int n = h - slots;
   for (int p = 1; p <= h->nports; p++) {
     int status, change;
-    hub_port_status (h, p, &status, &change);
-    if (change & 1) control (h, 0x23, 1, 16, p, 0, 0);          // CLEAR_FEATURE C_PORT_CONNECTION
+    if (hub_port_status (h, p, &status, &change) != 0) return;  // (the hub itself has gone: the one above it will see that)
     struct slot *known = child_of (h, p);
-    if (!(status & 1)) { if (known) remove_slot (known);  continue; }       // nothing connected: and if there was something, it has gone
+    if (change & 1) {                                           // something was plugged in or pulled out since we looked
+      control (h, 0x23, 1, 16, p, 0, 0);                        // CLEAR_FEATURE C_PORT_CONNECTION
+      if (known) { remove_slot (known);  known = 0; }           // (also if there is something again: it may be another device)
+      hub_failed[n][p] = 0;
+    }
+    if (!(status & 1)) { if (known) remove_slot (known);  hub_failed[n][p] = 0;  continue; }     // nothing connected: and if there was something, it has gone
     if (known || hub_failed[n][p]) continue;
+    usb_msleep (100);                                           // the plug settles
+    if (hub_port_status (h, p, &status, &change) != 0 || !(status & 1)) continue;
     control (h, 0x23, 3, 4, p, 0, 0);                            // SET_FEATURE PORT_RESET
     int done = 0;
-    for (int t = 0; t < 60 && !done; t++) { delay_us (10000);  hub_port_status (h, p, &status, &change);  if (change & 0x10) done = 1; }
+    for (int t = 0; t < 60 && !done; t++) { usb_msleep (10);  hub_port_status (h, p, &status, &change);  if (change & 0x10) done = 1; }
     control (h, 0x23, 1, 20, p, 0, 0);                           // CLEAR_FEATURE C_PORT_RESET
     if (!done || !(status & 2)) { printf ("usb: %s.%d: the hub port does not come up after the reset\n", wh (h), p);  hub_failed[n][p] = 1;  continue; }
-    delay_us (20000);
+    usb_msleep (20);
     int speed = (status & 0x200) ? 2 : (status & 0x400) ? 3 : 1;       // low, high, else full speed (the numbers of the controller: 2 low, 3 high, 1 full)
     enumerate (h->rootport - 1, h, p, speed);
     if (!child_of (h, p)) hub_failed[n][p] = 1;                    // (it did not work: do not try again and again)
@@ -961,17 +1035,21 @@ static void scan_ports (void) {
     int link = (v >> 5) & 15;
     if (!(v & PORT_CONNECTED) && link == 6) {                  // a SuperSpeed port in "inactive": a warm reset starts the link training again
       wr32 (op, PORTSC (p), PORT_KEEP (v) | (1u << 31));
-      delay_us (100000);
+      usb_msleep (100);
       v = rd32 (op, PORTSC (p));
     }
-    if (!(v & PORT_CONNECTED) || port_served (p) || port_failed[p]) continue;
+    if (!(v & PORT_CONNECTED)) { port_failed[p] = 0;  continue; }
+    if (port_served (p) || port_failed[p]) continue;
+    usb_msleep (100);                                          // the plug settles
+    v = rd32 (op, PORTSC (p));
+    if (!(v & PORT_CONNECTED)) continue;
     printf ("usb: port %d: something is connected (status 0x%08x, link state %d, speed %d)\n", p + 1, v, link, PORT_SPEED (v));
     wr32 (op, PORTSC (p), PORT_KEEP (v) | (0x7f << 17));       // acknowledge the changes (connect, ...)
     if (!(v & PORT_ENABLED)) {                                 // a USB 3 port enables itself; the others are reset
       wr32 (op, PORTSC (p), PORT_KEEP (v) | PORT_RESET);
       if (!wait_for (op, PORTSC (p), PORT_RESET_DONE, PORT_RESET_DONE, 500)) { printf ("usb: port %d: reset did not finish\n", p + 1); port_failed[p] = 1; continue; }
       wr32 (op, PORTSC (p), PORT_KEEP (rd32 (op, PORTSC (p))) | (0x7f << 17));
-      delay_us (20000);                                        // the device needs 10 ms to recover
+      usb_msleep (20);                                         // the device needs 10 ms to recover
       v = rd32 (op, PORTSC (p));
       if (!(v & PORT_ENABLED)) { printf ("usb: port %d: not enabled after the reset\n", p + 1); port_failed[p] = 1; continue; }
     }
@@ -1034,33 +1112,72 @@ int usb_init (void) {
 }
 
 static void remove_slot (struct slot *s) {                    // a device that is gone (and, if it is a hub, everything behind it): its slot is disabled, its disk is no more
+  static const u8 nothing[8];
   for (int i = 0; i < MAXDEV; i++) if (slots[i].used && slots[i].parent_id == s->id && s->hub) remove_slot (&slots[i]);
-  if (s->msc.used) { udisk[s->msc.disk].present = 0;  printf ("usb: disk %s removed\n", udisk[s->msc.disk].name); }
+  for (int i = 0; i < 2; i++) {                                // a report "nothing is pressed", else a key that was down repeats for ever
+    if (!s->hid[i].used) continue;
+    s->hid[i].used = 0;
+    if (s->hid[i].proto == 1) usb_keyboard_report (nothing, 8); else usb_mouse_report (nothing, 3);
+  }
+  if (s->msc.used) { udisk[s->msc.disk].present = 0;  disk_changes++;  printf ("usb: disk %s removed\n", udisk[s->msc.disk].name); }
   else printf ("usb: %s: device removed\n", wh (s));
-  cmd (0, 0, (10 << 10) | (s->id << 24), 0);                   // Disable Slot
-  dcbaa[s->id] = 0;  cache_clean (&dcbaa[s->id], 8);
-  s->used = 0;  s->hid[0].used = s->hid[1].used = 0;  s->msc.used = 0;
+  disable_slot (s);
 }
 
-void usb_rescan (void) {                                       // from a process (the mount command): devices that came, devices that went
+static void look_at_ports (void) {                             // with the lock held: first what has gone, then what is new (on the controller and on every hub)
+  for (int p = 0; p < nports && p < 32; p++) {
+    u32 v = rd32 (op, PORTSC (p));
+    if ((v & PORT_CONNECTED) && !(v & PORT_CHANGED_CONNECT)) continue;
+    if (v & PORT_CHANGED_CONNECT) { wr32 (op, PORTSC (p), PORT_KEEP (v) | PORT_CHANGED_CONNECT);  port_failed[p] = 0; }
+    for (int i = 0; i < MAXDEV; i++) if (slots[i].used && slots[i].parent_id == 0 && slots[i].port == p) remove_slot (&slots[i]);
+  }
+  scan_ports ();
+  for (int i = 0; i < MAXDEV; i++) if (slots[i].used && slots[i].hub) scan_hub (&slots[i]);
+}
+
+int usb_present (void) { return controller_up; }
+
+void usb_hotplug (void) {                                      // from the thread usbd, twice a second
   if (!controller_up) return;
+  may_yield = 1;
+  usb_lock ();
+  look_at_ports ();
+  usb_unlock ();
+}
+
+void usb_update_leds (void) {                                  // SET_REPORT (output report, one byte) to every keyboard that shows something else
+  if (!controller_up) return;
+  usb_lock ();
+  int leds = usb_keyboard_leds ();
+  for (int i = 0; i < MAXDEV; i++) for (int k = 0; k < 2; k++) {
+    struct slot *s = &slots[i];
+    struct hid_ep *h = &s->hid[k];
+    if (!s->used || !h->used || h->proto != 1 || h->leds == leds) continue;
+    h->leds = leds;                                            // (also if the keyboard refuses: do not ask again and again)
+    xfer_buf[0] = leds;
+    int code = control (s, 0x21, 0x09, 0x0200, h->iface, 1, 0);
+    DBG ("usb: %s: keyboard LEDs 0x%x (completion code %d)\n", wh (s), leds, code);
+  }
+  usb_unlock ();
+}
+
+void usb_rescan (void) {                                       // from a process (the mount command): also devices that did not work before are tried again
+  if (!controller_up) return;
+  usb_lock ();
   for (int i = 0; i < 32; i++) port_failed[i] = 0;
   for (int i = 0; i < MAXDEV; i++) for (int p = 0; p < 16; p++) hub_failed[i][p] = 0;
-  for (int i = 0; i < MAXDEV; i++) {
-    struct slot *s = &slots[i];
-    if (s->used && s->parent_id == 0 && !(rd32 (op, PORTSC (s->port)) & PORT_CONNECTED)) remove_slot (s);
-  }
   for (int round = 0; round < 4; round++) {                    // (a SuperSpeed link that was just plugged in needs a moment)
-    scan_ports ();
-    for (int i = 0; i < MAXDEV; i++) if (slots[i].used && slots[i].hub) scan_hub (&slots[i]);
-    if (round < 3) delay_us (200000);
+    look_at_ports ();
+    if (round < 3) usb_msleep (200);
   }
+  usb_unlock ();
 }
 
 void usb_tick (void) {                                         // from the timer, 100 times a second
   if (!controller_up) return;
   ev_poll ();
   usb_keys_tick ();
+  usbd_tick ();                                                // (usbd.c: no long work here, the thread does it)
 }
 @
 \section{Keyboard and mouse (see \texttt{usbhid.c})}
@@ -1073,6 +1190,8 @@ previous report.
 The layout turns a usage number into a character: [[us]] and [[de]] (German; AltGr gives \texttt{@ \{ [ ] \} \textbackslash{} \~{} | €}). Characters above 127 go out as UTF-8 (the console of the screen
 shows Latin-1 and more). Control keys send the usual codes: Ctrl and a letter the code 1 to 26, Alt an Escape in front, the cursor keys the sequences of the xterm (\texttt{ESC [ A}, or \texttt{ESC O A} when a program has asked for the application mode of the cursor keys, see [[fbcon_app_cursor]]).
 A key that is held down repeats after half a second, 30 times a second.
+Caps Lock and Num Lock only change a variable here: [[key_down]] runs inside the timer, where no control transfer can be waited for. The thread ``usbd'' sees that a keyboard shows something else than
+[[usb_keyboard_leds]] says and sends the byte of the \emph{output report} (bit 0 Num Lock, bit 1 Caps Lock).
 Alt and F1 to F10 switch the virtual terminal (like Ctrl-T and a digit on the serial line). Command line: [[keymap=us]] or [[keymap=de]] (default: German).
 
 <<usbhid.c>>=
@@ -1088,6 +1207,8 @@ extern const char *plat_cmdline (void);
 static int layout_de = 1;                                      // keymap=us on the command line switches to the US layout
 static int layout_checked = 0;
 static int caps = 0, numlock = 1;
+
+int usb_keyboard_leds (void) { return numlock | caps << 1; }      // what the LEDs should show (xhci.c: usb_update_leds sends it)
 
 static void out_cp (unsigned cp) {                             // a character (Unicode) as UTF-8 to the console
   if (cp < 0x80) arch_console_input (cp);
@@ -1253,5 +1374,52 @@ void usb_mouse_report (const u8 *r, int n) {
   }
   mouse_buttons = r[0] & 7;
   if (n >= 4 && (signed char) r[3]) { input_put (3, (signed char) r[3], 0);  if (usb_debug) printf ("mouse: wheel %d\n", (signed char) r[3]); }
+}
+@
+
+\section{The thread that watches the ports (see \texttt{usbd.c})}
+\label{src:usbd.c}
+
+Devices are plugged in and pulled out while the system runs. The timer cannot deal with that: setting up a device takes hundreds of milliseconds, and [[usb_tick]] must return at once.
+So a kernel thread does it, built like the network thread ([[netd.c]]): it sleeps in a blocked queue, and the timer wakes it, here every 50~ms. Each time it looks whether a keyboard needs new LEDs;
+every tenth time it looks at the ports ([[usb_hotplug]]: the registers of the controller's ports and a [[GET_STATUS]] to every port of every hub). If a stick came or went
+([[usb_disk_changes]]), the thread then mounts the new one or removes the volumes of the old one ([[fatfs_hotplug]], chapter ``Mounting'').
+
+The order of the two locks is always the same: the file system lock first, then the USB lock. The thread therefore calls [[fatfs_hotplug]] only after [[usb_hotplug]] has given the USB lock back.
+
+<<usbd.c>>=
+#include "ulix-api.h"
+#include "usb.h"
+
+extern int  arch_thread_create_high (void (*entry) (void *), void *arg, const char *name);
+extern void arch_resign (void);
+extern void fatfs_hotplug (void);                              // fatvfs.c
+
+static blocked_queue usbd_queue;
+static int running = 0, waited = 0;
+
+void usbd_tick (void) {                                        // every 10 ms; the thread gets a nudge every 50 ms
+  if (!running || ++waited < 5) return;
+  waited = 0;
+  thread_id t = front_of_blocked_queue (usbd_queue);
+  if (t) deblock (t, &usbd_queue);
+}
+
+static void usbd (void *arg) {
+  unsigned seen = usb_disk_changes ();                         // (the sticks of the start are mounted already)
+  for (int round = 0;; round++) {
+    block (&usbd_queue, TSTATE_WAITFLP);                       // (a state that the book knows; this machine has no floppy)
+    arch_resign ();
+    usb_update_leds ();
+    if (round % 10) continue;
+    usb_hotplug ();
+    if (seen != usb_disk_changes ()) { seen = usb_disk_changes ();  fatfs_hotplug (); }
+  }
+}
+
+void usbd_start (void) {
+  if (!usb_present ()) return;
+  arch_thread_create_high (usbd, 0, "usbd");
+  running = 1;
 }
 @

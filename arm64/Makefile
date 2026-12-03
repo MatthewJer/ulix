@@ -76,7 +76,7 @@ check-submodules:
 all: check-submodules
 .PHONY: check-submodules
 
-OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdcard.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o fat.o fatvfs.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o \
+OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdcard.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbd.o fat.o fatvfs.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o \
        bookfs_test.o thread_test.o proc_test.o kmain.o
 
 all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-shell.bin $(DISK) $(GENDIR)/disk_expected.h
@@ -265,6 +265,8 @@ virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net
 random.o: plat.h ulix.h cache.h
 mbox.o fb.o fbcon.o: plat.h ulix.h cache.h fb.h
 pci.o xhci.o usbhid.o: plat.h ulix.h cache.h delay.h usb.h
+usbd.o: usbd.c usb.h $(GENFILES) $(GENDIR)/ulix-api.h
+	$(CC) $(BOOKFLAGS) -Dhash=usbd_unused_hash -c -o $@ $<
 fat.o: fat.c fat.h
 fatvfs.o: fatvfs.c fat.h usb.h $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -I. -c -o $@ $<
@@ -463,6 +465,10 @@ nano-test: ulix-shell.bin $(DISK)
 # sockets for programs: a program of /musl talks to TCP and UDP servers of the host (chapter "Sockets for Programs")
 socket-test: ulix-shell.bin $(DISK)
 	python3 tools/socket_test.py ulix-shell.bin $(DISK)
+
+# USB hot plug: devices are plugged in and pulled out through qemu's monitor (xHCI, hub, keyboard, mouse, stick; needs mtools)
+usb-test: ulix-shell.bin $(DISK)
+	python3 tools/usb_hotplug_test.py ulix-shell.bin $(DISK)
 
 # The network: the net test kernel talks to a Python program on the host through qemu's user-mode network
 net-test: ulix-net.bin
