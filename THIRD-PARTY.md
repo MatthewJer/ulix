@@ -39,6 +39,8 @@ Source of the tags: `third_party/LICENCE-CHECK-musl.md`, `LICENCE-CHECK-cpython.
 | `arm64/sdcard.c` (chapter `lit/disks.nw`) | FreeBSD `sys/dev/sdhci/sdhci.h` | register names only, nothing copied | BSD-2-Clause | SD card controller (EMMC2) |
 | original Ulix, `ulix-book.nw` and `lib-build/`, `bin-build/` | <https://github.com/hgesser/ulix> | release `v0.13` and later upstream commits | GPLv3 | the kernel logic that the ARM64 port reuses (`arm64/port.manifest`) |
 
+Sound on the Raspberry Pi (`arm64/lit/sound.nw`): no code imported or adapted, see `third_party/LICENCE-CHECK-bsd-pi-audio.md`.
+
 Not imported: Linux code (none anywhere); the Raspberry Pi firmware files (`start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb`) are downloaded by
 the person who builds the SD card and are not part of the repository (licence: Broadcom, redistributable but not free; see section 46 of
 [`ARM64-PORT.md`](ARM64-PORT.md)).
