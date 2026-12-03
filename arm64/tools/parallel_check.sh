@@ -42,6 +42,11 @@ JOBLIST=(
   "nano|the editor nano: a Python and a C file are typed, edited and saved with colours, 300 lines with Page Down and search, cut and paste; open, type, save, quit through telnet|nano|virt||256"
   "socket|sockets for programs: socket, connect, sendto, recvfrom, poll, select, non-blocking, getaddrinfo against servers of the host|socket|virt||128"
   "libc|C library conformance tests: libctest (strings, stdio, printf, math, time, malloc, setjmp, fork/exec/wait, signals), filetest, localetest, threadtest|libc|virt||128"
+  "usbhot|USB hot plug: hub, keyboard, mouse and stick plugged and pulled through the monitor|usbhot|virt||128"
+  "input|/dev/input: key and mouse events with read, poll and select|input|virt||128"
+  "audio|/dev/audio and the program play (null driver), the ring buffer on the host|audio|virt||128"
+  "fbmap|frame buffer mapped into a process on raspi4b, screen dump|fbmap|raspi4b||128"
+  "dtram|memory banks of the device trees of 1 to 8 GByte Pis (on the host)|dtram|host||128"
   "daemon|services: service and daemon, /etc/rc.d, pid file, a daemon on its own terminal, started at boot by rc.conf|daemon|virt||128"
   "https|TLS 1.2: https client against a test CA and a TLS server on the host, random numbers, SNTP, tls_enable switch|https|virt||128"
   "ssh|SSH server: host key, curve25519 key exchange, AES-CTR and HMAC, login on terminal 5 with the ssh client of the host, switched off in /etc/rc.conf|ssh|virt||128"
@@ -94,6 +99,16 @@ if [ "$1" = "--job" ]; then
       QEMU_BOARD=rpi4 HAVE_DISK2=1 HAVE_DISK3=1 QEMU_PORT=$port python3 tools/$script.py $img sd.img > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
       [ $rc -eq 0 ] && grep -q "all passed" <<< "$sum" && st=ok || st=FAILED ;;
+    usbhot|input|audio|fbmap|dtram)
+      case $kind in
+        usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        input) python3 tools/input_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        audio) { mkdir -p gen && cc -Wall -Werror -I. -o gen/audio_ring_test tools/audio_ring_test.c && gen/audio_ring_test && python3 tools/audio_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
+        fbmap) python3 tools/fbmap_test.py kernel8-shell.img sd.img > "$log" 2>&1 ;;
+        dtram) sh tools/dt_host_test.sh > "$log" 2>&1 ;;
+      esac
+      rc=$?; sum=$(tail -1 "$log")
+      [ $rc -eq 0 ] && st=ok || st=FAILED ;;
     net)
       python3 tools/net_test.py ulix-net.bin > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
