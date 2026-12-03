@@ -144,8 +144,9 @@ does not know them), but \texttt{open} finds them.
 
 <<pipes.c: virtual devices>>=
 #define FS_VDEV   5                           // /dev/null, /dev/zero, /dev/random and /dev/urandom
-static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg" };
-enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEVS };
+static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg", "/dev/input" };
+enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEV_INPUT, VDEVS };
+#define VDEV_NONBLOCK 0x80                    // a bit in the number: /dev/input opened non-blocking (chapter "Input Events")
 
 // /dev/kmsg: the kernel log, the last 16 KByte that the console showed, from the oldest on. Opening it starts at the beginning, a read returns what is there and 0 at the end
 // (so that cat stops). One reader at a time.
@@ -165,9 +166,32 @@ static int cpustat_text (char *out) {
 
 static int is_vdev (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_VDEV; }
 
+#define KERNEL
+#include "input.h"
+extern int input_wait_tick (void), signal_interrupts (void);            // linux_abi.c
+static int input_read (int gfd, void *buf, int n) {
+  struct input_event *e = buf;
+  int max = n / (int) sizeof *e, k = 0;
+  if (max < 1) { set_errno (22);  return -1; }                           // EINVAL
+  while (!input_pending ()) {
+    if ((gfd & VDEV_NONBLOCK) || current_task <= 1 || !scheduler_is_active) { set_errno (EAGAIN);  return -1; }
+    if (signal_interrupts () || input_wait_tick ()) { set_errno (4);  return -1; }      // EINTR
+  }
+  while (k < max && input_take (&e[k])) k++;
+  return k * sizeof *e;
+}
+
+// is gfd /dev/input? (for poll, select and fcntl)
+int is_input (int gfd) { return is_vdev (gfd) && (gfd & 0x7f) == VDEV_INPUT; }
+void input_set_nonblock (int pfd, int on) {   // the flag is part of the descriptor in the process table
+  TCB *t = &thread_table[thread_table[current_task].pid];
+  t->files[pfd] = on ? t->files[pfd] | VDEV_NONBLOCK : t->files[pfd] & ~VDEV_NONBLOCK;
+}
+
 static int vdev_read (int gfd, void *buf, int n) {
-  switch (gfd & 0xff) {
+  switch (gfd & 0x7f) {
     case VDEV_NULL: return 0;                                            // end of file
+    case VDEV_INPUT: return input_read (gfd, buf, n);
     case VDEV_ZERO: memset (buf, 0, n);  return n;
     case VDEV_KMSG: {
       unsigned oldest = klog_head > KLOG_SIZE ? klog_head - KLOG_SIZE : 0;
@@ -195,7 +219,7 @@ static int vdev_write (int gfd, void *buf, int n) { return n; }          // ever
 int u_open (char *path, int oflag, int open_link) {
   char kp0[FS_PATH];  path = (char *) kpath (path, kp0);
   for (int k = 0; k < VDEVS; k++)
-    if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_KMSG) kmsg_pos = 0;  return (FS_VDEV << 8) | k; }
+    if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_KMSG) kmsg_pos = 0;  if (k == VDEV_INPUT) input_flush ();  return (FS_VDEV << 8) | k; }
   fs_enter ();  int r = book_u_open (path, oflag, open_link);  fs_leave ();
   return r;
 }

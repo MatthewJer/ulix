@@ -163,6 +163,8 @@ extern void arch_resign (void), arch_poll_pause (void);
 extern int  pfd2gfd (int pfd);
 extern int  is_sock (int gfd), sock_is_nonblock (int gfd);                // sockets.c (used by fcntl and ioctl)
 extern void sock_set_nonblock (int gfd, int on);
+extern int  is_input (int gfd), input_pending (void);       // pipes.c, input.c: /dev/input
+extern void input_set_nonblock (int pfd, int on);
 extern int  sock_pair (int *g0, int *g1, int nonblock);
 extern int  sock_listen (int gfd, int backlog), sock_accept (int gfd, int *new_gfd, unsigned *ip, unsigned short *port, int nonblock_new);
 
@@ -870,6 +872,7 @@ void futex_wake_process (int as) {
 
 // one tick (10 ms) of sleep, for the loops that still look again and again (wait4 for any child): no CPU time between two looks
 static long futex_nap (void) { return futex_sleep (0, current_as, mono_ns () + 10000000ULL); }
+int input_wait_tick (void) { return futex_nap () == -LE_EINTR; }      // for read on /dev/input (pipes.c); 1: a signal
 
 static long futex_wait (int *addr, int val, struct ts *timeout, int absolute, int realtime, int shared) {
   if (!user_ok ((u64) addr, 4, 0) || ((u64) addr & 3)) return -LE_EFAULT;
@@ -1406,6 +1409,7 @@ static long linux_openat (context_t *r, int dirfd, const char *path, int flags) 
   if (gfd0 < 0) return linux_error (LE_ENOENT);
   long fd = gfd2pfd (gfd0);
   if (fd < 0) { u_close (gfd0);  return -LE_EMFILE; }
+  if ((flags & LO_NONBLOCK) && is_input (pfd2gfd (fd))) input_set_nonblock (fd, 1);
   if ((flags & LO_TRUNC) && (flags & 3) != 0 && linux_ftruncate (fd, 0) < 0) {   // the book has no O_TRUNC: shorten the file now
     ulix_call (r, syscall_close, fd, 0, 0, 0, 0);
     return -LE_EACCES;
@@ -1785,9 +1789,11 @@ static long linux_fcntl (int fd, int cmd, long arg) {
   switch (cmd) {
     case F_DUPFD: case F_DUPFD_CLOEXEC: return linux_dup_from (fd, arg);
     case F_GETFD: case F_SETFD: return 0;                        // no close-on-exec yet
-    case F_SETFL: if (is_sock (gfd)) sock_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);  return 0;      // (only sockets can be non-blocking)
+    case F_SETFL: if (is_input (gfd)) input_set_nonblock (fd, (arg & LO_NONBLOCK) != 0);
+                  if (is_sock (gfd)) sock_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);  return 0;      // (only sockets can be non-blocking)
     case F_GETFL: {                                              // the access mode (and append) that the file was opened with
       if (is_sock (gfd)) return 2 | (sock_is_nonblock (gfd) ? LO_NONBLOCK : 0);
+      if (is_input (gfd)) return (gfd & 0x80) ? LO_NONBLOCK : 0;
       if (gfd < 0 || (gfd >> 8) != FS_MINIX) return gfd >= 0 && (gfd >> 8) == FS_PIPE_NR ? ((gfd & 1) ? 1 : 0) : 2;
       int m = mx_status[gfd & 0xff].mode;
       return (m & 3) | ((m & O_APPEND) ? LO_APPEND : 0);
@@ -2177,6 +2183,7 @@ static int poll_bits (int fd) {
   int gfd = pfd2gfd (fd);
   if (gfd == -1) return 32;
   if (is_sock (gfd)) return sock_ready (gfd);
+  if (is_input (gfd)) return input_pending () ? 1 : 0;          // /dev/input: readable when an event is waiting
   if (gfd >= 0 && (gfd >> 8) == FS_PIPE_NR) return pipe_ready (gfd);
   if (gfd == DEV_STDIN) return (tty_key_ready () ? 1 : 0) | 4;  // the terminal: readable when a key is waiting (ncurses waits that way for the rest of an escape sequence)
   return 1 | 4;                                                // a file or a device: ready

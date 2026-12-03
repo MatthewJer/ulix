@@ -1,0 +1,149 @@
+\chapter{Input Events: Keys and Mouse}
+\label{ch:input}
+
+A terminal gives a program characters. A window system needs more: which key went down and up, how the mouse moved, which button is
+held. This chapter gives all input devices \emph{one} event format and one file, \texttt{/dev/input}, that a program reads. Today the
+events come from the USB keyboard and mouse (chapter on USB); another driver only has to call [[input_put]]. The keyboard still
+types into the terminal as before: the events are a \emph{second} copy, not a replacement.
+
+\section{The event format (\texttt{input.h})}
+\label{src:input.h}
+
+An event has 16 bytes. Kernel and programs include the same header, so it uses plain C types only.
+
+\begin{itemize}
+\item [[INPUT_KEY]]: [[code]] is the USB usage number of the key (4 is the key A, 0x29 Escape, 0xE0 to 0xE7 the modifier keys), [[value]] 1 for pressed and 0 for released. It names the key, not a letter: the layout is not applied, and there is no key repeat.
+\item [[INPUT_BUTTON]]: [[code]] 0 left, 1 right, 2 middle; [[value]] 1 down, 0 up.
+\item [[INPUT_MOVE]]: [[value]] to the right, [[value2]] downward (relative).
+\item [[INPUT_WHEEL]]: [[value]] steps of the wheel.
+\end{itemize}
+
+<<input.h>>=
+#ifndef INPUT_H
+#define INPUT_H
+
+#define INPUT_KEY     1
+#define INPUT_BUTTON  2
+#define INPUT_MOVE    3
+#define INPUT_WHEEL   4
+
+struct input_event {
+  unsigned int   time;                 // milliseconds since the start
+  unsigned short type, code;
+  int            value, value2;
+};
+
+#ifdef KERNEL
+void input_put (int type, int code, int value, int value2);   // from a driver
+int  input_pending (void);
+void input_flush (void);
+int  input_take (struct input_event *e);                      // 0: nothing there
+#endif
+#endif
+@
+
+\section{The ring (\texttt{input.c})}
+\label{src:input.c}
+
+The driver writes from the timer interrupt, a process reads in a system call, possibly on another CPU. With one writer and one reader
+a ring needs no lock: the writer stores the event \emph{before} it moves [[head]] (release), the reader loads [[head]] before it looks
+at the event (acquire). When the ring is full the new event is dropped. There is one ring, so there should be one reader (the window
+server); two readers would share the events between them. Opening the file throws away what was collected before.
+
+<<input.c>>=
+#define KERNEL
+#include "ulix.h"
+#include "input.h"
+
+extern unsigned arch_input_ms (void);
+
+#define NEVENTS 256
+static struct input_event ring[NEVENTS];
+static unsigned head = 0, tail = 0;                   // head: next to write, tail: next to read
+
+void input_put (int type, int code, int value, int value2) {
+  unsigned next = (head + 1) % NEVENTS;
+  if (next == __atomic_load_n (&tail, __ATOMIC_ACQUIRE)) return;       // full: drop it
+  struct input_event *e = &ring[head];
+  e->time = arch_input_ms ();
+  e->type = type;  e->code = code;  e->value = value;  e->value2 = value2;
+  __atomic_store_n (&head, next, __ATOMIC_RELEASE);
+}
+
+int input_pending (void) { return __atomic_load_n (&head, __ATOMIC_ACQUIRE) != tail; }
+
+int input_take (struct input_event *e) {
+  if (!input_pending ()) return 0;
+  *e = ring[tail];
+  __atomic_store_n (&tail, (tail + 1) % NEVENTS, __ATOMIC_RELEASE);
+  return 1;
+}
+
+void input_flush (void) { __atomic_store_n (&tail, __atomic_load_n (&head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE); }
+@
+
+\section{The file \texttt{/dev/input}}
+
+It is one more file that the kernel makes up (section~\ref{sec:pipes:vdev}). A [[read]] returns as many \emph{whole} events as are
+there and fit (a buffer below 16 bytes is an error). With nothing there it waits, looking again after every tick of sleep, as
+[[ppoll]] does: the driver itself only looks at the hardware once per tick, so a wake-up queue would gain nothing. A signal ends the
+wait with \texttt{EINTR}. Opened with \texttt{O\_NONBLOCK} (or switched with \texttt{fcntl}), the read fails with \texttt{EAGAIN}
+instead; the flag is a bit in the descriptor number. [[poll]] and [[select]] report the file readable when an event is waiting.
+
+\section{A program that prints the events (\texttt{evtest})}
+\label{src:libc/evtest.c}
+
+\texttt{/musl/evtest [read|poll|select]} first shows that the non-blocking read and the time-outs work on an empty queue, then prints
+events, waiting in the way that was asked for, until Escape is released. \texttt{tools/input\_test.py} (\texttt{make input-test}) types
+and moves the mouse through qemu's monitor and checks the lines.
+
+<<libc/evtest.c>>=
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+#include <sys/select.h>
+#include "../input.h"
+
+static int wait_for (int fd, const char *how, int ms) {              // 1: readable, 0: time is up
+  if (strcmp (how, "select") == 0) {
+    fd_set r;  FD_ZERO (&r);  FD_SET (fd, &r);
+    struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+    return select (fd + 1, &r, 0, 0, ms < 0 ? 0 : &tv);
+  }
+  struct pollfd p = { fd, POLLIN, 0 };
+  return poll (&p, 1, ms);
+}
+
+int main (int argc, char **argv) {
+  const char *how = argc > 1 ? argv[1] : "read";
+  int fd = open ("/dev/input", O_RDONLY | O_NONBLOCK);
+  if (fd < 0) { printf ("evtest: no /dev/input\n");  return 1; }
+  struct input_event e[8];
+  int n = read (fd, e, sizeof e);
+  printf ("nonblock: %s\n", n < 0 && errno == EAGAIN ? "EAGAIN" : "unexpected");
+  printf ("poll: %d\n", wait_for (fd, "poll", 50));
+  printf ("select: %d\n", wait_for (fd, "select", 50));
+  fcntl (fd, F_SETFL, 0);                                            // from now on read waits
+  printf ("ready (%s)\n", how);
+  fflush (stdout);
+  for (;;) {
+    if (strcmp (how, "read") != 0 && wait_for (fd, how, -1) != 1) break;
+    n = read (fd, e, sizeof e);
+    if (n <= 0) break;
+    for (int i = 0; i < n / (int) sizeof e[0]; i++) {
+      struct input_event *v = &e[i];
+      if (v->type == INPUT_KEY) printf ("key %d %s\n", v->code, v->value ? "down" : "up");
+      if (v->type == INPUT_BUTTON) printf ("button %d %s\n", v->code, v->value ? "down" : "up");
+      if (v->type == INPUT_MOVE) printf ("move %d %d\n", v->value, v->value2);
+      if (v->type == INPUT_WHEEL) printf ("wheel %d\n", v->value);
+      fflush (stdout);
+      if (v->type == INPUT_KEY && v->code == 0x29 && !v->value) { printf ("evtest: end\n");  return 0; }
+    }
+  }
+  printf ("evtest: read failed\n");
+  return 1;
+}
+@
