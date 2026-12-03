@@ -1154,3 +1154,20 @@ Test: `make stress-test` (modes `fs:/tmp` and `mmap` at 4:1:64 hit all of them).
 - **EINTR on the keyboard.** `read` on a terminal did not end when a signal with a handler arrived (the book's `read` slept again), so `SIGWINCH` waited for the next key. `linux_read` now returns `EINTR` when it was woken by a signal and has no key; nano redraws at once.
 
 **Tested.** New program `/musl/winsize` (`libc/winsize.c`, in `lit/servers.nw`): prints `TIOCGWINSZ`; with `-w` it prints again at every `SIGWINCH`. `tools/ssh_test.py` runs the host's `ssh` on a pseudo terminal of 40 rows by 120 columns and resizes it to 30 by 100 (`SIGWINCH` to ssh, which sends `window-change`); `tools/telnet_test.py` sends NAWS 120 by 40, then 100 by 30, and checks the default (24 by 80) without NAWS. `ssh-test`, `telnet-test` and `nano-test` pass.
+
+## 73. Sound: /dev/audio and PWM audio on the jack (branch `m4-audio`; chapter `lit/sound.nw`; issues #71, #72, #73, #77, #78)
+
+**The decision (spike, #71).** First target: PWM audio on the 3.5 mm jack (PWM1, GPIO 40/41, DMA). HDMI, I2S and USB audio later. FreeBSD and NetBSD play sound on the Pi only through VCHIQ, i.e. the firmware of the graphics processor, which the ticket excludes; their PWM drivers are not audio drivers; Circle is GPL-3.0 and was not used. So the driver is written new from the BCM2711 datasheet (`third_party/LICENCE-CHECK-bsd-pi-audio.md`).
+
+**What.** `/dev/audio` takes 16 bit little endian stereo, 44100 or 48000 Hz (ioctl `0x4101` set rate, `0x4102` drain, `0x4103` statistics; the idea of BSD `audio(4)`, not its interface). `audio.c` keeps a ring of 8192 frames; a writer sleeps while it is full (the queue of the pipes, so signals work). A driver fetches periods of 1024 frames. `pwmaudio.c`: PWM clock 125 MHz (PLLD / 6), DMA channel 5 with four control blocks in a circle, interrupt 117. `audio_tick` starts a sound that is shorter than four periods. Without PWM a null driver takes the samples at the right speed. `/musl/play` plays sine tones and WAV files.
+
+**Not done:** recording, volume, mixing (#76), other sample formats, HDMI audio (#74), USB audio (#75). A click at the start and end of a sound is to be expected (the PWM output goes from nothing to half level at once).
+
+**Tested** (`make audio-test`): the ring buffer on the host; in qemu `virt` with the null driver: all frames of the sine tones and of a WAV file are fetched, the writer is slowed down, both rates, messages in `/dev/kmsg`. **qemu does not emulate PWM: the register set-up, the DMA transfer and the interrupt have never run.**
+
+**On the board.** Boot, log in, plug headphones (or an amplifier) into the jack, then:
+1. `/musl/play`: expected "left", "right", "both", one second each, then `play: done, ... PWM`. If it says `null driver`, the probe failed.
+2. `/musl/play -w /tmp/chord.wav`: four rising notes.
+3. `cat /dev/kmsg`: look for `audio: driver PWM1`, `audio: CM ctl ... div ...`, `PWM ctl ... sta ... dmac ...`, `DMA cs ... debug ...`, `first DMA interrupt` and `the output ran at about N Hz`. N should be near 48000 (44100); the value is rough for short sounds, because the time includes the silent periods at the end and the last, unfinished one.
+
+If it fails: `the PWM clock does not run` (clock manager); `no DMA interrupt for a second` followed by a register dump (DMA channel or interrupt number: `debug` non-zero is a bus address error, `conblk` unchanged with `cs` active means no DREQ, then check `PACTL` bit 23); interrupts and the right rate but silence (GPIO function: `GPFSEL4` ends in `24` hex, i.e. ALT0 twice); N far from the rate (PLLD is not 750 MHz); left and right swapped (exchange the two lines in `fill`).
