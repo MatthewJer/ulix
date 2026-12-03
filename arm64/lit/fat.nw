@@ -1373,11 +1373,20 @@ static void source_name (int vol, char *out) {                       // "usb0" o
 
 static int disk_has_volume (int disk) { for (int v = 0; v < 4; v++) if (vinfo[v].used && vinfo[v].disk == disk) return 1; return 0; }
 
-static int mount_new_disks (char *report) {                          // every USB disk that has no mounted volume yet: the disk itself, then partitions 1 to 4
-  int count = 0;
+int fatfs_disk_in_use (int disk) { return disk_has_volume (disk); }          // xhci.c: the number of such a disk is not given to a new stick
+
+static int mount_new_disks (char *report, int only_new) {          // the volumes of disks that were taken out go away; then every USB disk that has no mounted volume yet
+  int count = 0;                                                    // (only_new: only sticks that were just plugged in) is mounted: the disk itself, then partitions 1 to 4
   report[0] = 0;
+  for (int vol = 0; vol < 4; vol++) {                                // a disk that was taken out: its volumes go away
+    if (!vinfo[vol].used || usb_disk_present (vinfo[vol].disk)) continue;
+    int idx = mount_index_of_vol (vol);
+    char msg[64];
+    if (idx >= 0) { printf ("mount: %s was taken out\n", mount_table[idx].mountpoint);  unmount_volume (idx, 1, msg); }
+  }
   for (int disk = 0; disk < usb_disks (); disk++) {
-    if (!usb_disk_present (disk) || disk_has_volume (disk)) continue;
+    int fresh = usb_disk_take_new (disk);                            // (taken in every case: a stick that was ejected is not mounted again by itself)
+    if (!usb_disk_present (disk) || disk_has_volume (disk) || (only_new && !fresh)) continue;
     for (int part = 0; part <= 4; part++) {
       int vol = fat_mount (disk, part);
       if (vol == -3) printf ("mount: %s partition %d: FAT12/FAT16 is not supported (only FAT32 and exFAT)\n", usb_disk_name (disk), part);
@@ -1390,19 +1399,20 @@ static int mount_new_disks (char *report) {                          // every US
       } else printf ("%s\n", msg);
     }
   }
-  for (int vol = 0; vol < 4; vol++) {                                // a disk that was taken out: its volumes go away, too
-    if (!vinfo[vol].used || usb_disk_present (vinfo[vol].disk)) continue;
-    int idx = mount_index_of_vol (vol);
-    char msg[64];
-    if (idx >= 0) { printf ("mount: %s was taken out\n", mount_table[idx].mountpoint);  unmount_volume (idx, 1, msg); }
-  }
   return count;
 }
 
 void fatfs_automount (void) {                                        // at the start of the system
   char rep[256];
   fs_lock ();
-  mount_new_disks (rep);
+  mount_new_disks (rep, 0);
+  fs_unlock ();
+}
+
+void fatfs_hotplug (void) {                                          // from the thread usbd: a stick was plugged in or pulled out
+  char rep[256];
+  fs_lock ();
+  mount_new_disks (rep, 1);
   fs_unlock ();
 }
 @
@@ -1437,7 +1447,7 @@ void syscall_mount (context_t *r) {
   switch (m->op) {
     case 0:                                                           // look for new disks and mount them
       usb_rescan ();
-      res = mount_new_disks (m->out);
+      res = mount_new_disks (m->out, 0);
       break;
     case 1:                                                           // entry number index of the mount table, as text
       if (m->index >= 0 && m->index < current_mounts) {

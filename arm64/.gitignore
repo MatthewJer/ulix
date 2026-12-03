@@ -160,6 +160,7 @@ usb.h
 pci.c
 xhci.c
 usbhid.c
+usbd.c
 fat.c
 fat.h
 fatvfs.c

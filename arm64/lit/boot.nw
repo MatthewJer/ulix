@@ -800,6 +800,8 @@ static void console_main (void) {
   if (net_ok) net_configure_from_command_line ();                 // ip=, gw=, dns=, netecho of the command line
   arch_threads_init ();                                           // (this sets up the mount table: the sticks can be mounted only now)
   fatfs_automount ();                                             // USB sticks with FAT32 or exFAT: mounted at /Volumes/LABEL (chapter "Mounting")
+  extern void usbd_start (void);
+  usbd_start ();                                                  // the thread that watches the USB ports (hot plug, keyboard LEDs)
   console_irq_init ();
   extern void netd_start (void);
   if (net_ok) netd_start ();                                      // the network thread: frames are handled as they arrive

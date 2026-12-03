@@ -46,6 +46,7 @@ usb.h
 pci.c
 xhci.c
 usbhid.c
+usbd.c
 fat.h
 fat.c
 fatvfs.c
