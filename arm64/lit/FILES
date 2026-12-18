@@ -164,3 +164,13 @@ bwfm.c
 fakechip.h
 fakechip.c
 wifi_selftest.c
+wifiabi.h
+wifinet.h
+wifinet.c
+wififake.c
+wifisys.c
+libc/ulixwifi.h
+libc/wificonf.h
+libc/wifisetup.c
+libc/wifid.c
+etc/rc.d/wifid

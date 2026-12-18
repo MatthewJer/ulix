@@ -56,6 +56,10 @@ int  net_dev_start_irq (void);
 void net_dev_ack (void);
 void net_dev_report (void);                       // let the driver print its statistics
 int  net_dev_link (void);                         // 1 = there is a link (a card without the function counts as always linked)
+int  net_dev_select (void);                       // choose the interface that carries the traffic (wired preferred): 1 = it has changed
+const struct net_driver *net_dev_wired (void);    // the card with the cable, 0 if there is none
+int  net_dev_wired_link (void);                   // 1 = the cable card exists and has a link (and the command line did not say wired=down)
+void net_arp_flush (void);                        // forget the Ethernet addresses of the neighbours (the interface has changed)
 
 // ---- the network thread (netd.c): a kernel thread that handles the frames as they arrive, woken by the interrupt of the card ----
 void netd_start (void);                           // start it (after the threads are set up and the card is found)
@@ -69,6 +73,7 @@ extern int net_echo;                              // the kernel command line sai
 
 // ---- the configuration file /etc/rc.conf (rcconf.c) ----
 int  rc_conf_enabled (const char *variable, int fallback);   // is 'variable' set to YES in /etc/rc.conf? 'fallback' if the file or the line is missing
+int  rc_conf_string (const char *variable, char *out, int max);   // the value of variable (without quotes) in /etc/rc.conf: 1 = found, 0 = not there (out is then empty)
 
 // ---- the echo service (echo.c) ----
 int  echo_start (void);                           // open port 7 (UDP and TCP): 0 = ok
@@ -174,31 +179,87 @@ The complete file is put together from these parts:
 
 <<netdev.c: includes>>=
 #include "net.h"
+#include "wifinet.h"
 
 static const struct net_driver *drivers[] = { &genet_driver, &virtio_net_driver };       // the Pi's Ethernet, the card of qemu
-static const struct net_driver *card = 0;                                                // the driver in use
+static const struct net_driver *wired = 0;                                               // the card with the cable, if there is one
+static const struct net_driver *card = 0;                                                // the interface that carries the traffic now: [[wired]] or the Wi-Fi card
 
 int net_drop_tx = 0;                                           // tests: while > 0, a frame to send is thrown away (as if the network lost it)
+static int wired_down = 0;                                     // tests: "wired=down" on the command line: the cable counts as unplugged
 
-int net_dev_init (void) {
-  for (unsigned i = 0; i < sizeof drivers / sizeof drivers[0]; i++)
-    if (drivers[i]->init () == 0) { card = drivers[i]; net_if_name = card->name; return 0; }
-  return -1;
+static int cmdline_has_word (const char *want) {               // is the word on the kernel command line? (the whole word: "wired=down" and nothing longer)
+  const char *p = plat_cmdline ();
+  for (;;) {
+    while (*p == ' ') p++;
+    if (!*p) return 0;
+    const char *w = want;
+    while (*w && *p == *w) { p++; w++; }
+    if (!*w && (*p == ' ' || !*p)) return 1;
+    while (*p && *p != ' ') p++;
+  }
 }
 
+int net_dev_init (void) {
+  wifi_fake_init ();                                           // "wifi=fake": the fake Wi-Fi driver for the tests registers itself (wififake.c)
+  wired_down = cmdline_has_word ("wired=down");
+  for (unsigned i = 0; i < sizeof drivers / sizeof drivers[0]; i++)
+    if (drivers[i]->init () == 0) { wired = drivers[i]; break; }
+  card = wired ? wired : wifi_netif ();                        // (without a cable card the Wi-Fi card is the only one there can be)
+  if (!card) return -1;
+  net_if_name = card->name;
+  return 0;
+}
+
+const struct net_driver *net_dev_wired (void) { return wired; }
 const u8 *net_dev_mac (void) { return card->mac (); }
 int net_dev_recv (void *out, int max) { return card ? card->recv (out, max) : 0; }
 int net_dev_start_irq (void) { return card && card->start_irq ? card->start_irq () : 0; }
-void net_dev_ack (void) { if (card && card->ack) card->ack (); }
-int  net_dev_link (void) { return card && card->link ? card->link () : 1; }
 void net_dev_report (void) { if (card && card->report) card->report (); }
+
+void net_dev_ack (void) {                                      // (an interrupt of a card that is not the active one must still be acknowledged, or it comes again at once)
+  const struct net_driver *wireless = wifi_netif ();
+  if (wired && wired->ack) wired->ack ();
+  if (wireless && wireless->ack) wireless->ack ();
+}
+
+int net_dev_wired_link (void) { return wired && !wired_down && (!wired->link || wired->link ()); }
+
+int net_dev_link (void) {
+  if (card == wired && wired_down) return 0;
+  return card && card->link ? card->link () : 1;
+}
 
 int net_dev_send (const void *frame, int len) {
   if (!card) return -1;
   if (net_drop_tx > 0) { net_drop_tx--; return 0; }
   return card->send (frame, len);
 }
+@
+\paragraph{One interface at a time, the cable first.} The IP stack (ARP table, address, DHCP lease, [[/etc/resolv.conf]]) belongs to \emph{one} interface; making it
+handle two at once would be a big change for no gain in a teaching system. So [[card]] is the interface that carries the traffic, and [[net_dev_select]] chooses it.
+The network thread calls it every two seconds. A cable that has a link wins. Without one, a Wi-Fi card that is joined to a network carries the traffic. If neither has a
+link, nothing changes: the interface in use stays (the Wi-Fi daemon is then busy joining a network, and the cable may come back at any moment). On a change the
+things that belong to the old interface are forgotten: the Ethernet addresses of the neighbours, the IPv6 address (made from the Ethernet address of the card) and, when the
+address came from DHCP, the IPv4 address, so that the network thread asks again on the new network. A Wi-Fi network always hands out its address through DHCP, so the
+switch to Wi-Fi switches [[net_dhcp_wanted]] on. (The price: after a stay on Wi-Fi, the cable card also asks DHCP for an address, even if the command line had a fixed
+one.) The command line word [[wired=down]] makes the cable count as unplugged; the tests of chapter \ref{ch:wifisetup} need it, because qemu's network card
+always has a link.
 
+<<netdev.c>>=
+int net_dev_select (void) {
+  const struct net_driver *wireless = wifi_netif (), *want = card;
+  if (net_dev_wired_link ()) want = wired;
+  else if (wireless && (!wireless->link || wireless->link ())) want = wireless;
+  if (want == card) return 0;
+  card = want;
+  net_if_name = card->name;
+  net_arp_flush ();
+  ip6_init ();
+  if (card != wired) net_dhcp_wanted = 1;
+  if (net_dhcp_wanted) { net_my_ip = net_netmask = net_gateway = net_dns = 0;  net_dhcp_done = 0; }
+  return 1;
+}
 @
 \section{The network card of the qemu ``virt'' machine: a virtio network device (polling)}
 \label{src:virtionet.c}
@@ -1004,6 +1065,8 @@ ARP finds out which Ethernet address belongs to an IP address: ask everybody (``
 #define ARP_ENTRIES 8
 static struct { u32 ip; u8 mac[6]; int valid; } arp_cache[ARP_ENTRIES];
 static int arp_next = 0;
+
+void net_arp_flush (void) { for (int i = 0; i < ARP_ENTRIES; i++) arp_cache[i].valid = 0; }       // (another interface: the old neighbours are not on this network)
 
 static void arp_remember (u32 ip, const u8 *mac) {
   for (int i = 0; i < ARP_ENTRIES; i++)
@@ -2734,6 +2797,8 @@ extern int  echo_start (void);
 extern int  echo_step (void);
 extern int  net_echo, net_dhcp_wanted, net_dhcp_done;
 extern int  net_dev_link (void);
+extern int  net_dev_select (void);                          // netdev.c: wired preferred, else the joined Wi-Fi card
+extern const char *net_if_name;
 extern int  dhcp_run (int timeout_ms, void (*idle) (void));
 extern unsigned long long net_now_ms (void);
 extern unsigned net_my_ip, net_gateway;
@@ -2865,6 +2930,10 @@ static void netd_link (void) {
   unsigned long long now = net_now_ms ();
   if (now < next) return;
   next = now + 2000;
+  if (net_dev_select ()) {                                       // the cable came or went, or a Wi-Fi network was joined (net_dev_select in netdev.c)
+    NETLOG ("net: the traffic now goes through %s", net_if_name);
+    told = 0;
+  }
   int up = net_dev_link ();
   if (!up || !net_dhcp_wanted || net_dhcp_done) return;
   if (!told) NETLOG ("net: asking a DHCP server for an address");
@@ -2999,6 +3068,35 @@ int rc_conf_enabled (const char *variable, int fallback) {
     if (*line == '\n') line++;
   }
   return answer;
+}
+
+@
+Some settings are not yes or no but a word, such as [[wifi_country="DE"]]. [[rc_conf_string]] gives the text between the quotes (or the word, if
+there are none); the last line with the name counts.
+
+<<rcconf.c>>=
+int rc_conf_string (const char *variable, char *out, int max) {
+  if (!rc_loaded) rc_load ();
+  int found = 0, length = 0;
+  out[0] = 0;
+  while (variable[length]) length++;
+  for (const char *line = rc_text; *line; ) {
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    int i = 0;
+    while (i < length && p[i] == variable[i]) i++;
+    if (i == length && p[i] == '=') {
+      p += i + 1;
+      if (*p == '"') p++;
+      int n = 0;
+      while (*p && *p != '"' && *p != '\n' && *p != '#' && *p != ' ' && n < max - 1) out[n++] = *p++;
+      out[n] = 0;
+      found = 1;
+    }
+    while (*line && *line != '\n') line++;
+    if (*line == '\n') line++;
+  }
+  return found;
 }
 
 @

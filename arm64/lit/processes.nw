@@ -179,6 +179,7 @@ void syscall_tcp_connect (context_t *r), syscall_tcp_send (context_t *r), syscal
 void syscall_rc_enabled (context_t *r);
 void syscall_tcp_listen (context_t *r), syscall_tcp_accept (context_t *r), syscall_tcp_unlisten (context_t *r);           // net_syscalls.c (chapter on servers)
 void syscall_mount (context_t *r);                                      // fatvfs.c: mount, umount, eject, the list of mounts
+void syscall_wifi_scan (context_t *r), syscall_wifi_join (context_t *r), syscall_wifi_status (context_t *r), syscall_wifi_leave (context_t *r);      // wifisys.c
 void syscall_pty_attach (context_t *r), syscall_pty_read (context_t *r), syscall_pty_write (context_t *r), syscall_pty_hangup (context_t *r), syscall_pty_winsize (context_t *r);   // pty.c
 void arch_clock_init (void);
 void syscall_read_screen (context_t *r);          // the book defines these without prototypes
@@ -596,6 +597,10 @@ Returns the initial user stack pointer, 0 on error.
 #define ARCH_NR_MOUNT        640             // AArch64 only: mount, umount, eject (fatvfs.c, chapter "Mounting")
 #define ARCH_NR_PTY_WINSIZE  636
 #define ARCH_NR_TCP_UNLISTEN 637             // AArch64 only: give a port back (net_syscalls.c)
+#define ARCH_NR_WIFI_SCAN    641             // AArch64 only: Wi-Fi (wifisys.c, chapter "Setting up Wi-Fi")
+#define ARCH_NR_WIFI_JOIN    642
+#define ARCH_NR_WIFI_STATUS  643
+#define ARCH_NR_WIFI_LEAVE   644
 
 static int map_sigpage (u64 l0) {
   u64 pa = alloc_frame_try ();
@@ -1362,6 +1367,10 @@ static void arch_syscalls_init (void) {
   install_syscall_handler (ARCH_NR_PTY_HANGUP, syscall_pty_hangup);
   install_syscall_handler (ARCH_NR_MOUNT,      syscall_mount);
   install_syscall_handler (ARCH_NR_PTY_WINSIZE, syscall_pty_winsize);
+  install_syscall_handler (ARCH_NR_WIFI_SCAN,   syscall_wifi_scan);
+  install_syscall_handler (ARCH_NR_WIFI_JOIN,   syscall_wifi_join);
+  install_syscall_handler (ARCH_NR_WIFI_STATUS, syscall_wifi_status);
+  install_syscall_handler (ARCH_NR_WIFI_LEAVE,  syscall_wifi_leave);
 }
 
 @

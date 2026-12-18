@@ -1,0 +1,1165 @@
+\chapter{Setting Up Wi-Fi}
+\label{ch:wifisetup}
+
+Chapter \ref{ch:wifi} ended with the line between the kernel and the Wi-Fi chip: a driver registers a table of four functions ([[scan]], [[join]], [[leave]], [[status]]), and
+everything above that line can be written and tested without the chip. This chapter is the part \emph{above} the line. Its goal is the one of milestone M5: a person sits in front of the Raspberry Pi,
+types one command, sees the networks around, chooses one, types the key, presses Enter, and the Pi joins the network, gets an address, and does the same again by itself after the next boot.
+
+\begin{center}
+\begin{tabular}{ll}
+what & where \\ \hline
+[[wifisetup]], the program for the person & section \ref{sec:wifisetup:program} \\
+[[wifid]], the service that joins at boot and again after a loss & section \ref{sec:wifisetup:daemon} \\
+[[/etc/wifi.conf]], where the networks and keys are kept & section \ref{sec:wifisetup:conf} \\
+[[wifi_scan]], [[wifi_join]], [[wifi_status]], [[wifi_leave]], the system calls & section \ref{sec:wifisetup:syscalls} \\
+one active interface, the cable first ([[netdev.c]]) & section \ref{sec:wifisetup:netdev} \\
+the fake driver for the tests ([[wifi=fake]]) & section \ref{sec:wifisetup:fake} \\
+\end{tabular}
+\end{center}
+
+Decisions of the maintainer (2026-12-18) that shape the chapter: the country is [[DE]] and can be changed with [[wifi_country="XX"]] in [[/etc/rc.conf]];
+there is \emph{one} active interface and the cable wins when it has a link; the key is kept as the passphrase in [[/etc/wifi.conf]] (mode 0600, owner root);
+open networks and WPA2 with a passphrase work, other kinds (WPA3, WEP, company logins) are listed and refused.
+
+\section{Why a program, a service and a file}
+\label{sec:wifisetup:why}
+
+The first idea is a kernel that reads [[/etc/wifi.conf]] and joins by itself. It was rejected: the join takes up to fifteen seconds, and the network thread must not sleep for
+that long (it also carries the frames of everything else), and a file parser inside the kernel is a place for mistakes that nobody can restart. The Ulix way, since chapter
+\ref{ch:daemons}, is a program: \textbf{[[wifid]]} is a service like [[mixd]], started by [[service -a start]] before the login, switched by [[wifi_enable]] in [[rc.conf]].
+It asks the kernel the same three questions as [[wifisetup]] (scan, join, status) and needs nothing else. The kernel only offers the calls, and it keeps one rule: \emph{which interface carries the traffic} (section \ref{sec:wifisetup:netdev}).
+
+\section{The file \texttt{/etc/wifi.conf}}
+\label{sec:wifisetup:conf}
+
+The file is text, one line for each known network, in the style of [[wpa_supplicant.conf]] but flat:
+
+\begin{quote}\begin{verbatim}
+    # /etc/wifi.conf: the networks that wifid joins (written by wifisetup)
+    network ssid="Ulix-Test" psk="secret123"
+    network ssid="Cafe-Open" open
+    network ssid="Hidden Lab" psk="a long passphrase" hidden
+\end{verbatim}\end{quote}
+
+[[psk]] is the passphrase itself (8 to 63 characters), not the 32 byte key derived from it; that needs PBKDF2, and the derived key opens the network just as well, so it would only hide
+the words of the passphrase. The file is therefore secret: it is made with mode 0600 and belongs to root. [[open]] marks a network without a key. [[hidden]] says that the network
+does not announce itself in a scan; [[wifid]] then joins it without looking for it first. A name or key may contain any byte: a quote and a backslash are written with a backslash in front, and
+control characters as [[\xNN]]. Lines that do not parse are ignored and kept when the file is written again, so a person can add comments or settings that a later version understands.
+
+Which network is tried first? The ones that the scan sees, \emph{strongest signal first} (the scan list is sorted that way by the driver); a hidden entry comes after them.
+
+The file is written by [[wifisetup]] and read by both programs, so the code is one header file that both include: [[wificonf.h]]. It does not need the kernel, so a test on the host
+([[tools/wificonf_test.c]], run by [[make wifisetup-test]]) checks it with a normal C compiler.
+
+<<libc/wificonf.h>>=
+#ifndef WIFICONF_H
+#define WIFICONF_H
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#define WIFI_CONF_PATH "/etc/wifi.conf"
+#define WC_SSID_MAX 32                                // bytes of a network name
+#define WC_PSK_MAX  63                                // characters of a WPA2 passphrase (at least 8)
+#ifndef WC_CHMOD
+#define WC_CHMOD(path, mode) chmod (path, mode)       // (Ulix: the book's call, see ulixwifi.h)
+#endif
+
+struct wifi_net {                                     // one line of the file
+  char ssid[WC_SSID_MAX + 1];
+  char psk[WC_PSK_MAX + 1];                           // "" for an open network
+  int  open;                                          // 1: no key
+  int  hidden;                                        // 1: join without a scan
+};
+
+<<libc/wificonf.h: parse>>
+<<libc/wificonf.h: format>>
+<<libc/wificonf.h: file>>
+#endif
+@
+
+Reading a line. A quoted string ends at the closing quote; the escapes are the three that [[wc_format]] writes. A network line is valid when it has a name and \emph{either} a key
+\emph{or} the word [[open]]: a line with both, or with neither, is a mistake and is skipped instead of being guessed at.
+
+<<libc/wificonf.h: parse>>=
+static inline int wc_hex (int c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static inline int wc_quoted (const char **p, char *out, int max) {      // "..." at *p: 1 and *p behind the closing quote, or 0
+  const char *s = *p;
+  if (*s != '"') return 0;
+  s++;
+  int n = 0;
+  while (*s && *s != '"') {
+    int c = (unsigned char) *s++;
+    if (c == '\\') {
+      c = (unsigned char) *s++;
+      if (c == 'x') {
+        int hi = wc_hex (s[0]), lo = hi < 0 ? -1 : wc_hex (s[1]);
+        if (lo < 0) return 0;
+        c = hi * 16 + lo;  s += 2;
+      } else if (c != '"' && c != '\\') return 0;
+    }
+    if (c == 0 || n >= max - 1) return 0;                       // (a name or key with a zero byte cannot be a C string)
+    out[n++] = (char) c;
+  }
+  if (*s != '"') return 0;
+  out[n] = 0;
+  *p = s + 1;
+  return 1;
+}
+
+static inline int wc_word (const char **p, const char *word) {         // the word at *p, followed by a blank or the end
+  int n = strlen (word);
+  if (strncmp (*p, word, n) != 0 || (*p)[n] > ' ') return 0;
+  *p += n;
+  return 1;
+}
+
+static inline int wc_parse (const char *line, struct wifi_net *n) {    // 1: a network line, now in *n; 0: a comment, a blank line, or a line we do not understand
+  const char *p = line;
+  int have_ssid = 0, have_psk = 0;
+  memset (n, 0, sizeof *n);
+  while (*p == ' ' || *p == '\t') p++;
+  if (!wc_word (&p, "network")) return 0;
+  for (;;) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == 0 || *p == '\n' || *p == '\r') break;
+    if (strncmp (p, "ssid=", 5) == 0) { p += 5;  if (have_ssid || !wc_quoted (&p, n->ssid, sizeof n->ssid)) return 0;  have_ssid = 1; }
+    else if (strncmp (p, "psk=", 4) == 0) { p += 4;  if (have_psk || !wc_quoted (&p, n->psk, sizeof n->psk)) return 0;  have_psk = 1; }
+    else if (wc_word (&p, "open")) n->open = 1;
+    else if (wc_word (&p, "hidden")) n->hidden = 1;
+    else return 0;
+  }
+  if (!have_ssid || n->ssid[0] == 0) return 0;
+  if (n->open == have_psk) return 0;                            // both or neither
+  return 1;
+}
+@
+
+Writing a line is the reverse. The result always fits into 4 times the length of the name and the key plus 40 bytes; [[wc_format]] stops early and returns $-1$ if the buffer is smaller.
+
+<<libc/wificonf.h: format>>=
+static inline int wc_put_quoted (char *out, int max, int at, const char *s) {      // the string with quotes and escapes at out[at]; the new length, or -1
+  static const char hex[] = "0123456789abcdef";
+  if (at + 1 >= max) return -1;
+  out[at++] = '"';
+  for (; *s; s++) {
+    unsigned char c = (unsigned char) *s;
+    if (c == '"' || c == '\\') { if (at + 2 >= max) return -1;  out[at++] = '\\';  out[at++] = c; }
+    else if (c < 0x20 || c == 0x7f) { if (at + 4 >= max) return -1;  out[at++] = '\\';  out[at++] = 'x';  out[at++] = hex[c >> 4];  out[at++] = hex[c & 15]; }
+    else { if (at + 1 >= max) return -1;  out[at++] = c; }
+  }
+  if (at + 1 >= max) return -1;
+  out[at++] = '"';
+  return at;
+}
+
+static inline int wc_format (const struct wifi_net *n, char *out, int max) {   // the line without the newline; its length, or -1 if it does not fit
+  int at = 0;
+  const char *head = "network ssid=";
+  if ((int) strlen (head) + 1 >= max) return -1;
+  memcpy (out, head, strlen (head));  at = strlen (head);
+  if ((at = wc_put_quoted (out, max, at, n->ssid)) < 0) return -1;
+  if (n->open) {
+    if (at + 6 >= max) return -1;
+    memcpy (out + at, " open", 5);  at += 5;
+  } else {
+    if (at + 5 >= max) return -1;
+    memcpy (out + at, " psk=", 5);  at += 5;
+    if ((at = wc_put_quoted (out, max, at, n->psk)) < 0) return -1;
+  }
+  if (n->hidden) {
+    if (at + 8 >= max) return -1;
+    memcpy (out + at, " hidden", 7);  at += 7;
+  }
+  out[at] = 0;
+  return at;
+}
+@
+
+The file. [[wc_load]] reads the networks. [[wc_store]] puts one network into the file: it reads the old text, replaces the line of the same name (the first one; later lines of the same name are dropped) or adds a new one,
+writes everything into a temporary file next to it, gives it mode 0600 and renames it over the old one. (The mode is set before the rename, so the key is never readable under its final name by others.) If the program or the machine stops in the middle, the old file is
+still there. Lines that are not network lines are copied unchanged.
+
+<<libc/wificonf.h: file>>=
+#define WC_FILE_MAX 16384                                       // a file of 100 networks is 4 KByte; more than this is a mistake
+
+static inline int wc_read_file (const char *path, char *text, int max) {   // the whole file as text: its length, 0 if it does not exist
+  FILE *f = fopen (path, "r");
+  if (!f) return 0;
+  int n = fread (text, 1, max - 1, f);
+  fclose (f);
+  text[n] = 0;
+  return n;
+}
+
+static inline int wc_load (const char *path, struct wifi_net *list, int max) {      // the networks of the file, in its order
+  static char text[WC_FILE_MAX];
+  int count = 0;
+  wc_read_file (path, text, sizeof text);
+  for (char *line = text; *line && count < max; ) {
+    char *end = strchr (line, '\n');
+    if (end) *end = 0;
+    if (wc_parse (line, &list[count])) count++;
+    if (!end) break;
+    line = end + 1;
+  }
+  return count;
+}
+
+static inline int wc_store (const char *path, const struct wifi_net *net) {         // 0 = written, -1 = failed
+  static char old[WC_FILE_MAX], text[WC_FILE_MAX + 1024];
+  char line[512], tmp[96];
+  int used = 0, replaced = 0;
+  wc_read_file (path, old, sizeof old);
+  for (char *p = old; *p; ) {
+    char *end = strchr (p, '\n');
+    int len = end ? end - p : (int) strlen (p);
+    struct wifi_net other;
+    char copy[512];
+    if (len >= (int) sizeof copy) len = sizeof copy - 1;
+    memcpy (copy, p, len);  copy[len] = 0;
+    if (wc_parse (copy, &other) && strcmp (other.ssid, net->ssid) == 0) {      // the same network: new line, once
+      if (!replaced) {
+        int n = wc_format (net, line, sizeof line);
+        if (n < 0 || used + n + 1 >= (int) sizeof text) return -1;
+        memcpy (text + used, line, n);  used += n;  text[used++] = '\n';
+        replaced = 1;
+      }
+    } else {
+      if (used + len + 1 >= (int) sizeof text) return -1;
+      memcpy (text + used, copy, len);  used += len;  text[used++] = '\n';
+    }
+    if (!end) break;
+    p = end + 1;
+  }
+  if (!replaced) {
+    int n = wc_format (net, line, sizeof line);
+    if (n < 0 || used + n + 1 >= (int) sizeof text) return -1;
+    memcpy (text + used, line, n);  used += n;  text[used++] = '\n';
+  }
+  if (strlen (path) + 5 > sizeof tmp) return -1;
+  strcpy (tmp, path);  strcat (tmp, ".new");
+  unlink (tmp);                                                  // (a leftover of a stopped run; there is no O_TRUNC to rely on)
+  int fd = open (tmp, O_WRONLY | O_CREAT, 0600);
+  if (fd < 0) return -1;
+  if (write (fd, text, used) != used) { close (fd);  unlink (tmp);  return -1; }
+  close (fd);
+  WC_CHMOD (tmp, 0600);                                          // (after the close: on Ulix the open file has its own copy of the inode, which write and close
+                                                                 // put back, and that would undo a chmod made before; the mode of open is only a request)
+  if (rename (tmp, path) != 0) { unlink (path);  if (rename (tmp, path) != 0) { unlink (tmp);  return -1; } }
+  return 0;
+}
+@
+
+\section{Between the kernel and the programs: three, now four, system calls}
+\label{sec:wifisetup:syscalls}
+
+The numbers after [[mount]] (640) are free: \textbf{641} [[wifi_scan (list, max)]], \textbf{642} [[wifi_join (ssid, key)]], \textbf{643} [[wifi_status (&status)]] and \textbf{644} [[wifi_leave ()]].
+(They are the book's numbers; a program of [[/musl]] calls them as number 1024 plus this, see [[linux_abi.c]], section \emph{The book's own calls}.) The answers are small negative numbers, because a
+program must tell ``you are not root'' from ``wrong key'':
+
+\begin{center}
+\begin{tabular}{rl}
+[[0]] or more & success (the number of networks for a scan) \\
+[[-1]] & the driver said no: wrong key, no such network, no answer \\
+[[-2]] & only root may do this (everyone may ask for the status) \\
+[[-3]] & there is no Wi-Fi card \\
+[[-4]] & the card is busy with another call \\
+[[-5]] & the name or the key has an impossible length \\
+\end{tabular}
+\end{center}
+
+The structure of the status answer, and these numbers, are shared by the kernel and the programs through one header file ([[wifiabi.h]], so that the two sides cannot disagree):
+
+<<wifiabi.h>>=
+#ifndef WIFIABI_H
+#define WIFIABI_H
+
+#define WIFI_E_FAILED   (-1)                          // the answers of the system calls wifi_scan, wifi_join, wifi_leave
+#define WIFI_E_ROOT     (-2)
+#define WIFI_E_NOWIFI   (-3)
+#define WIFI_E_BUSY     (-4)
+#define WIFI_E_ARGS     (-5)
+
+#define NR_wifi_scan    641                           // the book's numbers (a musl program adds 1024)
+#define NR_wifi_join    642
+#define NR_wifi_status  643
+#define NR_wifi_leave   644
+
+struct wifi_status_args {
+  int  present;                                       // 1: there is a Wi-Fi card
+  int  joined;                                        // 1: it is connected to a network
+  int  rssi;                                          // signal strength in dBm
+  int  channel;
+  int  wired_link;                                    // 1: the cable has a link (and so carries the traffic)
+  unsigned address;                                   // the IPv4 address of the active interface, 0 = none yet
+  unsigned dhcp_server;                               // the server that gave it (0: nobody)
+  char ssid[33];                                      // the network that is joined
+  char country[3];                                    // "DE"
+  char driver[16];                                    // the Wi-Fi card: "bwfm0", "fake0"
+  char netif[16];                                     // the interface that carries the traffic now: the cable or the Wi-Fi card
+};
+#endif
+@
+
+\subsection{The kernel side}
+
+The calls look at the driver table ([[wifi_driver ()]]) and do nothing else. A call that has to wait (a scan, a join) calls [[arch_resign]] while it waits, like [[dhcp]] does, so
+the other processes run. Two calls at the same time would use the one scan buffer and confuse the driver, so a flag [[busy]] answers the second with $-4$.
+
+<<wifisys.c>>=
+#include "ulix-api.h"
+#include "wifi.h"
+#include "wifiabi.h"
+#include "wifinet.h"
+
+extern unsigned net_my_ip;
+extern const char *net_if_name;
+extern int net_dev_wired_link (void);
+struct dhcp_result { unsigned server, address, netmask, gateway, dns, lease_seconds; };      // (the same as in net.h)
+extern struct dhcp_result dhcp_last;
+
+#define SCAN_MAX 32                                   // networks that one scan can return (the table is a static buffer)
+
+static int busy = 0;
+static struct wifi_ap scan_buffer[SCAN_MAX];
+
+static int is_root (void) { return thread_table[current_task].euid == 0; }
+
+static int copy_string (char *to, const char *from, int max) {      // 0 if it fits (with the 0 byte), -1 if it is too long
+  for (int i = 0; i < max; i++) { to[i] = from[i];  if (!from[i]) return 0; }
+  return -1;
+}
+
+<<wifisys.c: calls>>
+@
+
+[[wifi_scan]] fills the table of the program. Only [[SCAN_MAX]] entries are returned, however many networks there are.
+
+<<wifisys.c: calls>>=
+void syscall_wifi_scan (context_t *r) {
+  struct wifi_ap *list = (struct wifi_ap *) r->ebx;
+  int max = (int) r->ecx;
+  const struct wifi_ops *ops = wifi_driver ();
+  if (!is_root ()) eax_return (WIFI_E_ROOT);
+  if (!ops) eax_return (WIFI_E_NOWIFI);
+  if (busy) eax_return (WIFI_E_BUSY);
+  if (max <= 0) eax_return (WIFI_E_ARGS);
+  if (max > SCAN_MAX) max = SCAN_MAX;
+  busy = 1;
+  int n = ops->scan (scan_buffer, max);
+  busy = 0;
+  if (n < 0) eax_return (WIFI_E_FAILED);
+  if (n > max) n = max;
+  for (int i = 0; i < n; i++) list[i] = scan_buffer[i];
+  eax_return (n);
+}
+@
+
+[[wifi_join]] copies the name and the key into the kernel first: the program may change its memory while the driver sleeps. An empty key means an open network, and the driver gets a null pointer for it
+(that is what [[wifi_ops]] says for [[psk]]). A key that is not between 8 and 63 characters is refused here, before the driver is troubled: no WPA2 network has one.
+
+<<wifisys.c: calls>>=
+void syscall_wifi_join (context_t *r) {
+  char ssid[WIFI_SSID_MAX + 1], psk[WIFI_PSK_MAX + 1];
+  const struct wifi_ops *ops = wifi_driver ();
+  if (!is_root ()) eax_return (WIFI_E_ROOT);
+  if (!ops) eax_return (WIFI_E_NOWIFI);
+  if (copy_string (ssid, (const char *) r->ebx, sizeof ssid) != 0 || ssid[0] == 0) eax_return (WIFI_E_ARGS);
+  psk[0] = 0;
+  if (r->ecx && copy_string (psk, (const char *) r->ecx, sizeof psk) != 0) eax_return (WIFI_E_ARGS);
+  int length = 0;
+  while (psk[length]) length++;
+  if (length != 0 && length < 8) eax_return (WIFI_E_ARGS);
+  if (busy) eax_return (WIFI_E_BUSY);
+  busy = 1;
+  int result = ops->join (ssid, length ? psk : 0);
+  busy = 0;
+  eax_return (result == 0 ? 0 : WIFI_E_FAILED);
+}
+
+void syscall_wifi_leave (context_t *r) {
+  const struct wifi_ops *ops = wifi_driver ();
+  if (!is_root ()) eax_return (WIFI_E_ROOT);
+  if (!ops) eax_return (WIFI_E_NOWIFI);
+  eax_return (ops->leave () == 0 ? 0 : WIFI_E_FAILED);
+}
+@
+
+The status can be asked by everybody; it shows no key. Besides the state of the card it says what [[wifisetup]] wants to tell the person: which interface carries the traffic, whether the
+cable is in use, and whether the address has come from DHCP (a server is known).
+
+<<wifisys.c: calls>>=
+static void put_text (char *to, const char *from, int max) {
+  int i = 0;
+  while (from && from[i] && i < max - 1) { to[i] = from[i];  i++; }
+  to[i] = 0;
+}
+
+void syscall_wifi_status (context_t *r) {
+  struct wifi_status_args *u = (struct wifi_status_args *) r->ebx;
+  const struct wifi_ops *ops = wifi_driver ();
+  struct wifi_state st;
+  char *z = (char *) u;
+  for (unsigned i = 0; i < sizeof *u; i++) z[i] = 0;
+  put_text (u->country, wifi_country (), sizeof u->country);
+  put_text (u->netif, net_if_name, sizeof u->netif);
+  u->wired_link = net_dev_wired_link ();
+  u->address = net_my_ip;
+  u->dhcp_server = dhcp_last.server;
+  if (!ops) eax_return (WIFI_E_NOWIFI);
+  put_text (u->driver, ops->name, sizeof u->driver);
+  st.present = 0;  st.joined = 0;  st.ssid[0] = 0;  st.rssi = 0;  st.channel = 0;
+  if (ops->status (&st) != 0) eax_return (WIFI_E_FAILED);
+  u->present = st.present;  u->joined = st.joined;  u->rssi = st.rssi;  u->channel = st.channel;
+  put_text (u->ssid, st.ssid, sizeof u->ssid);
+  eax_return (0);
+}
+@
+
+\subsection{The user side (\texttt{ulixwifi.h})}
+
+A program of [[/musl]] reaches the calls with its own [[svc]] and not with musl's [[syscall ()]] (the reason is in [[ulixcompat.c]]: musl turns every result between $-4095$ and $-1$ into $-1$ and an error number,
+and here the small negative results \emph{are} the answer). The header also has the copy of [[struct wifi_ap]] that the kernel's [[wifi.h]] has (the program cannot include that one).
+
+<<libc/ulixwifi.h>>=
+#ifndef ULIXWIFI_H
+#define ULIXWIFI_H
+#include <sys/stat.h>
+#include "../wifiabi.h"
+
+#ifndef WIFI_H                                                  // (the kernel's wifi.h has this; a program has only this copy)
+#define WIFI_SSID_MAX  32
+#define WIFI_PSK_MAX   63
+#define WIFI_OPEN      0
+#define WIFI_WPA2_PSK  1
+#define WIFI_OTHER     2                                        // WEP, WPA3, enterprise: listed, but not supported
+struct wifi_ap {
+  char ssid[WIFI_SSID_MAX + 1];
+  unsigned char bssid[6];
+  int  rssi;
+  int  channel;
+  int  security;
+};
+#endif
+
+static inline long ulix_svc (int nr, long a, long b) {
+  register long x8 __asm__ ("x8") = 1024 + nr;                  // 1024 + n is the book's system call n (linux_abi.c)
+  register long x0 __asm__ ("x0") = a, x1 __asm__ ("x1") = b;
+  __asm__ volatile ("svc 0" : "+r" (x0) : "r" (x8), "r" (x1) : "memory", "cc");
+  return x0;
+}
+
+static inline int wifi_scan (struct wifi_ap *list, int max)       { return (int) ulix_svc (NR_wifi_scan, (long) list, max); }
+static inline int wifi_join (const char *ssid, const char *psk)   { return (int) ulix_svc (NR_wifi_join, (long) ssid, (long) psk); }
+static inline int wifi_status (struct wifi_status_args *st)       { return (int) ulix_svc (NR_wifi_status, (long) st, 0); }
+static inline int wifi_leave (void)                                { return (int) ulix_svc (NR_wifi_leave, 0, 0); }
+
+#define WC_CHMOD(path, mode) ulix_svc (15, (long) (path), (mode))  // the book's chmod (number 15): musl's would be ignored by the kernel
+#endif
+@
+
+\section{One active interface, the cable first}
+\label{sec:wifisetup:netdev}
+
+The code is in [[netdev.c]] (chapter \ref{ch:network}); here is how it meets the Wi-Fi driver. The IP stack knows \emph{one} interface, so a Wi-Fi driver gives it a [[struct net_driver]]
+(the same table that [[genet.c]] and [[virtionet.c]] fill: send a frame, fetch a frame, the address, whether there is a link) and registers it with [[wifi_register_netif]] next to its [[wifi_ops]]. For the Wi-Fi card
+[[link]] means ``joined''. [[netdev.c]] asks for it with [[wifi_netif ()]]. The real driver (the chapter before) does this; the fake driver of the next section does it for the tests.
+
+<<wifinet.h>>=
+#ifndef WIFINET_H
+#define WIFINET_H
+struct net_driver;                                              // net.h
+
+void wifi_register_netif (const struct net_driver *nic);        // a Wi-Fi driver: "my frames go through this table" (link = joined)
+const struct net_driver *wifi_netif (void);                     // the table, or 0 if there is no Wi-Fi card (netdev.c asks)
+const char *wifi_country (void);                                // the country code of the regulatory domain ("DE"): rc.conf wifi_country, default DE
+void wifi_fake_init (void);                                     // wififake.c: the command line says wifi=fake: register the fake driver
+#endif
+@
+
+The country code is read from [[rc.conf]] once. It must be two capital letters (or [[00]], the world-wide setting); anything else counts as a mistake and the default [[DE]] is used. The driver asks for it when it
+loads the regulatory table into the chip, which decides which channels and which power it may use.
+
+<<wifinet.c>>=
+#include "net.h"
+#include "wifinet.h"
+
+static const struct net_driver *netif;
+
+void wifi_register_netif (const struct net_driver *nic) { netif = nic; }
+const struct net_driver *wifi_netif (void) { return netif; }
+
+const char *wifi_country (void) {
+  static char country[8];
+  static int known = 0;
+  if (!known) {
+    known = 1;
+    int ok = rc_conf_string ("wifi_country", country, sizeof country);
+    if (ok && country[0] >= 'a' && country[0] <= 'z') country[0] -= 32;
+    if (ok && country[1] >= 'a' && country[1] <= 'z') country[1] -= 32;
+    int letters = country[0] >= 'A' && country[0] <= 'Z' && country[1] >= 'A' && country[1] <= 'Z';
+    int world = country[0] == '0' && country[1] == '0';
+    if (!ok || country[2] != 0 || !(letters || world)) { country[0] = 'D';  country[1] = 'E';  country[2] = 0; }
+  }
+  return country;
+}
+@
+
+\section{The fake driver (\texttt{wifi=fake})}
+\label{sec:wifisetup:fake}
+
+To test the programs without a chip, the kernel has a Wi-Fi driver that makes the air up. It registers itself when the kernel command line has the word [[wifi=fake]]. (The other fake of this milestone,
+[[fakechip.c]] of the chip driver, sits one level lower: it pretends to be the chip. This one pretends to be the whole driver.) The air has four networks:
+
+\begin{center}
+\begin{tabular}{llrrl}
+name & protection & signal & channel & key \\ \hline
+[[Ulix-Test]] & WPA2 & $-48$ dBm & 6 & [[secret123]] \\
+[[Cafe-Open]] & open & $-63$ dBm & 11 & --- \\
+[[Nachbar]] & WPA2 & $-71$ dBm & 1 & [[nachbarschaft]] \\
+[[Buero-WPA3]] & WPA3 & $-80$ dBm & 36 & cannot be joined (listed as \texttt{WIFI\_OTHER}) \\
+\end{tabular}
+\end{center}
+
+A scan takes one second and a join two, as a short wait for a real network would, so that the programs show their ``please wait'' text and the tests can see it. A join with a wrong key
+fails after the same two seconds. A name that is not in the air fails, too.
+
+What the fake proves, and what not: it proves everything above the driver: the system calls, [[wifisetup]], [[wifid]], the file, the choice of the interface and DHCP after a join. It does not prove anything about the
+chip, the firmware or the radio; only the board shows that.
+
+\paragraph{Frames.} A real card carries the frames of the IP stack through the air. The fake has no air, but the qemu machine of the tests has a network card (virtio, behind the user-mode network of qemu), and the fake
+\emph{borrows it}: its [[send]] and [[recv]] hand the frames to the cable card, and its Ethernet address is the one of the cable card (qemu's network would not deliver the answers to another one).
+When the test says [[wired=down]], the cable card does not count as connected for [[netdev.c]], so the fake becomes the active interface after the join, its name [[fake0]] shows in [[ifconfig]], and DHCP really runs through it. So the test proves
+that \emph{the address comes from DHCP on the interface that was switched to}, though the frames travel on another card.
+
+<<wififake.c>>=
+#include "net.h"
+#include "wifi.h"
+#include "wifinet.h"
+
+extern void arch_resign (void);
+extern const char *plat_cmdline (void);
+
+static const struct {                                           // the air
+  const char *ssid;
+  int security, rssi, channel;
+  const char *psk;                                              // the passphrase that joins it (0: none)
+} air[] = {
+  { "Ulix-Test",   WIFI_WPA2_PSK, -48,  6, "secret123" },
+  { "Cafe-Open",   WIFI_OPEN,     -63, 11, 0 },
+  { "Nachbar",     WIFI_WPA2_PSK, -71,  1, "nachbarschaft" },
+  { "Buero-WPA3",  WIFI_OTHER,    -80, 36, 0 },
+};
+#define AIR_COUNT ((int) (sizeof air / sizeof air[0]))
+
+static int  joined = 0, joined_index = 0;
+
+static int same_text (const char *a, const char *b) {
+  while (*a && *a == *b) { a++;  b++; }
+  return *a == *b;
+}
+
+static void wait_ms (int ms) {                                  // the call sleeps like a driver that waits for the chip: the others run
+  u64 end = net_now_ms () + ms;
+  while (net_now_ms () < end) arch_resign ();
+}
+
+static int fake_scan (struct wifi_ap *out, int max) {
+  wait_ms (1000);
+  int n = 0;
+  for (int i = 0; i < AIR_COUNT && n < max; i++, n++) {         // (the table is already sorted, the strongest first)
+    int k = 0;
+    for (; air[i].ssid[k] && k < WIFI_SSID_MAX; k++) out[n].ssid[k] = air[i].ssid[k];
+    out[n].ssid[k] = 0;
+    for (int b = 0; b < 6; b++) out[n].bssid[b] = b == 0 ? 0x02 : b == 5 ? i + 1 : 0x55;       // (a made-up address of a made-up access point)
+    out[n].rssi = air[i].rssi;
+    out[n].channel = air[i].channel;
+    out[n].security = air[i].security;
+  }
+  return n;
+}
+
+static int fake_join (const char *ssid, const char *psk) {
+  wait_ms (2000);
+  joined = 0;                                                   // (a join first leaves the old network)
+  for (int i = 0; i < AIR_COUNT; i++) {
+    if (!same_text (air[i].ssid, ssid)) continue;
+    if (air[i].security == WIFI_OTHER) return -1;               // WPA3 and the like: not supported
+    if (air[i].security == WIFI_WPA2_PSK && (!psk || !same_text (air[i].psk, psk))) return -1;     // the wrong key
+    joined = 1;  joined_index = i;
+    return 0;
+  }
+  return -1;                                                    // not in the air
+}
+
+static int fake_leave (void) { joined = 0;  return 0; }
+
+static int fake_status (struct wifi_state *st) {
+  st->present = 1;  st->joined = joined;
+  st->ssid[0] = 0;  st->rssi = 0;  st->channel = 0;
+  if (joined) {
+    int k = 0;
+    for (; air[joined_index].ssid[k]; k++) st->ssid[k] = air[joined_index].ssid[k];
+    st->ssid[k] = 0;
+    st->rssi = air[joined_index].rssi;
+    st->channel = air[joined_index].channel;
+  }
+  return 0;
+}
+
+static const struct wifi_ops fake_ops = { "fake0", fake_scan, fake_join, fake_leave, fake_status };
+
+<<wififake.c: frames>>
+<<wififake.c: register>>
+@
+
+The frames, through the cable card:
+
+<<wififake.c: frames>>=
+static const u8 *fake_mac (void) { return net_dev_wired ()->mac (); }
+static int fake_send (const void *frame, int len) { const struct net_driver *w = net_dev_wired ();  return w ? w->send (frame, len) : -1; }
+static int fake_recv (void *out, int max) { const struct net_driver *w = net_dev_wired ();  return w ? w->recv (out, max) : 0; }
+static int fake_link (void) { return joined; }
+
+static const struct net_driver fake_netif = { "fake0", 0, fake_mac, fake_send, fake_recv, 0, 0, fake_link, 0 };
+@
+
+\noindent The command line: the word has to stand alone, so that [[wifi=fakery]] does not switch it on.
+
+<<wififake.c: register>>=
+void wifi_fake_init (void) {
+  const char *p = plat_cmdline ();
+  for (;;) {
+    while (*p == ' ') p++;
+    if (!*p) return;
+    const char *w = "wifi=fake";
+    while (*w && *p == *w) { p++;  w++; }
+    if (!*w && (*p == ' ' || !*p)) break;
+    while (*p && *p != ' ') p++;
+  }
+  wifi_register (&fake_ops);
+  wifi_register_netif (&fake_netif);
+  printf ("wifi: the fake Wi-Fi driver is on (wifi=fake): 4 made-up networks\n");
+}
+@
+
+\section{The program \texttt{wifisetup}}
+\label{sec:wifisetup:program}
+
+What the person sees (80 columns shown; the program asks the terminal for its size and adapts):
+
+\begin{quote}\begin{verbatim}
+ Wi-Fi setup (country DE)  4 networks found
+ Up/Down or j/k: move  Enter: choose  r: scan again  o: other network  q: quit
+
+ >  1 * Ulix-Test           [####]  -48 dBm  ch   6  WPA2
+    2   Cafe-Open           [###.]  -63 dBm  ch  11  open
+    3 * Nachbar             [##..]  -71 dBm  ch   1  WPA2
+    4 * Buero-WPA3          [#...]  -80 dBm  ch  36  not supported
+
+ * = needs a key
+\end{verbatim}\end{quote}
+
+The chosen line is in reverse video. Enter asks for the key (nothing is shown while it is typed, like the password of [[login]]; the length of a password is also a secret),
+joins, shows the result and the address, and writes [[/etc/wifi.conf]]. If the key is wrong the list comes back, and the key is \emph{not} written.
+
+The program uses only ANSI escape sequences (cursor to the top left, clear, reverse video: the console of the HDMI screen, the serial port, telnet and SSH all understand these) and [[termios]] with
+[[ICANON]] and [[ECHO]] off, to get every key at once. It does not need [[ncurses]]. A lone Esc key is told from the start of an arrow key by waiting a moment ([[poll]]) for what follows.
+
+The program can also be used without the list, in scripts and tests:
+
+\begin{center}
+\begin{tabular}{ll}
+[[wifisetup]] & the list for a person \\
+[[wifisetup -l]] & scan and print the list \\
+\texttt{wifisetup -s NAME [-k KEY] [-H]} & join NAME with the key (no key: an open network; [[-H]]: a hidden network), save it \\
+[[wifisetup -i]] & show the state: network, signal, interface, address \\
+[[wifisetup -d]] & leave the network (the daemon joins again within ten seconds; stop it with [[service wifid stop]]) \\
+\end{tabular}
+\end{center}
+
+While the program runs it writes its process number to [[/var/run/wifisetup.pid]], and [[wifid]] does not touch the card as long as that process lives, so the daemon does not join a stored
+network in the middle of the person's choice.
+
+<<libc/wifisetup.c>>=
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <termios.h>
+#include <sys/ioctl.h>
+#include "ulixwifi.h"
+#include "wificonf.h"
+
+#define MAX_AP    32
+#define LOCK_FILE "/var/run/wifisetup.pid"
+#define K_UP      1001
+#define K_DOWN    1002
+#define K_ESC     27
+
+static struct wifi_ap aps[MAX_AP];
+static int  n_aps = 0;
+static int  rows = 24, cols = 80;
+static struct termios saved_tio;
+static int  tio_saved = 0, we_hold_lock = 0;
+
+<<libc/wifisetup.c: output>>
+<<libc/wifisetup.c: keys>>
+<<libc/wifisetup.c: join>>
+<<libc/wifisetup.c: list>>
+<<libc/wifisetup.c: modes>>
+<<libc/wifisetup.c: main>>
+@
+
+\paragraph{Output.} Every text goes through [[say]]. It collects the text (the terminal driver turns each line feed into carriage return and line feed even in the raw mode). The text is written
+with one [[write]] when the program is about to wait (for a key, for the driver) or ends: the serial port is slow, and many small writes make a list flicker.
+
+<<libc/wifisetup.c: output>>=
+static char outbuf[8192];
+static int  outn = 0;
+
+static void flush_out (void) {
+  int done = 0;
+  while (done < outn) {
+    int n = write (1, outbuf + done, outn - done);
+    if (n <= 0) break;
+    done += n;
+  }
+  outn = 0;
+}
+
+static void say (const char *fmt, ...) {
+  char text[1024];
+  va_list ap;
+  va_start (ap, fmt);
+  vsnprintf (text, sizeof text, fmt, ap);
+  va_end (ap);
+  for (char *p = text; *p; p++) {
+    if (outn + 2 >= (int) sizeof outbuf) flush_out ();
+    outbuf[outn++] = *p;
+  }
+}
+
+static void get_size (void) {                                    // the window may change while we run (a telnet client resizes): ask each time
+  struct winsize ws;
+  if (ioctl (1, TIOCGWINSZ, &ws) == 0 && ws.ws_row >= 8 && ws.ws_col >= 40) { rows = ws.ws_row;  cols = ws.ws_col; }
+}
+
+static const char *why (int rc) {
+  switch (rc) {
+    case WIFI_E_ROOT:   return "only root may set up Wi-Fi (use su)";
+    case WIFI_E_NOWIFI: return "this machine has no Wi-Fi card";
+    case WIFI_E_BUSY:   return "the Wi-Fi card is busy, try again in a moment";
+    case WIFI_E_ARGS:   return "the name or the key has a wrong length (a key has 8 to 63 characters)";
+    default:            return "did not work";
+  }
+}
+
+static const char *kind (int security) { return security == WIFI_OPEN ? "open" : security == WIFI_WPA2_PSK ? "WPA2" : "not supported"; }
+@
+
+\paragraph{Keys.} A key comes from [[read]]. Esc is the start of an arrow key ([[ESC [ A]]) or a lone Esc; the second byte of an arrow key is there at once, a lone Esc has nothing behind it.
+
+<<libc/wifisetup.c: keys>>=
+static void raw_on (void) {
+  struct termios t;
+  if (tcgetattr (0, &saved_tio) != 0) return;
+  tio_saved = 1;
+  t = saved_tio;
+  t.c_lflag &= ~(ICANON | ECHO);                                 // every key at once, nothing shown (the program draws)
+  t.c_cc[VMIN] = 1;  t.c_cc[VTIME] = 0;
+  tcsetattr (0, TCSANOW, &t);
+}
+
+static void raw_off (void) { if (tio_saved) tcsetattr (0, TCSANOW, &saved_tio);  tio_saved = 0; }
+
+static int get_key (void) {                                      // a character, K_UP, K_DOWN, K_ESC, or -1 at the end of the input
+  unsigned char c, seq[2];
+  flush_out ();
+  if (read (0, &c, 1) != 1) return -1;
+  if (c != K_ESC) return c;
+  struct pollfd p = { 0, POLLIN, 0 };
+  if (poll (&p, 1, 100) <= 0) return K_ESC;
+  if (read (0, &seq[0], 1) != 1) return K_ESC;
+  if (seq[0] != '[' && seq[0] != 'O') return K_ESC;
+  if (read (0, &seq[1], 1) != 1) return K_ESC;
+  return seq[1] == 'A' ? K_UP : seq[1] == 'B' ? K_DOWN : 0;     // (other keys with an escape sequence: ignored)
+}
+
+static int ask_line (const char *prompt, char *out, int max, int show_it) {    // a line; 1 = Enter, 0 = cancelled with Esc
+  int n = 0;
+  say ("%s", prompt);
+  for (;;) {
+    int c = get_key ();
+    if (c < 0 || c == K_ESC) return 0;
+    if (c == '\n' || c == '\r') break;
+    if (c == 127 || c == 8) { if (n > 0) { n--;  if (show_it) say ("\b \b"); } }
+    else if (c >= 32 && c < 256 && n < max - 1) { out[n++] = c;  if (show_it) say ("%c", c); }
+  }
+  out[n] = 0;
+  say ("\n");
+  return 1;
+}
+
+static void wait_for_key (void) { say ("Press a key. "); get_key (); }
+@
+
+\paragraph{Joining.} A call that finds the card busy (the daemon was just joining a network) is repeated once a second for up to twenty seconds. The same steps for the list and for [[-s]]: join, report, write the file, wait for the address. The file is written only after the join worked: a wrong key must not replace a good one.
+When the join is done the card is connected, but the address comes a moment later: the network thread (every two seconds) notices that the Wi-Fi card is joined, switches the interface (if the cable has no link) and asks DHCP.
+The program waits for it for up to 20 seconds and tells what it sees: the address of the Wi-Fi interface, or that the cable is in use and Wi-Fi is the backup.
+
+<<libc/wifisetup.c: join>>=
+static void wait_for_address (void) {
+  struct wifi_status_args st;
+  for (int i = 0; i < 40; i++) {
+    if (wifi_status (&st) != 0 || !st.joined) break;
+    int ours = strcmp (st.netif, st.driver) == 0;
+    if (!ours && st.wired_link) { say ("The cable (%s) is in use. Wi-Fi is the backup, and takes over when the cable is pulled.\n", st.netif);  return; }
+    if (ours && st.address) {
+      say ("Address %u.%u.%u.%u on %s%s.\n", st.address >> 24, (st.address >> 16) & 255, (st.address >> 8) & 255, st.address & 255, st.netif,
+           st.dhcp_server ? " (from DHCP)" : "");
+      return;
+    }
+    flush_out ();
+    usleep (500000);
+  }
+  say ("No address yet; the network thread keeps asking. wifisetup -i shows it later.\n");
+}
+
+static int connect_to (const char *ssid, const char *key, int hidden) {     // 0 = joined and saved
+  int rc;
+  say ("Joining %s ... (a few seconds)\n", ssid);
+  flush_out ();
+  rc = wifi_join (ssid, key[0] ? key : 0);
+  for (int tries = 0; rc == WIFI_E_BUSY && tries < 20; tries++) { sleep (1);  rc = wifi_join (ssid, key[0] ? key : 0); }
+  if (rc != 0) {
+    if (rc == WIFI_E_FAILED) say ("Could not join %s: wrong key, out of range, or no answer.\n", ssid);
+    else say ("Could not join %s: %s.\n", ssid, why (rc));
+    return -1;
+  }
+  say ("Joined %s.\n", ssid);
+  struct wifi_net net;
+  memset (&net, 0, sizeof net);
+  strncpy (net.ssid, ssid, WC_SSID_MAX);
+  strncpy (net.psk, key, WC_PSK_MAX);
+  net.open = key[0] == 0;
+  net.hidden = hidden;
+  if (wc_store (WIFI_CONF_PATH, &net) == 0) say ("Saved in %s (mode 0600): the Wi-Fi daemon joins it again after a reboot.\n", WIFI_CONF_PATH);
+  else say ("Could not write %s: the connection is up, but will not come back after a reboot.\n", WIFI_CONF_PATH);
+  wait_for_address ();
+  return 0;
+}
+@
+
+\paragraph{The list.} [[draw_list]] paints the whole screen each time a key moved the selection. At 115200 baud this is half a second at most for a screen of text; the simple way beats a clever one that
+paints only the lines that changed.
+
+<<libc/wifisetup.c: list>>=
+static void put_bars (int rssi) {
+  int bars = rssi > -55 ? 4 : rssi > -65 ? 3 : rssi > -75 ? 2 : rssi > -85 ? 1 : 0;
+  say ("[%.*s%.*s]", bars, "####", 4 - bars, "....");
+}
+
+static void draw_list (int sel, int top, const struct wifi_status_args *st) {
+  get_size ();
+  int width = cols - 44;                                          // room for the name
+  if (width > WIFI_SSID_MAX) width = WIFI_SSID_MAX;
+  if (width < 8) width = 8;
+  int visible = rows - 8;
+  say ("\x1b[2J\x1b[H");
+  say (" Wi-Fi setup (country %s)  %d network%s found\n", st->country, n_aps, n_aps == 1 ? "" : "s");
+  say (" Up/Down or j/k: move  Enter: choose  r: scan again  o: other network  q: quit\n\n");
+  for (int i = top; i < n_aps && i < top + visible; i++) {
+    char name[WIFI_SSID_MAX + 1];
+    strncpy (name, aps[i].ssid, sizeof name - 1);  name[sizeof name - 1] = 0;
+    for (char *c = name; *c; c++) if ((unsigned char) *c < 32 || *c == 127) *c = '?';
+    if (i == sel) say ("\x1b[7m");
+    say (" %c %2d %c %-*.*s ", i == sel ? '>' : ' ', i + 1, aps[i].security == WIFI_OPEN ? ' ' : '*', width, width, name[0] ? name : "(hidden)");
+    put_bars (aps[i].rssi);
+    say (" %4d dBm  ch %3d  %s", aps[i].rssi, aps[i].channel, kind (aps[i].security));
+    if (i == sel) say ("\x1b[0m");
+    say ("\n");
+  }
+  say ("\n * = needs a key\n");
+}
+
+static int scan_networks (void) {                                 // 0 = ok (the list is in aps), else the error of the call
+  say ("Scanning for networks ...\n");
+  flush_out ();
+  int n = wifi_scan (aps, MAX_AP);
+  for (int tries = 0; n == WIFI_E_BUSY && tries < 20; tries++) { sleep (1);  n = wifi_scan (aps, MAX_AP); }     // (wifid was just joining: wait for it)
+  if (n < 0) return n;
+  n_aps = n;
+  return 0;
+}
+
+static void other_network (void) {                                // a network that does not announce itself: the person types its name
+  char ssid[WC_SSID_MAX + 1], key[WC_PSK_MAX + 1];
+  say ("\x1b[2J\x1b[H");
+  if (!ask_line ("Name of the network: ", ssid, sizeof ssid, 1) || ssid[0] == 0) return;
+  if (!ask_line ("Key (empty for an open network; nothing is shown): ", key, sizeof key, 0)) return;
+  if (key[0] && strlen (key) < 8) { say ("A key has 8 to 63 characters.\n");  wait_for_key ();  return; }
+  connect_to (ssid, key, 1);
+  wait_for_key ();
+}
+
+static int choose_network (int sel) {                              // the person picked entry sel: key, join
+  char key[WC_PSK_MAX + 1];
+  key[0] = 0;
+  say ("\x1b[2J\x1b[H");
+  if (aps[sel].security == WIFI_OTHER) {
+    say ("%s uses a protection that Ulix cannot handle (WPA3, WEP or a company login).\n", aps[sel].ssid);
+    wait_for_key ();
+    return -1;
+  }
+  if (aps[sel].security == WIFI_WPA2_PSK) {
+    char prompt[128];
+    snprintf (prompt, sizeof prompt, "Key for %s (nothing is shown, Esc: back): ", aps[sel].ssid);
+    if (!ask_line (prompt, key, sizeof key, 0)) return -1;
+    if (strlen (key) < 8) { say ("A key has 8 to 63 characters.\n");  wait_for_key ();  return -1; }
+  }
+  int rc = connect_to (aps[sel].ssid, key, 0);
+  wait_for_key ();
+  return rc;
+}
+@
+
+\paragraph{The modes.}
+
+<<libc/wifisetup.c: modes>>=
+static int interactive (void) {
+  struct wifi_status_args st;
+  int rc = wifi_status (&st);
+  if (rc == WIFI_E_NOWIFI || (rc == 0 && !st.present)) { say ("wifisetup: this machine has no Wi-Fi card\n");  return 1; }
+  raw_on ();
+  int sel = 0, top = 0, rescan = 1;
+  for (;;) {
+    if (rescan) {
+      rescan = 0;
+      int e = scan_networks ();
+      if (e != 0) { raw_off ();  say ("wifisetup: scan failed: %s\n", why (e));  return 1; }
+      if (sel >= n_aps) sel = 0;
+    }
+    int visible = rows - 8;
+    if (sel < top) top = sel;
+    if (sel >= top + visible) top = sel - visible + 1;
+    draw_list (sel, top, &st);
+    int c = get_key ();
+    if (c == 'q' || c == 'Q' || c < 0) break;
+    else if (c == K_UP || c == 'k') { if (sel > 0) sel--; }
+    else if (c == K_DOWN || c == 'j') { if (sel + 1 < n_aps) sel++; }
+    else if (c == 'r') rescan = 1;
+    else if (c == 'o') other_network ();
+    else if (c >= '1' && c <= '9' && c - '1' < n_aps) sel = c - '1';
+    else if ((c == '\n' || c == '\r') && n_aps > 0) { if (choose_network (sel) == 0) break; }
+  }
+  raw_off ();
+  say ("\n");
+  return 0;
+}
+
+static int list_mode (void) {                                      // wifisetup -l
+  int e = scan_networks ();
+  if (e != 0) { say ("wifisetup: scan failed: %s\n", why (e));  return 1; }
+  for (int i = 0; i < n_aps; i++)
+    say ("%2d  %-32s  %4d dBm  ch %3d  %s\n", i + 1, aps[i].ssid, aps[i].rssi, aps[i].channel, kind (aps[i].security));
+  say ("%d network%s\n", n_aps, n_aps == 1 ? "" : "s");
+  return 0;
+}
+
+static int status_mode (void) {                                    // wifisetup -i
+  struct wifi_status_args st;
+  int rc = wifi_status (&st);
+  if (rc == WIFI_E_NOWIFI) { say ("no Wi-Fi card (the traffic goes through %s)\n", st.netif);  return 1; }
+  if (rc != 0) { say ("wifisetup: %s\n", why (rc));  return 1; }
+  if (st.joined) say ("joined: %s (%d dBm, channel %d) on %s\n", st.ssid, st.rssi, st.channel, st.driver);
+  else say ("joined: no (%s)\n", st.driver);
+  say ("country: %s\n", st.country);
+  say ("traffic: %s (%s)\n", st.netif, st.wired_link ? "the cable has a link" : "no cable link");
+  if (st.address) say ("address: %u.%u.%u.%u%s\n", st.address >> 24, (st.address >> 16) & 255, (st.address >> 8) & 255, st.address & 255, st.dhcp_server ? " (DHCP)" : "");
+  else say ("address: none\n");
+  return 0;
+}
+
+static int join_mode (const char *ssid, const char *key, int hidden) {     // wifisetup -s NAME [-k KEY]
+  int e = scan_networks ();
+  if (e != 0) { say ("wifisetup: scan failed: %s\n", why (e));  return 1; }
+  for (int i = 0; i < n_aps; i++) {
+    if (strcmp (aps[i].ssid, ssid) != 0) continue;
+    if (aps[i].security == WIFI_OTHER) { say ("%s uses a protection that Ulix cannot handle (WPA3, WEP or a company login).\n", ssid);  return 1; }
+    if (aps[i].security == WIFI_WPA2_PSK && key[0] == 0) { say ("%s needs a key: wifisetup -s NAME -k KEY\n", ssid);  return 1; }
+    if (aps[i].security == WIFI_OPEN) key = "";
+    hidden = 0;
+  }
+  return connect_to (ssid, key, hidden) == 0 ? 0 : 1;
+}
+@
+
+\paragraph{Main.} The lock file first (for every mode that changes the connection), then the mode.
+
+<<libc/wifisetup.c: main>>=
+static void take_lock (void) {
+  char text[16];
+  int n = snprintf (text, sizeof text, "%d\n", (int) getpid ());
+  unlink (LOCK_FILE);
+  int fd = open (LOCK_FILE, O_WRONLY | O_CREAT, 0644);
+  if (fd < 0) return;
+  write (fd, text, n);
+  close (fd);
+  we_hold_lock = 1;
+}
+
+static void cleanup (void) { flush_out ();  raw_off ();  if (we_hold_lock) unlink (LOCK_FILE); }
+
+static int usage (void) {
+  say ("usage: wifisetup                      choose a network from a list, type the key\n"
+       "       wifisetup -l                   list the networks that are in range\n"
+       "       wifisetup -s NAME [-k KEY] [-H]  join NAME (-H: a hidden network) and save it\n"
+       "       wifisetup -i                   show the state of the connection\n"
+       "       wifisetup -d                   leave the network\n");
+  return 2;
+}
+
+int main (int argc, char **argv) {
+  const char *ssid = 0, *key = "";
+  int list = 0, info = 0, leave = 0, hidden = 0;
+  atexit (cleanup);                                               // (writes what is left in the buffer, gives the terminal and the lock back)
+  for (int i = 1; i < argc; i++) {
+    if (!strcmp (argv[i], "-l")) list = 1;
+    else if (!strcmp (argv[i], "-i")) info = 1;
+    else if (!strcmp (argv[i], "-d")) leave = 1;
+    else if (!strcmp (argv[i], "-H")) hidden = 1;
+    else if (!strcmp (argv[i], "-s") && i + 1 < argc) ssid = argv[++i];
+    else if (!strcmp (argv[i], "-k") && i + 1 < argc) key = argv[++i];
+    else return usage ();
+  }
+  if (info) return status_mode ();
+  if (leave) { int rc = wifi_leave ();  if (rc != 0) { say ("wifisetup: %s\n", why (rc));  return 1; }  say ("left the network\n");  return 0; }
+  take_lock ();
+  if (list) return list_mode ();
+  if (ssid) return join_mode (ssid, key, hidden);
+  if (argc > 1) return usage ();
+  if (!isatty (0) || !isatty (1)) { say ("wifisetup: this needs a terminal; see wifisetup -l and -s\n");  return 1; }
+  return interactive ();
+}
+@
+
+\section{The service \texttt{wifid}}
+\label{sec:wifisetup:daemon}
+
+[[wifid]] is a loop that wakes every ten seconds ([[-i seconds]] changes that) and does the following:
+
+\begin{enumerate}
+\item If [[wifisetup]] is running, do nothing.
+\item If the card is joined, do nothing. (A cable does not matter: Wi-Fi stays joined as a backup, and when the cable is pulled the kernel switches within two seconds.)
+\item Read [[/etc/wifi.conf]] and scan. Of the known networks that the scan sees, try the one with the strongest signal first, then the next, until a join works. If a network is listed as
+[[hidden]], try it last, without a scan.
+\item If nothing worked, try again in ten seconds. (A wrong key in the file thus costs two seconds of the card every ten; the person can fix it with [[wifisetup]].)
+\end{enumerate}
+
+The first round runs at once when the service starts, so the connection comes soon after the boot. The ten-second wait \emph{is} the reconnect after a loss: if the access point disappears, the status says [[joined: no]] at the
+next look, and the loop joins again, to the best network that is there, which need not be the same.
+
+On a machine without a Wi-Fi card, [[wifid]] says so and ends; the service is switched on in the shipped [[rc.conf]] (\texttt{wifi\_enable="YES"}), because it costs nothing.
+
+<<libc/wifid.c>>=
+#include <errno.h>
+#include <signal.h>
+#include "ulixwifi.h"
+#include "wificonf.h"
+
+#define MAX_KNOWN 32
+#define MAX_AP    32
+#define LOCK_FILE "/var/run/wifisetup.pid"
+
+static struct wifi_net known[MAX_KNOWN];
+static struct wifi_ap aps[MAX_AP];
+
+static int setup_is_running (void) {                              // somebody is choosing a network by hand: leave the card alone
+  FILE *f = fopen (LOCK_FILE, "r");
+  int pid = 0;
+  if (!f) return 0;
+  if (fscanf (f, "%d", &pid) != 1) pid = 0;
+  fclose (f);
+  return pid > 0 && (kill (pid, 0) == 0 || errno == EPERM);
+}
+
+static int try_join (const struct wifi_net *net) {
+  printf ("wifid: joining %s\n", net->ssid);
+  fflush (stdout);
+  int rc = wifi_join (net->ssid, net->open ? 0 : net->psk);
+  printf ("wifid: %s %s\n", net->ssid, rc == 0 ? "joined" : "did not work");
+  fflush (stdout);
+  return rc == 0;
+}
+
+static void one_round (void) {
+  struct wifi_status_args st;
+  if (wifi_status (&st) != 0 || !st.present || st.joined) return;
+  int nk = wc_load (WIFI_CONF_PATH, known, MAX_KNOWN);
+  if (nk <= 0) return;
+  int n = wifi_scan (aps, MAX_AP);
+  for (int i = 0; i < n; i++)                                      // (the scan is sorted: the strongest first)
+    for (int k = 0; k < nk; k++) {
+      if (strcmp (aps[i].ssid, known[k].ssid) != 0 || aps[i].security == WIFI_OTHER) continue;
+      if ((aps[i].security == WIFI_OPEN) != (known[k].open != 0)) continue;       // the kind of the network has changed: the entry does not fit
+      if (try_join (&known[k])) return;
+    }
+  for (int k = 0; k < nk; k++)
+    if (known[k].hidden && try_join (&known[k])) return;
+}
+
+int main (int argc, char **argv) {
+  int interval = 10;
+  struct wifi_status_args st;
+  if (argc == 3 && !strcmp (argv[1], "-i")) interval = atoi (argv[2]);
+  if (interval < 1) interval = 1;
+  int rc = wifi_status (&st);
+  if (rc == WIFI_E_NOWIFI || (rc == 0 && !st.present)) { printf ("wifid: there is no Wi-Fi card, nothing to do\n");  return 0; }
+  printf ("wifid: started, every %d seconds\n", interval);
+  fflush (stdout);
+  for (;;) {
+    if (!setup_is_running ()) one_round ();
+    sleep (interval);
+  }
+}
+@
+
+The service description, in the form of chapter \ref{ch:daemons}:
+
+<<etc/rc.d/wifid>>=
+# wifid: joins the Wi-Fi networks of /etc/wifi.conf at boot and again after a loss. On unless rc.conf says wifi_enable="NO".
+command="/musl/wifid"
+rcvar="wifi_enable"
+default="YES"
+pidfile="/var/run/wifid.pid"
+@
+
+\section{Tests}
+\label{sec:wifisetup:tests}
+
+[[make wifisetup-test]] has two parts.
+
+\begin{enumerate}
+\item The parser and the writer of [[wifi.conf]] on the host ([[tools/wificonf_test.c]]): lines with every combination of words, escapes, wrong lines, the replacement of a line, a name with a quote and a control character, and that
+the file made by [[wc_store]] has mode 0600.
+\item [[tools/wifisetup_test.py]] boots the kernel in qemu with [[wifi=fake wired=down ip=dhcp]] and a network card, logs in on the serial console, becomes root and types as a person would:
+the list shows the four networks; Enter on the strongest, a wrong key (the join fails after two seconds, nothing is written), the right key (joined, saved, an address from DHCP on [[fake0]]);
+the file has one line and mode 0600; an open network and a second network (the file has two lines); WPA3 is refused; a hidden network with the wrong name fails; a user that is not root is refused.
+Then the machine reboots (in the same qemu): no input at all, and [[wifisetup -i]] shows that [[wifid]] joined the strongest network of the file by itself; [[wifisetup -d]] makes it leave, and within about twenty seconds it
+has joined again.
+\end{enumerate}
+
+\noindent What the test proves: the kernel calls, the programs, the file, the choice of the interface and DHCP through the interface after the join. What only the board shows: the scan and join of the real chip, the key
+exchange with a real access point, the signal values, the channels of the country, and the speed.
+@
