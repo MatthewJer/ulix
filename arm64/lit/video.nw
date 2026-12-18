@@ -63,6 +63,109 @@ int mbox_property (u32 *buf) {                       // buf: 16-byte aligned, bu
   return -1;
 }
 @
+\section{A screen for qemu's \texttt{virt}: \texttt{ramfb} (see \texttt{ramfb.c})}
+\label{src:ramfb.c}
+
+The machine [[virt]] has no graphics chip, so until now only the Raspberry Pi had [[/dev/fb0]] and the console on the screen, and the
+USB keyboard and mouse of [[virt]] had nothing to type into. Qemu has a device for exactly this case, [[-device ramfb]]: a frame
+buffer that is \emph{plain RAM of the guest}. The guest tells the device where the pixels are (address, size, format), and the device
+shows what is there; there is no mailbox and no VideoCore, the kernel has to provide the memory itself. With [[ramfb]] the programs
+and the tests of the screen run on the laptop the same way as on the board (a screen dump of qemu replaces the photo of the monitor).
+
+The device is configured through qemu's \emph{fw\_cfg}, a small interface of the machine for the firmware: a list of named
+\emph{files} that the guest can read, and a few that it can write. On [[virt]] it sits at [[0x09020000]] (the device tree node
+[[qemu,fw-cfg-mmio]], [[plat.fwcfg]]) and has three registers:
+
+\begin{tabular}{lll}
+offset 0  & data (8 bytes)           & the bytes of the selected item, one after the other \\
+offset 8  & selector (16 bits)       & which item; the number of a file comes from the file directory \\
+offset 16 & DMA address (64 bits)    & the guest address of a command that makes the device copy a block
+\end{tabular}
+
+\noindent All numbers are \emph{big endian}, also the ones that the CPU writes (the CPU is little endian, so we swap them).
+Selector [[0x19]] is the \emph{file directory}: a count and then, for each file, its size, its selector, and its name (56 bytes).
+We read it through the data register and look for the file [[etc/ramfb]]. Writing needs the DMA interface: a command (control word,
+length, address; all big endian) says ``select file number $n$ and \emph{write} 28 bytes from this address''. The device zeroes the
+control word when it has finished. The 28 bytes are the configuration: address of the pixels (64 bits), the pixel format as a
+four-letter code (32 bits; [[XR24]] is [[XRGB8888]], the same [[0x00RRGGBB]] as on the Pi, so [[fbcon]] and the programs do not notice
+the difference), flags, width, height, and bytes per line.
+
+Where do the pixels live? On the Pi the firmware takes the top of the first GByte for the graphics. We do the same: [[ramfb_init]] cuts
+a piece from the \emph{end of the last RAM bank} (rounded to 2 MByte). It is no longer RAM for the frame allocator, so no process can get its
+frames, nobody frees them, and [[fb_map_pa]] may hand them to [[mmap]] as it does on the Pi. The size is fixed at boot (default
+$1024\times768$; [[video=WxH]] up to $1920\times1080$). Without [[-device ramfb]] there is no file [[etc/ramfb]] and the kernel stays
+without a screen, as before; no message is printed, because most runs of [[virt]] have none.
+
+<<ramfb.c>>=
+#include "ulix.h"
+#include "plat.h"
+#include "fb.h"
+
+#define FWCFG_DATA   (*(volatile u8  *)(KERNEL_VA + plat.fwcfg))
+#define FWCFG_SEL    (*(volatile unsigned short *)(KERNEL_VA + plat.fwcfg + 8))
+#define FWCFG_DMA    (*(volatile u64 *)(KERNEL_VA + plat.fwcfg + 16))
+#define FWCFG_FILE_DIR   0x19
+#define DMA_SELECT   8
+#define DMA_WRITE    16
+#define FOURCC_XR24  0x34325258                       // 'X' 'R' '2' '4' (little endian): XRGB8888
+
+struct fwcfg_dma { volatile u32 control, length;  u64 address; } __attribute__ ((aligned (16)));   // all big endian
+struct ramfb_cfg { u64 addr;  u32 fourcc, flags, width, height, stride; } __attribute__ ((packed));   // big endian, 28 bytes
+
+static u32 be32 (u32 x) { return __builtin_bswap32 (x); }
+
+static u32 read_be32 (void) {                         // four bytes of the selected item
+  u32 v = 0;
+  for (int i = 0; i < 4; i++) v = (v @<< 8) | FWCFG_DATA;
+  return v;
+}
+
+static int fwcfg_find (const char *name) {            // the selector of a file, 0: there is none of that name
+  FWCFG_SEL = __builtin_bswap16 (FWCFG_FILE_DIR);
+  u32 count = read_be32 ();
+  for (u32 i = 0; i < count && i < 256; i++) {
+    read_be32 ();                                     // size
+    u32 sel = read_be32 ();                           // selector (16 bits) and 16 reserved bits
+    char n[56];
+    for (int k = 0; k < 56; k++) n[k] = FWCFG_DATA;
+    int same = 1;
+    for (int k = 0; same && k < 56; k++) { if (n[k] != name[k]) same = 0; if (!name[k]) break; }
+    if (same) return sel >> 16;
+  }
+  return 0;
+}
+
+static int fwcfg_write (int sel, void *data, u32 len) {     // one command for the DMA interface: select, then write len bytes
+  static struct fwcfg_dma cmd;
+  cmd.control = be32 ((sel @<< 16) | DMA_SELECT | DMA_WRITE);
+  cmd.length = be32 (len);
+  cmd.address = __builtin_bswap64 (PA (data));
+  __asm__ volatile ("dsb sy" ::: "memory");
+  FWCFG_DMA = __builtin_bswap64 (PA (&cmd));
+  for (int t = 0; cmd.control && t < 1000000; t++) ;
+  return cmd.control ? -1 : 0;
+}
+
+int ramfb_init (int want_w, int want_h) {
+  if (!plat.fwcfg || plat.nbanks == 0) return -1;
+  int sel = fwcfg_find ("etc/ramfb");
+  if (!sel) return -1;                                // qemu was not started with -device ramfb
+  u32 w = want_w > 0 ? want_w : 1024, h = want_h > 0 ? want_h : 768;
+  if (w < 320 || h < 200 || w > 1920 || h > 1080) { w = 1024;  h = 768; }
+  u64 size = ((u64) w * h * 4 + (2UL @<< 20) - 1) & ~((2UL @<< 20) - 1);
+  struct bank *b = &plat.bank[plat.nbanks - 1];       // the top of the last bank belongs to the screen from now on
+  if (b->size < 4 * size) return -1;
+  b->size -= size;  plat.ram_size -= size;
+  fb.pa = b->base + b->size;
+  fb.base = (u8 *) KVA (fb.pa);
+  fb.w = w;  fb.h = h;  fb.pitch = w * 4;  fb.size = (u64) w * h * 4;
+  static struct ramfb_cfg cfg;
+  cfg.addr = __builtin_bswap64 (fb.pa);  cfg.fourcc = be32 (FOURCC_XR24);  cfg.flags = 0;
+  cfg.width = be32 (w);  cfg.height = be32 (h);  cfg.stride = be32 (w * 4);
+  if (fwcfg_write (sel, &cfg, sizeof cfg) < 0) { fb.base = 0;  return -1; }
+  return 0;
+}
+@
 \section{The frame buffer (see \texttt{fb.c} and \texttt{fb.h})}
 \label{src:fb.c}
 
@@ -87,6 +190,7 @@ struct framebuffer { u8 *base; u32 pitch, w, h; u64 pa, size; };
 extern struct framebuffer fb;
 
 int  mbox_property (u32 *buf);
+int  ramfb_init (int want_w, int want_h);             // qemu virt: the frame buffer "ramfb" (ramfb.c), 0: there is a screen
 int  fb_init (int want_w, int want_h);                 // 0: there is a screen
 void fb_clean (const void *p, u64 len);                // write the cache lines back: the display reads RAM
 const char *plat_cmdline (void);                       // dt.c
@@ -115,7 +219,7 @@ void fb_clean (const void *p, u64 len) {
 }
 
 int fb_init (int want_w, int want_h) {
-  if (!plat.mbox) return -1;
+  if (!plat.mbox) return ramfb_init (want_w, want_h);          // no VideoCore: perhaps qemu's ramfb
   u32 *p = msg + 2;                                            // 1. what does the monitor want?
   p = tag (p, 0x00040003, 8, 0, 0);  *p = 0;
   msg[0] = (u32) ((char *)p + 4 - (char *)msg);
@@ -254,6 +358,148 @@ int main (int argc, char **argv) {
   munmap (screen, fix.smem_len);
   puts ("fbdemo: done");
   return 0;
+}
+@
+\section{How fast is the screen? \texttt{libc/fbbench.c}}
+\label{src:libc/fbbench.c}
+
+A window system draws every window into a buffer in normal (cached) RAM and copies the result to the screen. How fast that copy is decides
+the design: copy the whole screen for every change (simple), or only the \emph{damaged} rectangles (more code). The mapping of
+[[/dev/fb0]] is \emph{not cached} (see above), and on the Pi4 the memory behind it is read by the VideoCore, so nobody knows beforehand how many MByte per second a
+program gets through it; the numbers of other boards say little. [[/musl/fbbench]] measures it. It maps the buffer, then times with
+[[clock_gettime (CLOCK_MONOTONIC)]]:
+
+\begin{enumerate}
+\item \textbf{fill}: write one colour over the whole screen, with 8-byte stores and with 16-byte stores;
+\item \textbf{copy}: copy a full-size picture from an ordinary (cached) buffer in the program to the mapping, again with 8 and with 16 bytes per instruction;
+\item \textbf{rectangles}: copy 100 rectangles of $64\times64$ pixels (what 100 small damaged areas of a desktop look like), line by line, with 8 and with 16 bytes.
+\end{enumerate}
+
+The stores are written as one instruction each ([[str]] stores 8 bytes, [[stp]] two registers, 16 bytes, [[ldp]] loads two), so that the
+compiler cannot change the width or call [[memcpy]]. For each test the program prints MByte per second and the time of one
+frame in milliseconds (for the rectangles: of all 100). An optional argument is the number of passes of each test (default 3); at the
+end it compares a few pixels of the screen with the picture, so that a run on the emulator is also a test of the program. (Inside
+qemu the numbers only show that the program works: the screen is plain RAM there.) How to measure on the board, and the table of results,
+are in section 87 of [[ARM64-PORT.md]].
+
+<<libc/fbbench.c>>=
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+struct color { uint32_t offset, length, msb_right; };
+struct var_info { uint32_t xres, yres, xres_virtual, yres_virtual, xoffset, yoffset, bits_per_pixel, grayscale;
+                  struct color red, green, blue, transp;  uint32_t rest[20]; };
+struct fix_info { char id[16];  unsigned long smem_start;  uint32_t smem_len, type, type_aux, visual;
+                  uint16_t xpanstep, ypanstep, ywrapstep;  uint32_t line_length;  uint8_t rest[28]; };
+#define FBIOGET_VSCREENINFO 0x4600
+#define FBIOGET_FSCREENINFO 0x4602
+
+static double now_ms (void) {
+  struct timespec t;
+  clock_gettime (CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+
+// a run of n bytes (a multiple of 16, both pointers aligned to 16): one instruction per 8 or 16 bytes
+static void fill8 (uint8_t *d, uint64_t v, size_t n)  { for (size_t i = 0; i < n; i += 8)  __asm__ volatile ("str %1, [%0]" :: "r" (d + i), "r" (v) : "memory"); }
+static void fill16 (uint8_t *d, uint64_t v, size_t n) { for (size_t i = 0; i < n; i += 16) __asm__ volatile ("stp %1, %1, [%0]" :: "r" (d + i), "r" (v) : "memory"); }
+static void copy8 (uint8_t *d, const uint8_t *s, size_t n) {
+  for (size_t i = 0; i < n; i += 8) { uint64_t v = *(const volatile uint64_t *) (s + i);  __asm__ volatile ("str %1, [%0]" :: "r" (d + i), "r" (v) : "memory"); }
+}
+static void copy16 (uint8_t *d, const uint8_t *s, size_t n) {
+  for (size_t i = 0; i < n; i += 16) {
+    uint64_t a, b;
+    __asm__ volatile ("ldp %0, %1, [%2]" : "=r" (a), "=r" (b) : "r" (s + i) : "memory");
+    __asm__ volatile ("stp %1, %2, [%0]" :: "r" (d + i), "r" (a), "r" (b) : "memory");
+  }
+}
+
+static uint8_t *screen, *back;
+static uint32_t pitch, width, height;
+static int passes = 3;
+#define NRECT 100
+#define RECT  64
+static unsigned rect_x[NRECT], rect_y[NRECT];
+
+static void report (const char *what, double ms, double bytes) {          // ms: all passes; bytes: per pass
+  printf ("fbbench: %-28s %8.1f MByte/s   %8.2f ms per frame\n", what, bytes * passes / (ms * 1000.0), ms / passes);
+}
+
+static void whole (uint8_t *d, uint64_t v, const uint8_t *s, int kind) {  // kind: 0 fill 8, 1 fill 16, 2 copy 8, 3 copy 16
+  for (unsigned y = 0; y < height; y++) {
+    if (kind == 0) fill8 (d + (size_t) y * pitch, v, width * 4);
+    if (kind == 1) fill16 (d + (size_t) y * pitch, v, width * 4);
+    if (kind == 2) copy8 (d + (size_t) y * pitch, s + (size_t) y * pitch, width * 4);
+    if (kind == 3) copy16 (d + (size_t) y * pitch, s + (size_t) y * pitch, width * 4);
+  }
+}
+
+static void rects (int wide) {                                          // the 100 damaged rectangles, line by line
+  for (int r = 0; r < NRECT; r++)
+    for (unsigned y = rect_y[r]; y < rect_y[r] + RECT; y++) {
+      size_t off = (size_t) y * pitch + rect_x[r] * 4;
+      if (wide) copy16 (screen + off, back + off, RECT * 4);
+      else      copy8 (screen + off, back + off, RECT * 4);
+    }
+}
+
+static int pixels_ok = 1;
+static void verify (void) {                                             // right after the rectangles: the console would draw over them once we print
+  for (int r = 0; r < NRECT; r++) {
+    size_t off = (size_t) (rect_y[r] + RECT / 2) * pitch + (rect_x[r] + RECT / 2) * 4;
+    if (*(volatile uint32_t *) (screen + off) != *(uint32_t *) (back + off)) pixels_ok = 0;
+  }
+}
+
+static void time_it (const char *what, void (*f) (int), int arg, double bytes) {
+  double t = now_ms ();
+  for (int p = 0; p < passes; p++) f (arg);
+  double ms = now_ms () - t;
+  if (f == rects) verify ();
+  report (what, ms, bytes);
+}
+
+static uint64_t colour;
+static void do_whole (int kind) { whole (screen, colour, back, kind); }
+
+int main (int argc, char **argv) {
+  struct var_info var;
+  struct fix_info fix;
+  int fd = open ("/dev/fb0", O_RDWR);
+  if (fd < 0 || ioctl (fd, FBIOGET_VSCREENINFO, &var) || ioctl (fd, FBIOGET_FSCREENINFO, &fix)) { puts ("fbbench: no screen");  return 1; }
+  if (argc > 1 && atoi (argv[1]) > 0) passes = atoi (argv[1]);
+  width = var.xres;  height = var.yres;  pitch = fix.line_length;
+  if (var.bits_per_pixel != 32 || (pitch & 15) || (width & 3) || width < 2 * RECT || height < 2 * RECT) { puts ("fbbench: unsuitable screen");  return 1; }
+  screen = mmap (0, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  back = malloc ((size_t) pitch * height + 16);
+  if (screen == MAP_FAILED || !back) { puts ("fbbench: no memory");  return 1; }
+  back = (uint8_t *) (((uintptr_t) back + 15) & ~15UL);
+  for (size_t i = 0; i < (size_t) pitch * height; i += 4) *(uint32_t *) (back + i) = 0x00ffffff & (uint32_t) (i * 2654435761u >> 8);   // some picture
+  unsigned seed = 12345;
+  for (int r = 0; r < NRECT; r++) {                                      // positions: x a multiple of 4 pixels (16 bytes), inside the screen
+    seed = seed * 1103515245u + 12345;  rect_x[r] = ((seed >> 8) % (width - RECT)) & ~3u;
+    seed = seed * 1103515245u + 12345;  rect_y[r] = (seed >> 8) % (height - RECT);
+  }
+  double frame = (double) width * height * 4, damaged = (double) NRECT * RECT * RECT * 4;
+  printf ("fbbench: %u x %u pixels, pitch %u, %d passes of each test\n", width, height, pitch, passes);
+  colour = 0x0040a0e040a0e0ull;
+  time_it ("fill, 8-byte stores", do_whole, 0, frame);
+  time_it ("fill, 16-byte stores", do_whole, 1, frame);
+  time_it ("copy frame, 8-byte", do_whole, 2, frame);
+  time_it ("copy frame, 16-byte", do_whole, 3, frame);
+  time_it ("100 rectangles, 8-byte", rects, 0, damaged);
+  time_it ("100 rectangles, 16-byte", rects, 1, damaged);
+  int ok = pixels_ok;
+  printf ("fbbench: pixels %s\n", ok ? "ok" : "WRONG");
+  munmap (screen, fix.smem_len);
+  puts ("fbbench: done");
+  return ok ? 0 : 1;
 }
 @
 \section{The terminal on the screen (see \texttt{fbcon.c})}
@@ -628,13 +874,13 @@ static int cmdline_number (const char *key, int *a, int *b) {      // "key=123" 
 }
 
 int fbcon_init (void) {
-  if (!plat.mbox) return -1;                                       // no VideoCore (qemu virt): no screen, and no message
+  if (!plat.mbox && !plat.fwcfg) return -1;                        // neither a VideoCore nor qemu's fw_cfg: no screen, and no message
   const char *cl = plat_cmdline ();
   for (; *cl; cl++) if ((cl == plat_cmdline () || cl[-1] == ' ') && starts (cl, "video=off")) return -1;
   int w = 0, h = 0, fh = 0;
   cmdline_number ("video", &w, &h);
   cmdline_number ("fbfont", &fh, 0);
-  if (fb_init (w, h) < 0) { printf ("Screen: the VideoCore did not give a frame buffer (mailbox at 0x%lx)\n", plat.mbox);  return -1; }
+  if (fb_init (w, h) < 0) { if (plat.mbox) printf ("Screen: the VideoCore did not give a frame buffer (mailbox at 0x%lx)\n", plat.mbox);  return -1; }
   if (!fh) fh = fb.w >= 3000 ? 24 : 16;                              // small letters, so that a bigger screen shows more text; on 4K as much as Notepad++ shows on Windows at 150 percent
   int k = 0;
   for (int i = 0; i < fb_nfonts; i++) if (fb_fonts[i].h == fh) k = i;

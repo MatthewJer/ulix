@@ -224,6 +224,8 @@ static void classify (const struct node *stack, int depth) {
         break;
       }
     }
+  } else if (compat_has (n, "qemu,fw-cfg-mmio", 1) && n->reg) {
+    plat.fwcfg = address (stack, depth, n->reg);
   } else if (compat_has (n, "brcm,bcm2835-mbox", 1) && n->reg) {
     plat.mbox = address (stack, depth, n->reg);
   } else if (compat_has (n, "arm,pl031", 1) && n->reg) {

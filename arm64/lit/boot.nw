@@ -488,6 +488,7 @@ struct platform {
   u64 rng;                       // the random number generator of the Raspberry Pi 4 (RNG200), 0: none (random.c)
   int pci_type;                  // 1: generic PCI host (ECAM), 2: the Raspberry Pi 4 (BCM2711)
   u64 pci_cfg, pci_mem_pci, pci_mem_cpu, pci_mem_size;   // PCI Express: configuration space, window for the BARs (as the devices see it, as the cores see it, size); 0: no PCI (usb.nw)
+  u64 fwcfg;                     // qemu's fw_cfg device (virt: 0x9020000), 0: none; the frame buffer "ramfb" is configured through it (ramfb.c)
   u64 mbox;                      // the mailbox of the VideoCore (frame buffer, clocks), 0: none (mbox.c, chapter "Screen")
   int timer_irq;                 // INTID of the EL1 physical timer (a PPI)
   int ncpus;  u64 cpu_mpidr[MAX_CPUS];

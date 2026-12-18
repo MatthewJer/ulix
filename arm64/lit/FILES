@@ -42,6 +42,7 @@ net_syscalls.c
 random.c
 fb.h
 mbox.c
+ramfb.c
 fb.c
 fbcon.c
 usb.h
@@ -127,6 +128,7 @@ libc/sockettest.c
 libc/localetest.c
 libc/winsize.c
 libc/fbdemo.c
+libc/fbbench.c
 dbg_http.c
 libc/sockext.c
 libc/unixtest.c
