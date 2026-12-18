@@ -49,6 +49,9 @@ JOBLIST=(
   "mixer|the sound mixer: named AF_UNIX sockets, two clients at once through mixd (frame count of the longer stream, saturating sum, volumes, 44100 Hz converted), mixd_enable at boot|mixer|virt||128"
   "pty|pool of pseudo terminals: two shells at once on pairs, own sizes and SIGWINCH, hang-up, a killed holder (ordinary user)|pty|virt||128"
   "fbmap|frame buffer mapped into a process on raspi4b, screen dump|fbmap|raspi4b||128"
+  "ramfb|ramfb, the screen of qemu's virt: console on the screen, /dev/fb0, fbdemo, fbbench, a USB keyboard, screen dumps (TCP port 47620)|ramfb|virt||128"
+  "lvgl|the GUI toolkit LVGL: a small screen drawn into memory, the pixels checked (TCP port 47640)|lvgl|virt||128"
+  "guikernel|kernel parts of the window server: shared memory, 64 sockets, owner of keyboard and screen, keymap (virt and raspi4b)|guikernel|virt||128"
   "dtram|memory banks of the device trees of 1 to 8 GByte Pis (on the host)|dtram|host||128"
   "daemon|services: service and daemon, /etc/rc.d, pid file, a daemon on its own terminal, started at boot by rc.conf|daemon|virt||128"
   "https|TLS 1.2: https client against a test CA and a TLS server on the host, random numbers, SNTP, tls_enable switch|https|virt||128"
@@ -102,7 +105,7 @@ if [ "$1" = "--job" ]; then
       QEMU_BOARD=rpi4 HAVE_DISK2=1 HAVE_DISK3=1 QEMU_PORT=$port python3 tools/$script.py $img sd.img > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
       [ $rc -eq 0 ] && grep -q "all passed" <<< "$sum" && st=ok || st=FAILED ;;
-    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram)
+    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|guikernel)
       case $kind in
         usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbaudio) python3 tools/usbaudio_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
@@ -111,6 +114,9 @@ if [ "$1" = "--job" ]; then
         mixer) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/mixcore_test tools/mixcore_test.c -lm && gen/mixcore_test && python3 tools/mixer_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
         pty) python3 tools/pty_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         fbmap) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/termcore_test tools/termcore_test.c && gen/termcore_test && python3 tools/fbmap_test.py kernel8-shell.img sd.img; } > "$log" 2>&1 ;;
+        ramfb) python3 tools/ramfb_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        lvgl) python3 tools/lvgl_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        guikernel) { mkdir -p gen && cc -Wall -Werror -o gen/keymap_test tools/keymap_test.c && gen/keymap_test && python3 tools/gui_kernel_test.py ulix-shell.bin $DISK kernel8-shell.img sd.img; } > "$log" 2>&1 ;;
         dtram) sh tools/dt_host_test.sh > "$log" 2>&1 ;;
       esac
       rc=$?; sum=$(tail -1 "$log")
