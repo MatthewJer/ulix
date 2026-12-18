@@ -1,0 +1,955 @@
+\chapter{The GUI Toolkit: LVGL, Icons and Fonts}
+\label{ch:gui}
+
+A window system has two halves. The \emph{server} owns the screen and the input devices and puts rectangles on top of each other (a later chapter). The
+\emph{clients} are the programs that draw into the rectangles, and a program that draws buttons, lists and text fields does not want to count pixels. For that it needs a
+\emph{toolkit}. This chapter brings one into the system, and it does the three things around it that make a toolkit usable:
+the library itself (LVGL), the glue between it and Ulix (the \emph{port layer}), the icons and the font. At the end there is a program, [[/musl/lvtest]], that draws a small screen into a buffer in memory and
+checks the pixels, so that all of this is tested without a window server and without a monitor.
+
+The decisions behind this (why LVGL, why the shell is made of clients, which look the desktop has) are in section 85 of [[ARM64-PORT.md]]; the licence records are in
+[[third_party/LICENCE-CHECK-lvgl-icons.md]]. The numbers of this implementation (what it costs to build and to link) are in section 88.
+
+\section{What is added, and what is not}
+
+\begin{description}
+\item[LVGL v9.6.1] (MIT, \url{https://github.com/lvgl/lvgl}) is a git submodule [[third_party/lvgl]], shallow and pinned to the \emph{tag}, \emph{unmodified}, like musl or BearSSL.
+  Its \emph{own} configuration is one header of ours, [[lv_conf.h]] (section \ref{sec:gui:conf}); nothing in the library is patched.
+\item[Open Sans] (SIL OFL 1.1, \texttt{third\_party/opensans}): the proportional face for text, as a TrueType file that LVGL renders with its [[tiny_ttf]] module (the
+  font renderer \texttt{stb\_truetype}, in the LVGL tree, public domain or MIT). The file has the Latin-1 letters, so \emph{German umlauts work}. Terminus (chapter \ref{ch:video})
+  stays the font of the terminal; LVGL's built-in Montserrat and FontAwesome fonts are \emph{not} compiled (their symbol glyphs have an own licence question that
+  we avoid by not using them).
+\item[Bootstrap Icons v1.13.2] (MIT, \url{https://github.com/twbs/icons}) is a second submodule [[third_party/bootstrap-icons]]. Its icon \emph{font} is rendered at build time
+  by [[tools/mkicons.py]] into bitmaps (section \ref{sec:gui:icons}).
+\item[The port layer] [[lvport.c]] and [[lvport.h]] (section \ref{sec:gui:port}) and the plain event record [[guievent.h]] (section \ref{sec:gui:event}): about 300 lines
+  that tell LVGL how to put pixels into \emph{our} buffer and how to read \emph{our} events.
+\end{description}
+
+\textbf{Not compiled:} everything in [[src/libs]] (image decoders, FreeType, ffmpeg, thorvg, \ldots: other licences and other needs; only the [[tiny_ttf]] module, which is
+in [[src/font]], is built), [[src/drivers]] (SDL, evdev, framebuffer: they speak Linux; the port layer replaces them), [[demos]], [[examples]], [[tests]] and the documentation.
+
+\section{Building the library}
+\label{sec:gui:build}
+
+[[libc/Makefile]] compiles the needed directories of [[third_party/lvgl/src]] file by file (so that a change in one file builds one file, and \texttt{make -j} uses all cores) with the
+same flags as every program of [[/musl]], and puts them into one archive, [[liblvgl.a]], in the sysroot next to [[libc.a]]. A program links the archive; the linker takes
+only the files it needs. The rules:
+
+\begin{itemize}
+\item \texttt{make GUI=0} leaves everything out: nothing is compiled, [[/musl/lvtest]] is not built, and the submodules need not be there. \textbf{The default} is
+  [[GUI=1]] when [[third_party/lvgl]] is checked out, [[GUI=0]] when it is not, so a clone without the submodule still builds. If someone says [[GUI=1]] and the submodule is missing, the
+  check at the start of the build names what to fetch (\texttt{git submodule update --init --depth 1 third\_party/lvgl third\_party/bootstrap-icons}).
+\item The library gets its configuration from [[libc/gui/lv_conf.h]]; the compiler is told [[-DLV_CONF_INCLUDE_SIMPLE]] and [[-Igui]].
+\item The icons come from [[tools/mkicons.py]] (section \ref{sec:gui:icons}). If the host has no Python module [[PIL]] (Pillow), the build \emph{does not stop}: it uses a built-in set of
+  six simple shapes and says so.
+\end{itemize}
+
+\section{The configuration, \texttt{lv\_conf.h}}
+\label{sec:gui:conf}
+
+LVGL has about 500 switches, and a default for each in its own [[lv_conf_internal.h]]; our file names only what differs. That keeps it short enough to read in one go. The reasons,
+in the order of the file:
+
+\begin{itemize}
+\item \textbf{Colour:} 32 bits per pixel and the default format [[XRGB8888]], which is the format of [[/dev/fb0]] (section 76 of [[ARM64-PORT.md]]): the bytes of the picture can be copied to
+  the screen without conversion.
+\item \textbf{Standard library:} [[LV_STDLIB_CLIB]] for memory, strings and \texttt{sprintf}: musl's \texttt{malloc} instead of a fixed pool of 64 KByte, which a window with a large
+  list would exceed.
+\item \textbf{No operating system layer} ([[LV_OS_NONE]]): a client is one thread that waits in [[poll]] and calls LVGL; there is nothing to lock.
+\item \textbf{Software rendering} only. Of the pixel formats of the renderer, those that a program for \emph{this} screen draws into are on: [[XRGB8888]] (the window), [[ARGB8888]]
+  (layers for rounded or translucent parts) and [[A8]] (glyphs and icons). RGB565 and the others are off; they only cost compile time. No floating point, no GPU renderer.
+\item \textbf{Fonts:} the one built-in font that stays is Unscii 8 (public domain, 1 bit per pixel, the ASCII range): LVGL needs \emph{some} default font to start, and this is the smallest one
+  without a licence question. The programs set the Open Sans of the TrueType file in the theme (section \ref{sec:gui:port}). [[LV_USE_TINY_TTF]] is on, but not its file support:
+  the port layer reads the file itself.
+\item \textbf{Widgets:} the ones the desktop uses. Each one that is switched off is not compiled, which also keeps the program small.
+\item No file system layer, no logging, no assertions (they are on in a debug build; the port layer's own checks are the test).
+\end{itemize}
+
+<<libc/gui/lv_conf.h>>=
+/* The configuration of LVGL for Ulix. Only what differs from the defaults of lv_conf_internal.h is named here. */
+#ifndef LV_CONF_H
+#define LV_CONF_H
+
+/* pixels: the frame buffer of the Raspberry Pi and of qemu's ramfb is XRGB8888 (32 bits, the top byte unused) */
+#define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_XRGB8888
+
+/* memory and strings from musl, no fixed pool; no operating-system layer: a client is one thread */
+#define LV_USE_STDLIB_MALLOC  LV_STDLIB_CLIB
+#define LV_USE_STDLIB_STRING  LV_STDLIB_CLIB
+#define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
+#define LV_USE_OS             LV_OS_NONE
+
+/* only the software renderer, and only for the formats that a window of ours is made of */
+#define LV_USE_DRAW_SW 1
+#define LV_DRAW_SW_SUPPORT_RGB565              0
+#define LV_DRAW_SW_SUPPORT_RGB565_SWAPPED      0
+#define LV_DRAW_SW_SUPPORT_RGB565A8            0
+#define LV_DRAW_SW_SUPPORT_RGB888              0
+#define LV_DRAW_SW_SUPPORT_XRGB8888            1
+#define LV_DRAW_SW_SUPPORT_ARGB8888            1
+#define LV_DRAW_SW_SUPPORT_ARGB8888_PREMULTIPLIED 0
+#define LV_DRAW_SW_SUPPORT_L8                  0
+#define LV_DRAW_SW_SUPPORT_AL88                0
+#define LV_DRAW_SW_SUPPORT_A8                  1
+#define LV_DRAW_SW_SUPPORT_I1                  0
+#define LV_USE_FLOAT 0
+
+/* fonts: Unscii 8 only as the font that LVGL starts with; the real fonts come from a TrueType file (lvport.c) */
+#define LV_FONT_MONTSERRAT_14  0
+#define LV_FONT_UNSCII_8       1
+#define LV_FONT_DEFAULT        &lv_font_unscii_8
+#define LV_USE_TINY_TTF        1
+#define LV_TINY_TTF_FILE_SUPPORT 0
+
+/* no file systems (the file manager reads directories itself), no logging, no monitors */
+#define LV_USE_LOG 0
+#define LV_USE_SYSMON 0
+#define LV_USE_PERF_MONITOR 0
+
+/* one theme, and the widgets that the desktop uses */
+#define LV_USE_THEME_DEFAULT 1
+#define LV_USE_THEME_SIMPLE  0
+#define LV_USE_THEME_MONO    0
+
+#define LV_USE_ANIMIMG      0
+#define LV_USE_ARC          0
+#define LV_USE_ARCLABEL     0
+#define LV_USE_BAR          1
+#define LV_USE_BUTTON       1
+#define LV_USE_BUTTONMATRIX 1
+#define LV_USE_CALENDAR     0
+#define LV_USE_CANVAS       0
+#define LV_USE_CHART        0
+#define LV_USE_CHECKBOX     1
+#define LV_USE_DROPDOWN     1
+#define LV_USE_IMAGE        1
+#define LV_USE_IMAGEBUTTON  0
+#define LV_USE_KEYBOARD     0
+#define LV_USE_LABEL        1
+#define LV_USE_LED          0
+#define LV_USE_LINE         1
+#define LV_USE_LIST         0       /* deprecated since 9.6: a list is a column of buttons (lvtest.c shows how) */
+#define LV_USE_MENU         1
+#define LV_USE_MSGBOX       0
+#define LV_USE_ROLLER       0
+#define LV_USE_SCALE        0
+#define LV_USE_SLIDER       1
+#define LV_USE_SPAN         0
+#define LV_USE_SPINBOX      0
+#define LV_USE_SPINNER      0
+#define LV_USE_SWITCH       1
+#define LV_USE_TABLE        0
+#define LV_USE_TABVIEW      0
+#define LV_USE_TEXTAREA     1
+#define LV_USE_TILEVIEW     0
+#define LV_USE_WIN          0
+
+#endif
+@
+
+\section{The events: \texttt{guievent.h}}
+\label{sec:gui:event}
+
+The window server will tell a client what happened with a small, fixed-size record, and the port layer needs a place to receive it that does not depend on LVGL, so that the server's
+own code can include the same header. One record, a [[type]] and the fields that type uses; the others are zero.
+
+\begin{description}
+\item[{[[GEV_POINTER]]}] the pointer moved or a button changed: position in \emph{window} coordinates (the server has already subtracted the window's place) and the set of buttons that are
+  down \emph{now} (a bit mask, so the receiver sees a press and a release as the change of the mask).
+\item[{[[GEV_KEY]]}] a key went down or up. [[key]] is a Unicode code point for a character that is typed, or one of the control codes below; the server has already applied
+  the keyboard layout (a German capital A-umlaut arrives as 0xC4), so the toolkit needs no tables.
+\item[{[[GEV_WHEEL]]}] the wheel turned by [[wheel]] steps (positive: away from the user, which scrolls the content down to show what is above).
+\end{description}
+
+The control codes are the ASCII control characters that already mean what they say (backspace is 8, tab is 9, return is 10, escape is 27, delete is 127); the keys that ASCII has no code
+for (arrows, home, end) get the codes from 0x80 up, which are no characters in Unicode (they are control characters of Latin-1) and so cannot be typed text.
+
+<<libc/gui/guievent.h>>=
+/* One input event, as the window server sends it to a client and as the port layer (lvport.c) takes it. Plain C, no library needed. */
+#ifndef GUIEVENT_H
+#define GUIEVENT_H
+#include <stdint.h>
+
+enum { GEV_NONE = 0, GEV_POINTER = 1, GEV_KEY = 2, GEV_WHEEL = 3 };
+
+#define GBTN_LEFT   1u              /* bits of "buttons" */
+#define GBTN_RIGHT  2u
+#define GBTN_MIDDLE 4u
+
+/* "key" of a GEV_KEY that is no character */
+#define GKEY_BACKSPACE 8u
+#define GKEY_TAB       9u
+#define GKEY_ENTER     10u
+#define GKEY_ESCAPE    27u
+#define GKEY_DELETE    127u
+#define GKEY_UP        0x80u
+#define GKEY_DOWN      0x81u
+#define GKEY_LEFT      0x82u
+#define GKEY_RIGHT     0x83u
+#define GKEY_HOME      0x84u
+#define GKEY_END       0x85u
+#define GKEY_PREV      0x86u        /* Shift+Tab: the previous widget */
+
+struct guievent {
+    uint32_t type;                  /* GEV_* */
+    uint32_t time_ms;               /* when it happened (the server's clock); a double click is two presses within 400 ms */
+    int32_t  x, y;                  /* GEV_POINTER: window coordinates */
+    uint32_t buttons;               /* GEV_POINTER: the buttons that are down, GBTN_* */
+    uint32_t key;                   /* GEV_KEY: code point or GKEY_* */
+    uint32_t pressed;               /* GEV_KEY: 1 for down, 0 for up */
+    int32_t  wheel;                 /* GEV_WHEEL: steps */
+};
+
+#endif
+@
+
+\section{The port layer}
+\label{sec:gui:port}
+
+LVGL knows nothing about the system it runs on. It asks four things of the program that embeds it, and [[lvport.c]] answers each in the way the window system needs:
+
+\begin{description}
+\item[Where do the pixels go?] LVGL draws into \emph{its own} buffer and calls a \emph{flush callback} for each finished part. We use the \emph{partial render mode}: the draw buffer
+  is only a tenth of the window (at least 16 lines), LVGL renders the invalid area strip by strip, and the callback copies a strip into the \emph{window buffer} that the caller provides
+  (later: the memory that the client shares with the window server), line by line. The window buffer is \emph{not} given to LVGL as its draw buffer (that would be the
+  \emph{direct} mode): the server would then see every stroke half-drawn. When the last strip of a refresh is flushed ([[lv_display_flush_is_last]]), the callback
+  tells the caller \emph{one} damage rectangle, the union of the strips, and the caller sends it to the server. The rectangles are what makes redrawing a
+  clock cheap: only its digits travel.
+\item[Where is the pointer?] An input device of type \emph{pointer}. We use LVGL's \emph{event mode}: the device is read not by a timer every 30 ms (a quick press and release between two
+  reads would be lost) but when we say so, once for each event we receive.
+\item[Which key was pressed?] An input device of type \emph{keypad}, in event mode too, with a \emph{group} (LVGL's name for the list of widgets that Tab moves through).
+\item[What time is it?] A tick callback with milliseconds from [[clock_gettime(CLOCK_MONOTONIC)]]. The main loop of a client is [[poll]] on the socket to the server, with the
+  timeout that [[lvport_run]] returns; the clock of an LVGL program is its socket, like the clock of the mixer is its blocking [[write]]. A test can replace the clock
+  ([[lvport_set_clock]]) and then runs in no time and without waiting.
+\end{description}
+
+Three smaller things: the \emph{wheel} scrolls the scrollable widget under the pointer (LVGL has no pointer wheel, only an encoder, which scrolls the focused widget; the desktop
+wants the widget under the pointer, as every desktop does); a \emph{right click} is not an LVGL event, so the port calls a function of the program ([[context_menu]]) with the position;
+and the \emph{font} is loaded from a file into memory ([[lvport_ttf_load]]), because LVGL's own file layer is off.
+
+<<libc/gui/lvport.h>>=
+/* The port layer between LVGL and Ulix: pixels into a buffer of the caller, events from the window server, time from the clock. */
+#ifndef LVPORT_H
+#define LVPORT_H
+#include <stddef.h>
+#include <stdint.h>
+#include "lvgl.h"
+#include "guievent.h"
+
+struct gui_rect { int32_t x1, y1, x2, y2; };            /* both corners are inside, as in LVGL's lv_area_t */
+
+typedef void (*lvport_damage_fn)(void *arg, const struct gui_rect *r);
+typedef void (*lvport_menu_fn)(void *arg, int32_t x, int32_t y);
+
+struct lvport {
+    uint8_t *pixels;                    /* the window buffer, XRGB8888, owned by the caller */
+    int32_t width, height, stride;      /* in pixels, in pixels, in BYTES */
+    lvport_damage_fn damage;            /* called once for each finished refresh with the changed rectangle */
+    void *damage_arg;
+    lvport_menu_fn context_menu;        /* called when the right button goes down (or NULL) */
+    void *menu_arg;
+    lv_display_t *disp;
+    lv_indev_t *pointer, *keypad;
+    lv_group_t *group;                  /* the widgets Tab moves through; every widget is added when it is made */
+    uint8_t *drawbuf;                   /* LVGL's strip buffer */
+    struct gui_rect pending;            /* the union of the strips flushed so far in this refresh */
+    int has_pending;
+    int32_t px, py;                     /* the last pointer position */
+    uint32_t buttons;                   /* the buttons that are down */
+    uint32_t key; lv_indev_state_t key_state;   /* the key event that the keypad is asked about */
+};
+
+struct lvport_ttf { void *data; size_t size; };         /* a TrueType file in memory; LVGL does not copy it, so it must stay */
+
+int  lvport_init (struct lvport *p, void *pixels, int32_t w, int32_t h, int32_t stride_bytes, lvport_damage_fn damage, void *arg);
+int  lvport_resize (struct lvport *p, void *pixels, int32_t w, int32_t h, int32_t stride_bytes);
+void lvport_event (struct lvport *p, const struct guievent *ev);
+uint32_t lvport_run (void);                             /* lv_timer_handler: milliseconds until it wants to be called again */
+void lvport_set_clock (uint32_t (*ms)(void));           /* for tests; NULL: the system clock */
+
+int  lvport_ttf_load (struct lvport_ttf *t, const char *path);
+lv_font_t *lvport_ttf_font (const struct lvport_ttf *t, int32_t px);
+void lvport_theme (struct lvport *p, const lv_font_t *font, int dark);
+
+const lv_image_dsc_t *lvicon (const char *name, int px);        /* NULL if there is no such icon */
+void lvport_icon_color (lv_obj_t *img, lv_color_t c);           /* an icon is an alpha mask: this is the colour it is drawn in */
+#endif
+@
+
+\paragraph{Reading the code.} [[flush_cb]] is the callback of the first item. The strip arrives with its own stride (its width times 4); the window buffer's stride is the caller's.
+[[lvport_init]] makes the display, the buffer and the two devices; [[lvport_event]] is the only way in for input. In [[lvport_event]], the pointer is
+updated first and then read \emph{once}; the keypad has a single slot, because in event mode there is one read for each event.
+
+<<libc/gui/lvport.c>>=
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "lvport.h"
+#include "icons.h"
+
+/* --- time --- */
+
+static uint32_t system_clock (void)
+{
+    struct timespec ts;
+    clock_gettime (CLOCK_MONOTONIC, &ts);
+    return (uint32_t) (ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+static uint32_t (*clock_fn) (void) = system_clock;
+static uint32_t tick_cb (void) { return clock_fn (); }
+void lvport_set_clock (uint32_t (*ms) (void)) { clock_fn = ms ? ms : system_clock; }
+uint32_t lvport_run (void) { return lv_timer_handler (); }
+
+/* --- the display --- */
+
+static void flush_cb (lv_display_t *disp, const lv_area_t *area, uint8_t *src)
+{
+    struct lvport *p = lv_display_get_user_data (disp);
+    size_t bytes = (size_t) lv_area_get_width (area) * 4;
+    size_t strip_stride = lv_draw_buf_width_to_stride (lv_area_get_width (area), LV_COLOR_FORMAT_XRGB8888);
+
+    for (int32_t y = area->y1; y <= area->y2; y++, src += strip_stride)
+        memcpy (p->pixels + (size_t) y * p->stride + (size_t) area->x1 * 4, src, bytes);
+
+    if (!p->has_pending) { p->pending = (struct gui_rect) { area->x1, area->y1, area->x2, area->y2 }; p->has_pending = 1; }
+    else {                                      /* the union of the strips: one rectangle for the server instead of ten */
+        if (area->x1 < p->pending.x1) p->pending.x1 = area->x1;
+        if (area->y1 < p->pending.y1) p->pending.y1 = area->y1;
+        if (area->x2 > p->pending.x2) p->pending.x2 = area->x2;
+        if (area->y2 > p->pending.y2) p->pending.y2 = area->y2;
+    }
+    if (lv_display_flush_is_last (disp)) {
+        if (p->damage) p->damage (p->damage_arg, &p->pending);
+        p->has_pending = 0;
+    }
+    lv_display_flush_ready (disp);
+}
+
+/* a tenth of the window, but at least 16 lines: less would make LVGL render one strip per line of a big widget */
+static int set_buffers (struct lvport *p)
+{
+    int32_t lines = p->height / 10;
+    if (lines < 16) lines = p->height < 16 ? p->height : 16;
+    size_t size = (size_t) lv_draw_buf_width_to_stride (p->width, LV_COLOR_FORMAT_XRGB8888) * lines;
+    uint8_t *buf = aligned_alloc (64, (size + 63) & ~(size_t) 63);
+    if (!buf) return -1;
+    lv_display_set_buffers (p->disp, buf, NULL, (uint32_t) size, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    free (p->drawbuf);                          /* (only after LVGL no longer points to it) */
+    p->drawbuf = buf;
+    return 0;
+}
+
+/* --- the input devices --- */
+
+static void pointer_read (lv_indev_t *dev, lv_indev_data_t *data)
+{
+    struct lvport *p = lv_indev_get_user_data (dev);
+    data->point.x = p->px;
+    data->point.y = p->py;
+    data->state = (p->buttons & GBTN_LEFT) ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+/* LVGL's text fields take a typed letter as its UTF-8 bytes packed into one number and copy the bytes of that number as they lie in memory: the first
+   byte of the letter is the lowest byte (0xE4 becomes 0xA4C3). That is right on a little-endian machine, which every machine of Ulix is. */
+static uint32_t utf8_packed (uint32_t cp)
+{
+    uint32_t b0, b1 = 0x80 | (cp & 0x3F), b2 = 0x80 | ((cp / 64) & 0x3F), b3 = 0x80 | ((cp / 4096) & 0x3F);   /* (shifts are written as divisions, because noweb reads two kinds of angle brackets in one line as a chunk name) */
+    if (cp < 0x800)   { b0 = 0xC0 | (cp / 64);   return b0 + b1 * 256; }
+    if (cp < 0x10000) { b0 = 0xE0 | (cp / 4096); return b0 + b2 * 256 + b1 * 65536; }
+    b0 = 0xF0 | (cp / 262144);
+    return b0 + b3 * 256 + b2 * 65536 + b1 * 16777216;
+}
+
+static uint32_t lvkey (uint32_t k)              /* the codes of guievent.h to the codes of LVGL; ASCII is the same */
+{
+    switch (k) {
+    case GKEY_BACKSPACE: return LV_KEY_BACKSPACE;
+    case GKEY_TAB:       return LV_KEY_NEXT;
+    case GKEY_PREV:      return LV_KEY_PREV;
+    case GKEY_ENTER:     return LV_KEY_ENTER;
+    case GKEY_ESCAPE:    return LV_KEY_ESC;
+    case GKEY_DELETE:    return LV_KEY_DEL;
+    case GKEY_UP:        return LV_KEY_UP;
+    case GKEY_DOWN:      return LV_KEY_DOWN;
+    case GKEY_LEFT:      return LV_KEY_LEFT;
+    case GKEY_RIGHT:     return LV_KEY_RIGHT;
+    case GKEY_HOME:      return LV_KEY_HOME;
+    case GKEY_END:       return LV_KEY_END;
+    default:             return k < 0x80 ? k : utf8_packed (k);
+    }
+}
+
+static void keypad_read (lv_indev_t *dev, lv_indev_data_t *data)
+{
+    struct lvport *p = lv_indev_get_user_data (dev);
+    data->key = p->key;
+    data->state = p->key_state;
+}
+
+/* the wheel: the widget under the pointer, or the nearest one around it that can scroll up and down, moves by three lines of text */
+static void wheel (struct lvport *p, int32_t steps)
+{
+    lv_point_t at = { p->px, p->py };
+    lv_obj_t *o = lv_indev_search_obj (lv_display_get_screen_active (p->disp), &at);
+    while (o && !(lv_obj_is_scrollable (o) && (lv_obj_get_scroll_dir (o) & LV_DIR_VER)))
+        o = lv_obj_get_parent (o);
+    if (o) lv_obj_scroll_by_bounded (o, 0, steps * 3 * 16, LV_ANIM_OFF);
+}
+
+void lvport_event (struct lvport *p, const struct guievent *ev)
+{
+    switch (ev->type) {
+    case GEV_POINTER: {
+        uint32_t newly = ev->buttons & ~p->buttons;
+        p->px = ev->x; p->py = ev->y; p->buttons = ev->buttons;
+        lv_indev_read (p->pointer);
+        if ((newly & GBTN_RIGHT) && p->context_menu) p->context_menu (p->menu_arg, ev->x, ev->y);
+        break; }
+    case GEV_KEY:
+        p->key = lvkey (ev->key);
+        p->key_state = ev->pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+        lv_indev_read (p->keypad);
+        break;
+    case GEV_WHEEL:
+        wheel (p, ev->wheel);
+        break;
+    }
+}
+
+/* --- setting up --- */
+
+int lvport_init (struct lvport *p, void *pixels, int32_t w, int32_t h, int32_t stride_bytes, lvport_damage_fn damage, void *arg)
+{
+    static int started;
+    if (!started) { lv_init (); lv_tick_set_cb (tick_cb); started = 1; }
+
+    memset (p, 0, sizeof *p);
+    p->pixels = pixels; p->width = w; p->height = h; p->stride = stride_bytes;
+    p->damage = damage; p->damage_arg = arg;
+
+    p->disp = lv_display_create (w, h);
+    lv_display_set_color_format (p->disp, LV_COLOR_FORMAT_XRGB8888);
+    lv_display_set_flush_cb (p->disp, flush_cb);
+    lv_display_set_user_data (p->disp, p);
+    if (set_buffers (p) < 0) return -1;
+
+    p->group = lv_group_create ();
+    lv_group_set_default (p->group);            /* every widget that can take the focus joins it as it is made */
+
+    p->pointer = lv_indev_create ();
+    lv_indev_set_type (p->pointer, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb (p->pointer, pointer_read);
+    lv_indev_set_mode (p->pointer, LV_INDEV_MODE_EVENT);
+    lv_indev_set_user_data (p->pointer, p);
+    lv_indev_set_display (p->pointer, p->disp);
+
+    p->keypad = lv_indev_create ();
+    lv_indev_set_type (p->keypad, LV_INDEV_TYPE_KEYPAD);
+    lv_indev_set_read_cb (p->keypad, keypad_read);
+    lv_indev_set_mode (p->keypad, LV_INDEV_MODE_EVENT);
+    lv_indev_set_user_data (p->keypad, p);
+    lv_indev_set_display (p->keypad, p->disp);
+    lv_indev_set_group (p->keypad, p->group);
+    lv_indev_set_group (p->pointer, p->group);  /* so that a click on a text field also gives it the keyboard */
+    return 0;
+}
+
+/* the server gave the window a new size and a new buffer: LVGL lays everything out again and redraws it */
+int lvport_resize (struct lvport *p, void *pixels, int32_t w, int32_t h, int32_t stride_bytes)
+{
+    p->pixels = pixels; p->width = w; p->height = h; p->stride = stride_bytes;
+    if (set_buffers (p) < 0) return -1;
+    lv_display_set_resolution (p->disp, w, h);
+    return 0;
+}
+
+/* --- fonts --- */
+
+int lvport_ttf_load (struct lvport_ttf *t, const char *path)
+{
+    FILE *f = fopen (path, "rb");
+    if (!f) return -1;
+    fseek (f, 0, SEEK_END);
+    long n = ftell (f);
+    rewind (f);
+    t->data = n > 0 ? malloc ((size_t) n) : NULL;
+    if (!t->data || fread (t->data, 1, (size_t) n, f) != (size_t) n) { fclose (f); free (t->data); t->data = NULL; return -1; }
+    fclose (f);
+    t->size = (size_t) n;
+    return 0;
+}
+
+lv_font_t *lvport_ttf_font (const struct lvport_ttf *t, int32_t px)
+{
+    return lv_tiny_ttf_create_data (t->data, t->size, px);
+}
+
+/* the default theme draws every widget with this font from now on; widgets made before keep the old one, so call it first */
+void lvport_theme (struct lvport *p, const lv_font_t *font, int dark)
+{
+    lv_theme_t *th = lv_theme_default_init (p->disp, lv_palette_main (LV_PALETTE_BLUE), lv_palette_main (LV_PALETTE_CYAN), dark != 0, font);
+    lv_display_set_theme (p->disp, th);
+}
+
+/* --- icons --- */
+
+/* the smallest bitmap that is at least px high, or the largest there is: an icon is drawn a bit smaller rather than blurred larger */
+const lv_image_dsc_t *lvicon (const char *name, int px)
+{
+    for (const struct lvicon_entry *e = lvicon_table; e->name; e++) {
+        if (strcmp (e->name, name) != 0) continue;
+        for (int i = 0; i < LVICON_NSIZES; i++)
+            if (lvicon_sizes[i] >= px) return e->size[i];
+        return e->size[LVICON_NSIZES - 1];
+    }
+    return NULL;
+}
+
+void lvport_icon_color (lv_obj_t *img, lv_color_t c)
+{
+    lv_obj_set_style_image_recolor (img, c, 0);
+    lv_obj_set_style_image_recolor_opa (img, LV_OPA_COVER, 0);
+}
+@
+
+\section{Icons: from a font to bitmaps}
+\label{sec:gui:icons}
+
+Bootstrap Icons come in two forms: one SVG file per icon, and one \emph{icon font} in which each icon is a glyph. The font is the easier route to a bitmap: \emph{Pillow} (the Python imaging library, which most
+systems have) draws a glyph with FreeType at any size, and no SVG rasteriser is needed. The script [[tools/mkicons.py]] does this at build time, once for each name of the list below and for each of the sizes
+16, 24, 32 and 48 pixels, and writes one C file of 8-bit alpha masks (an LVGL image of the colour format [[A8]]: 0 is nothing, 255 is the full colour). Because it is a \emph{mask}, one bitmap serves all colours:
+the program says in which colour it wants the icon ([[lvport_icon_color]] sets the style \emph{image recolor}), so a white icon on the dark panel and a black one in a light menu are the same data.
+The generated file is not in git; it is made from the submodule in half a second and compiles to about 500 KByte of read-only data for the 117 icons at four sizes (a program that links the table carries all of them; a client that wants fewer can shorten the list or the sizes, sizes in section 88).
+
+The list is a text file so that a student can add an icon by adding a line; a name that the font does not have stops the build, because a typo should not turn into an empty button. The names were taken from
+[[bootstrap-icons.json]] at the tag, and all of them exist there (checked by the script on every build).
+
+<<libc/gui/icons.list>>=
+# The icons of the desktop, by their names in Bootstrap Icons v1.13.2 (font/bootstrap-icons.json). tools/mkicons.py renders them at 16, 24, 32 and 48 px.
+# files and places
+folder
+folder-fill
+folder2
+folder2-open
+folder-plus
+folder-symlink
+folder-x
+file-earmark
+file-earmark-fill
+file-earmark-text
+file-earmark-image
+file-earmark-code
+file-earmark-music
+file-earmark-zip
+file-earmark-binary
+file-earmark-pdf
+file-earmark-play
+file-earmark-plus
+file-earmark-minus
+hdd
+hdd-fill
+hdd-network
+usb-drive
+usb-drive-fill
+usb-symbol
+sd-card
+sd-card-fill
+house
+house-fill
+trash
+trash3
+images
+image
+download
+upload
+eject
+save2
+# programs and settings
+terminal
+terminal-fill
+gear
+gear-fill
+sliders2
+display
+keyboard
+mouse2
+palette
+cpu
+memory
+speedometer2
+window
+window-stack
+grid-3x3-gap
+grid-3x3-gap-fill
+grid
+view-list
+view-stacked
+list
+list-ul
+collection
+# the tray
+wifi
+wifi-off
+ethernet
+router
+volume-up
+volume-up-fill
+volume-down
+volume-mute
+power
+bell
+clock
+calendar3
+lock
+unlock
+person
+# actions and arrows
+arrow-left
+arrow-right
+arrow-up
+arrow-down
+arrow-clockwise
+arrow-counterclockwise
+arrow-repeat
+arrow-return-left
+chevron-left
+chevron-right
+chevron-up
+chevron-down
+pencil
+pencil-square
+copy
+clipboard
+scissors
+search
+zoom-in
+plus
+plus-lg
+x
+x-lg
+dash
+dash-lg
+check
+check-lg
+three-dots
+box-arrow-up-right
+box-arrow-in-down
+fullscreen
+fullscreen-exit
+# window buttons and marks
+square
+square-fill
+circle
+circle-fill
+record-circle
+info-circle
+question-circle
+exclamation-triangle
+bookmark
+star
+music-note-beamed
+@
+
+[[icons.h]] is the way a program sees the generated table: a name, and the four bitmaps of that name in the order of [[lvicon_sizes]]. [[lvicon]] in [[lvport.c]] looks a name up.
+
+<<libc/gui/icons.h>>=
+/* The icon table made by tools/mkicons.py (icons.c, generated); lvicon() in lvport.c looks a name up. */
+#ifndef ICONS_H
+#define ICONS_H
+#include <stdint.h>
+#include "lvgl.h"
+
+#define LVICON_NSIZES 4
+
+struct lvicon_entry { const char *name; const lv_image_dsc_t *size[LVICON_NSIZES]; };
+
+extern const struct lvicon_entry lvicon_table[];        /* ends with an entry whose name is NULL */
+extern const int lvicon_count;
+extern const int lvicon_sizes[LVICON_NSIZES];           /* 16, 24, 32, 48 */
+extern const int lvicon_full_set;                       /* 1: all icons of the list; 0: only the built-in shapes (no Pillow on the host) */
+#endif
+@
+
+\section{The test program \texttt{lvtest}}
+\label{sec:gui:test}
+
+[[/musl/lvtest]] is what proves that the pieces work together, without a window server. It makes a window buffer in memory (480 by 320 pixels, filled with a colour that no widget uses, so that
+a pixel that LVGL never wrote is found), starts the port layer with a \emph{fake clock} and builds a screen: a heading in Open Sans Bold with umlauts, a button, a text field, a
+list of twelve entries with icons, a big red square icon and the folder icon in all four sizes. Then it checks:
+
+\begin{itemize}
+\item the first refresh wrote \emph{every} pixel, and the damage that the callback was told is the whole window; the clock drives LVGL (the fake clock is moved in steps, and nothing is drawn if it
+  is not);
+\item the colours that were set show up in the pixels at the places where they must be (the button, the red icon), and the text has made pixels (more than a few in the heading's rectangle);
+\item the font has the glyphs of the German letters (a, o, u with two dots, the capitals, and the sharp s), and the a-umlaut is taller than the a (its dots);
+\item an icon with the colour red is exactly red in the middle and exactly the background at the corner (so the A8 recolouring is full strength where the mask is 255 and nothing where it is 0), and the same icon has
+  more pixels at each larger size;
+\item a \emph{click} through [[lvport_event]] (press and release at the button) runs the click handler once; a click on the text field gives it the keyboard, and the keys a-umlaut and x make the text of two characters (three bytes in UTF-8); Shift+Tab moves the focus back to the button and Return clicks it; the wheel scrolls the list;
+\item a change of a label afterwards makes \emph{partial} damage, much smaller than the window.
+\end{itemize}
+
+At the end the picture is written as a PPM file ([[/tmp/lvtest.ppm]], or the second argument) and its CRC-32 is printed; the program's output follows the pattern of the other tests
+([[user ok:]] and [[user FAIL:]] per check, then a summary line that the test script reads).
+
+\noindent The same source builds on the host (\texttt{make -C libc gui-host}; the PPM can then be looked at), because the library does not depend on the system: the first run on the
+host is how the layout was designed.
+
+<<libc/lvtest.c>>=
+/* lvtest: LVGL, the port layer, the font and the icons, drawn into a buffer in memory and checked. usage: lvtest [FONTDIR [OUT.ppm]] */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "gui/lvport.h"
+#include "gui/icons.h"
+
+#define W 480
+#define H 320
+#define BG      0x1E2530
+#define BTN     0x2D7DD2
+#define LISTBG  0x2A3342
+#define RED     0xFF0000
+#define ORANGE  0xF0B040
+#define UNWRITTEN 0x00FF00FF                    /* in the buffer before the first refresh: no widget draws this colour */
+
+static int checks, fails;
+#define CHECK(c, msg) do { checks++; if (c) printf ("  user ok:   %s\n", msg); else { printf ("  user FAIL: %s\n", msg); fails++; } } while (0)
+
+static uint32_t fake_ms;
+static uint32_t fake_clock (void) { return fake_ms; }
+
+static uint32_t *fb;
+static struct lvport port;
+static struct gui_rect last_damage;
+static int ndamage;
+static void on_damage (void *arg, const struct gui_rect *r) { (void) arg; last_damage = *r; ndamage++; }
+
+static uint32_t pixel (int x, int y) { return fb[(size_t) y * W + x] & 0xFFFFFF; }
+
+/* the time passes (the clock is fake) and LVGL does what its timers say: refresh, animations */
+static void settle (void)
+{
+    for (int i = 0; i < 8; i++) { fake_ms += 40; lvport_run (); }
+}
+
+static void pointer (int x, int y, unsigned buttons)
+{
+    struct guievent e = { .type = GEV_POINTER, .time_ms = fake_ms, .x = x, .y = y, .buttons = buttons };
+    lvport_event (&port, &e);
+}
+static void click (int x, int y) { pointer (x, y, GBTN_LEFT); pointer (x, y, 0); }
+static void key (uint32_t k)
+{
+    struct guievent e = { .type = GEV_KEY, .time_ms = fake_ms, .key = k, .pressed = 1 };
+    lvport_event (&port, &e);
+    e.pressed = 0;
+    lvport_event (&port, &e);
+}
+
+static uint32_t crc32 (const void *data, size_t n)
+{
+    const uint8_t *p = data;
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+    }
+    return ~c;
+}
+
+/* pixels in a rectangle that are not the background: how much was drawn there */
+static int ink (int x, int y, int w, int h)
+{
+    int n = 0;
+    for (int j = y; j < y + h; j++) for (int i = x; i < x + w; i++) if (pixel (i, j) != BG) n++;
+    return n;
+}
+
+/* pixels in a rectangle that have exactly this colour */
+static int colored (int x, int y, int w, int h, uint32_t c)
+{
+    int n = 0;
+    for (int j = y; j < y + h; j++) for (int i = x; i < x + w; i++) if (pixel (i, j) == c) n++;
+    return n;
+}
+
+static int clicks;
+static lv_obj_t *btn_label;
+static void on_click (lv_event_t *e) { (void) e; clicks++; lv_label_set_text (btn_label, "Clicked"); }
+
+/* one row of the list: a button that is a flex row with the icon and the name. (LVGL's own lv_list is deprecated since 9.6 for just this construction.) */
+static lv_font_t *f14;
+static void add_item (lv_obj_t *list, const char *icon, const char *text)
+{
+    lv_obj_t *item = lv_button_create (list);
+    lv_obj_remove_style_all (item);
+    lv_obj_set_size (item, LV_PCT (100), 36);
+    lv_obj_set_flex_flow (item, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align (item, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column (item, 10, 0);
+    lv_obj_t *img = lv_image_create (item);
+    lv_image_set_src (img, lvicon (icon, 24));
+    lvport_icon_color (img, lv_color_hex (ORANGE));
+    lv_obj_t *label = lv_label_create (item);
+    lv_obj_set_style_text_font (label, f14, 0);
+    lv_obj_set_style_text_color (label, lv_color_white (), 0);
+    lv_label_set_text (label, text);
+}
+
+int main (int argc, char **argv)
+{
+    const char *dir = argc > 1 ? argv[1] : "/usr/share/fonts";
+    const char *out = argc > 2 ? argv[2] : "/tmp/lvtest.ppm";
+    char path[256];
+
+    fb = malloc ((size_t) W * H * 4);
+    for (size_t i = 0; i < (size_t) W * H; i++) fb[i] = UNWRITTEN;
+    lvport_set_clock (fake_clock);
+    if (lvport_init (&port, fb, W, H, W * 4, on_damage, NULL) < 0) { printf ("  user FAIL: lvport_init\n"); return 1; }
+
+    struct lvport_ttf regular, bold;
+    snprintf (path, sizeof path, "%s/OpenSans-Regular.ttf", dir);
+    int r1 = lvport_ttf_load (&regular, path);
+    snprintf (path, sizeof path, "%s/OpenSans-Bold.ttf", dir);
+    int r2 = lvport_ttf_load (&bold, path);
+    CHECK (r1 == 0 && r2 == 0, "the two TrueType files of Open Sans are read");
+    if (r1 || r2) return 1;
+    f14 = lvport_ttf_font (&regular, 14);
+    lv_font_t *f20 = lvport_ttf_font (&bold, 22);
+    CHECK (f14 && f20, "tiny_ttf made the fonts");
+    lvport_theme (&port, f14, 1);
+
+    /* --- the screen --- */
+    lv_obj_t *scr = lv_screen_active ();
+    lv_obj_set_style_bg_color (scr, lv_color_hex (BG), 0);
+    lv_obj_set_style_bg_opa (scr, LV_OPA_COVER, 0);
+
+    lv_obj_t *title = lv_label_create (scr);
+    lv_obj_set_style_text_font (title, f20, 0);
+    lv_obj_set_style_text_color (title, lv_color_white (), 0);
+    lv_label_set_text (title, "Gr\xC3\xB6\xC3\x9F" "e \xC3\xA4ndern: \xC3\x84pfel, \xC3\x96l, \xC3\x9C" "bung");
+    lv_obj_set_pos (title, 16, 12);
+
+    lv_obj_t *btn = lv_button_create (scr);
+    lv_obj_remove_style_all (btn);
+    lv_obj_set_size (btn, 120, 40);
+    lv_obj_set_pos (btn, 16, 60);
+    lv_obj_set_style_bg_color (btn, lv_color_hex (BTN), 0);
+    lv_obj_set_style_bg_opa (btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius (btn, 6, 0);
+    lv_obj_add_event_cb (btn, on_click, LV_EVENT_CLICKED, NULL);
+    btn_label = lv_label_create (btn);
+    lv_obj_set_style_text_font (btn_label, f14, 0);
+    lv_obj_set_style_text_color (btn_label, lv_color_white (), 0);
+    lv_label_set_text (btn_label, "OK");
+    lv_obj_center (btn_label);
+
+    lv_obj_t *ta = lv_textarea_create (scr);
+    lv_obj_set_size (ta, 130, 40);
+    lv_obj_set_pos (ta, 16, 120);
+    lv_textarea_set_one_line (ta, true);
+
+    lv_obj_t *list = lv_obj_create (scr);                   /* a scrolling box with a column layout */
+    lv_obj_set_size (list, 260, 200);
+    lv_obj_set_pos (list, 200, 60);
+    lv_obj_set_flex_flow (list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_bg_color (list, lv_color_hex (LISTBG), 0);
+    lv_obj_set_style_bg_opa (list, LV_OPA_COVER, 0);
+    static const char *names[] = { "Dokumente", "Bilder", "Musik", "Downloads", "Schreibtisch", "Papierkorb", "Gr\xC3\xB6\xC3\x9F" "e.txt",
+                                   "\xC3\x9C" "bersicht.pdf", "foto.png", "notizen.txt", "archiv.zip", "README.md" };
+    static const char *icons[] = { "folder", "folder", "folder", "folder", "folder", "trash", "file-earmark-text",
+                                   "file-earmark-pdf", "file-earmark-image", "file-earmark-text", "file-earmark-zip", "file-earmark-text" };
+    for (int i = 0; i < 12; i++) add_item (list, icons[i], names[i]);
+
+    lv_obj_t *square = lv_image_create (scr);               /* 48 px, red: the middle must be exactly red */
+    lv_image_set_src (square, lvicon ("square-fill", 48));
+    lvport_icon_color (square, lv_color_hex (RED));
+    lv_obj_set_pos (square, 16, 180);
+    static const int sizes[] = { 16, 24, 32, 48 };
+    static const int xs[] = { 16, 48, 88, 136 };
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *f = lv_image_create (scr);
+        lv_image_set_src (f, lvicon ("folder", sizes[i]));
+        lvport_icon_color (f, lv_color_hex (ORANGE));
+        lv_obj_set_pos (f, xs[i], 250);
+    }
+
+    /* --- the first refresh --- */
+    settle ();
+    size_t left = 0;
+    for (size_t i = 0; i < (size_t) W * H; i++) if (fb[i] == UNWRITTEN) left++;
+    CHECK (ndamage >= 1, "the damage callback was called, driven by the clock");
+    CHECK (left == 0, "every pixel of the window was written by the first refresh");
+    CHECK (last_damage.x1 == 0 && last_damage.y1 == 0 && last_damage.x2 == W - 1 && last_damage.y2 == H - 1, "the first damage is the whole window");
+    CHECK (pixel (200, 8) == BG, "the screen has the background colour");
+    CHECK (pixel (16 + 8, 60 + 20) == BTN, "the button has the colour it was given, at the place it was given");
+    CHECK (ink (16, 10, 440, 32) > 150, "the heading has made pixels");
+    CHECK (ink (16 + 40, 60 + 8, 40, 24) > 15 && pixel (16 + 8, 60 + 20) == BTN, "the button's label is drawn on the button");
+
+    /* the font: umlauts and the dots of the a-umlaut */
+    lv_font_glyph_dsc_t g_a, g_ae;
+    static const uint32_t umlauts[] = { 0xE4, 0xF6, 0xFC, 0xC4, 0xD6, 0xDC, 0xDF };
+    int all = 1;
+    for (int i = 0; i < 7; i++) { lv_font_glyph_dsc_t g; all &= lv_font_get_glyph_dsc (f20, &g, umlauts[i], 0) && g.adv_w > 0; }
+    CHECK (all, "Open Sans has the glyphs of a-umlaut, o-umlaut, u-umlaut, the capitals and the sharp s");
+    lv_font_get_glyph_dsc (f20, &g_a, 'a', 0);
+    lv_font_get_glyph_dsc (f20, &g_ae, 0xE4, 0);
+    CHECK (g_ae.box_h > g_a.box_h, "the a-umlaut is taller than the a (it has its dots)");
+
+    /* the icons */
+    CHECK (lvicon ("folder", 24) != NULL && lvicon ("no-such-icon", 24) == NULL, "an icon is found by its name, an unknown name gives NULL");
+    int ok = 1;
+    for (const struct lvicon_entry *e = lvicon_table; e->name; e++) for (int i = 0; i < LVICON_NSIZES; i++) ok &= e->size[i] != NULL && e->size[i]->header.w == lvicon_sizes[i];
+    CHECK (ok && lvicon_count > 5, "every icon has bitmaps of all four sizes");
+    CHECK (lvicon_full_set ? lvicon_count >= 100 : 1, "the full set of icons is there (when the host has Pillow)");
+    CHECK (lvicon ("folder", 20)->header.w == 24 && lvicon ("folder", 100)->header.w == 48, "a size that is not there is rounded up, or the largest");
+    CHECK (pixel (16 + 24, 180 + 24) == RED, "the A8 icon in the colour red is exactly red in the middle");
+    CHECK (pixel (16, 180) == BG, "and exactly the background at the corner of its box (the icon is rounded)");
+    int n16 = ink (16, 250, 16, 16), n24 = ink (48, 250, 24, 24), n32 = ink (88, 250, 32, 32), n48 = ink (136, 250, 48, 48);
+    CHECK (n16 > 20 && n16 < n24 && n24 < n32 && n32 < n48, "the folder icon has more pixels at each larger size");
+    CHECK (colored (200, 60, 80, 60, ORANGE) > 3, "the list shows its first entry with an icon in the colour it was given");
+
+    /* --- input --- */
+    click (16 + 60, 60 + 20);
+    settle ();
+    CHECK (clicks == 1, "a click through lvport_event (press, release) runs the click handler once");
+    CHECK (strcmp (lv_label_get_text (btn_label), "Clicked") == 0, "and the handler changed the label");
+
+    click (16 + 10, 120 + 20);
+    key (0xE4);
+    key ('x');
+    settle ();
+    CHECK (strcmp (lv_textarea_get_text (ta), "\xC3\xA4x") == 0, "a click on the text field gives it the keyboard: a-umlaut and x arrive as UTF-8");
+    key (GKEY_PREV);
+    CHECK (lv_group_get_focused (port.group) == btn, "Shift+Tab moves the focus to the button");
+    key (GKEY_ENTER);
+    settle ();
+    CHECK (clicks == 2, "and Return on the focused button clicks it");
+
+    int before = lv_obj_get_scroll_y (list);
+    struct guievent wheel = { .type = GEV_WHEEL, .wheel = -2 };
+    pointer (320, 150, 0);
+    lvport_event (&port, &wheel);
+    settle ();
+    CHECK (before == 0 && lv_obj_get_scroll_y (list) > 0, "the wheel scrolls the list under the pointer");
+
+    /* --- partial damage --- */
+    ndamage = 0;
+    lv_label_set_text (title, "Fertig");
+    settle ();
+    long area = (long) (last_damage.x2 - last_damage.x1 + 1) * (last_damage.y2 - last_damage.y1 + 1);
+    CHECK (ndamage >= 1 && area < (long) W * H / 4, "a changed label damages a small rectangle, not the window");
+
+    /* --- the picture --- */
+    FILE *f = fopen (out, "wb");
+    if (f) {
+        fprintf (f, "P6\n%d %d\n255\n", W, H);
+        for (size_t i = 0; i < (size_t) W * H; i++) { uint32_t p = fb[i]; fputc ((p >> 16) & 255, f); fputc ((p >> 8) & 255, f); fputc (p & 255, f); }
+        fclose (f);
+    }
+    CHECK (f != NULL, "the picture was written as a PPM file");
+    printf ("lvtest: picture %s crc32 %08x\n", out, crc32 (fb, (size_t) W * H * 4));
+    printf ("lvtest: %d checks, %d failed\n", checks, fails);
+    return fails ? 1 : 0;
+}
+@
