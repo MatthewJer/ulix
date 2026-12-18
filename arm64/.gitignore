@@ -228,3 +228,5 @@ keymap.h
 libc/shmtest.c
 libc/ushm.h
 libc/gktest.c
+ramfb.c
+libc/fbbench.c
