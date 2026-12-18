@@ -190,3 +190,13 @@ libc/mixtest.c
 etc/rc.d/mixd
 wifi.c
 wifi.h
+wifiabi.h
+wifinet.h
+wifinet.c
+wififake.c
+wifisys.c
+libc/ulixwifi.h
+libc/wificonf.h
+libc/wifisetup.c
+libc/wifid.c
+etc/rc.d/wifid
