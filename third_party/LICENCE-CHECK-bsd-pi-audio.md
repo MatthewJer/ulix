@@ -13,3 +13,7 @@ Nothing was imported or adapted. `arm64/lit/sound.nw` (`audio.c`, `pwmaudio.c`, 
 
 Facts that are not in the datasheet and come from general knowledge of the BCM2835 family: the clock manager registers of the PWM clock
 (`0x7e1010a0`, password `0x5a`), PLLD = 750 MHz on the BCM2711, the DMA bus alias `0xC0000000`. The board has to confirm them.
+
+## Addendum 2026-12-18: HDMI audio (issue #74)
+
+Nothing imported. FreeBSD (`bcm2835_audio.c` patches D43399) and NetBSD (`vcaudio`) reach HDMI audio only through VCHIQ. Linux `vc4_hdmi.c` (GPL-2.0-only) was read for register offsets and addresses only (recorded in ARM64-PORT.md section 78); no code taken. Circle (GPL-3.0) not read. Result: no licensed model, no driver written.
