@@ -1717,3 +1717,38 @@ Existing tickets: #83 (this), #84 LVGL import and port layer, #85 window server 
 Decisions: winsrv in user space with a named socket and named shared memory (new kernel piece); the kernel gives the screen and the keyboard to one owner and restores the console; compositing in a cached back buffer with damage rectangles; server-drawn frames, shell (panel, desktop) as LVGL clients; terminal without LVGL, from a shared emulator chunk; icons from the Bootstrap Icons font (MIT) rendered at build time; a proportional TTF for the UI (Latin-1) next to Terminus; manual start by `startx`; ramfb for tests.
 
 Open questions for the maintainer: (1) which UI font (Montserrat as in LVGL, Noto Sans, Open Sans, DejaVu; all OFL or similar) and is a TTF file in `third_party/` acceptable (like Terminus) or should a script fetch it; (2) keyboard layouts the desktop must know (German assumed); (3) default resolution on the board: the monitor's own, or 1280x720 if `fbbench` says the full frame is slow; (4) is one terminal window acceptable if the pty work slips; (5) `node` or `Pillow` as a host build dependency for icons: Pillow chosen because it is already common; (6) is the Ctrl+Alt+Backspace kill-switch wanted (recommended); (7) Windows 11 look (centered start button) or Windows 10/Plasma (left): proposal left; (8) is the wallpaper allowed to be a generated gradient in v1, a PNG later.
+
+## 89. Several pseudo terminals and the terminal emulator as a library (branch `m6-term`; chapters `lit/servers.nw`, `lit/console.nw`, `lit/video.nw`; issues #169, #170; milestone M6)
+
+Two preparations for the terminal window of the desktop (`winterm`, later): it needs *a shell behind every window* (section 85.5, point 2) and *the same emulator as the console* (point 1).
+
+### 89.1 #169: a pool of eight pseudo terminals
+
+**Before:** `pty.c` had globals (`pty_vt`, one ring, `pty_rows`, `pty_cols`): one session, root only, on one of the terminals 0 to 4 (`telnetd` and `sshd` both take terminal 5 = `tty4`).
+
+**Now:** the globals are a `struct pty` *per terminal* (holder, window size, ring of 8 KByte), `psynced` of `arch_vt.c` is an array, and the terminal model asks `pty_held (vt)`, `pty_rows_of (vt)` instead of `t == pty_vt`. The servers work as before (same calls 632 to 636, which now mean "the terminal I hold"; `ssh-test` and `telnet-test` are the proof). New:
+
+| call | number | meaning |
+|---|---|---|
+| `pty_alloc ()` | 660 | take a free pair of the pool, answer its number n (0 to 7), -1 if all are in use. **Any user**; the pair is the caller's |
+| `pty_nread (n, &m)`, `pty_nwrite (n, &m)` | 661, 662 | as `pty_read` / `pty_write`, for pair n |
+| `pty_nhangup (n)` | 663 | the programs on the slave end (the shell, too), the pair is free |
+| `pty_nwinsize (n, rows, cols)` | 664 | the window of this pair; `TIOCGWINSZ` shows it, `SIGWINCH` goes to the programs on **this** pair only |
+
+*Decisions.* (1) **A pair is a terminal of the book**, not a new kind of object: the slave is terminal `10 + n`, and "a shell on the slave with it as its controlling terminal" is the book's `setterm (10 + n)` in the child before `exec` (`pty_slave_enter` in the header `libc/ulixpty.h`, which also has the four calls for programs of `/musl`: `1024 + number`). This needs no new idea in the kernel and keeps `kputch`, the keyboard buffers, `TIOCGWINSZ`, Ctrl-C and raw mode working per terminal. The price: the book has ten terminals, so the port has **eighteen** (`TERMINALS` 18, `MAX_VT` 17: the Makefile changes the two lines in the *generated* header like it does for `MAX_PFD`; the book and the x86 version keep their ten). The terminals 5 to 9 stay as they were (9 is the log of the daemons); `Ctrl-T` still reaches 0 to 9. (2) **A pair has no name in the file system** (`/dev/pts/n` is a string for messages): nothing opens a terminal by path yet; the VFS would need a device type for it. (3) **Hang up:** `pty_nhangup`, and a holder that is killed (`pty_before_kill`, which now hangs up *all* terminals of the holder) end every program on the pair. A pair of the pool has no `login` that starts again, so its *first process* counts as the shell of the session: Ctrl-C ends the job but not the shell, and a hang-up ends the shell too (`job_signal`, `own_shell`). A holder that vanishes without a signal is found by the next `pty_alloc` / `pty_attach` (as before). (4) **Master calls with a time limit** now sleep in ticks of 10 ms (`input_wait_tick`) and no longer in the queue of the network thread: on a machine without a network card nobody woke the sleeper at the end of the limit. (5) The size said *before* a terminal is held (ssh: `pty-req`) is kept per process, not globally. (6) `pty_ready` (a program waits for the network *or* its terminal) looks at all terminals of the caller.
+
+*Not done / limits.* The model of a terminal (`kputch`) is 80 by 24 and breaks the line at column 80 whatever the window size is (the same limit as `ssh` with a wide window; the raw output of a program in raw mode, nano, is not affected). A terminal window therefore sees a line break at column 80 in the output of programs that are *not* in raw mode, until the model is as large as the window. One process may hold several pairs and read them in turn with a time limit of zero; there is no `poll` on a pair yet (a window server with many terminals wants one). Not tested on the board (no board test needed: nothing here touches hardware).
+
+*Test.* `make pty-test` (`tools/pty_test.py`, program `/musl/ptypool`, qemu `virt`, an ordinary user): two shells at once, answers do not mix; every pair has its own size and `SIGWINCH`; ninth `pty_alloc` refused; hang-up ends the shell and gives the pair back; a process that is not the holder is refused; a killed holder ends its pair.
+
+### 89.2 #170: `termcore`, the emulator without the screen
+
+The state machine of `fbcon.c` (cell grid, UTF-8, escape sequences, 16 colours, scroll region, second screen) is moved **unchanged** into `libc/termcore.h`: pure C, no includes, `static` functions, so that the kernel (`fbcon.c`), the terminal window (`winterm`) and a test on the host use one copy. Bytes in with `tc_putch`, the grid is `t->cell` (code point, foreground, background per cell); callbacks `cell_changed`, `scrolled` (the owner moves its pixels; without it every moved cell is reported), `repaint`, `reply` (answers to `ESC [ 6 n` and `ESC [ c`, new; the console does not set it, so it still answers nothing) and `bell`. `fbcon.c` keeps the drawing, the cursor block and the font.
+
+*Proof.* `make termcore-test` (`tools/termcore_test.c`, 120 checks on the host, run twice: with and without `scrolled`) feeds the sequences of `ls --color`, `nano` (second screen, scroll region, reverse video, `ESC [ L`/`M`), ncurses (`ESC [ P`, `ESC [ X`, 256 colours), UTF-8, the line drawing set, and compares the grid with a screen that is built only from the callbacks. On the console: screen dumps of `qemu raspi4b` after `ls`, after `nano /etc/hosts` and after typing and leaving nano are **pixel-identical** to the dumps of the kernel from before the move (the only difference is the "(pid N)" of one boot message, which depends on the number of kernel threads); `make` runs the test of `termcore` in the job `fbmap` of `pcheck`.
+
+### 89.3 What is open
+
+- A terminal window must also tell the kernel about the size of its *window* in cells whenever it changes (`pty_nwinsize`), and the model of 80 by 24 should grow (see the limit above).
+- `poll`/`select` on pairs and `/dev/pts/n` as real files (sections 85.2 and 85.5 mention both).
+- `ssh` and `telnetd` still take terminal 5 with a login; using the pool for them would let several people log in at the same time (a `login` per pair).

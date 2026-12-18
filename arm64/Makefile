@@ -12,7 +12,7 @@ OBJCOPY = $(CROSS)objcopy
 CFLAGS = -I$(GENDIR) -mno-outline-atomics -O0 -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
 
 # the programs linked with musl besides /muslhello64: they live in the directory /musl of the disk (see lit/libc.nw)
-MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo play unixtest mixd mixctl mixtest wifisetup wifid
+MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize ptypool evtest fbdemo play unixtest mixd mixctl mixtest wifisetup wifid
 
 # the Python interpreter (third_party/cpython, chapter "Python" of lit/libc.nw, issue #59): make PYTHON=0 leaves it out. It is part of the
 # system when the submodule is checked out (git submodule update --init third_party/cpython) and a Python 3.12 is on the host.
@@ -207,6 +207,9 @@ $(GENFILES): ../ulix-book.nw ulix-arm64.nw Makefile $(GENDIR)/pfd-$(PORT_PFD).st
 	# the book's table of descriptors has 16 entries per process (MAX_PFD, x86 untouched): the port has $(PORT_PFD) (ARM64-PORT.md, descriptors)
 	sed -i.bak 's|^#define MAX_PFD 16 .*|#define MAX_PFD $(PORT_PFD)   // (the book has 16; changed for the ARM64 port by the Makefile)|' $(GENDIR)/ulix-decl.h && rm $(GENDIR)/ulix-decl.h.bak
 	grep -q '^#define MAX_PFD $(PORT_PFD)' $(GENDIR)/ulix-decl.h
+	# the book has ten virtual terminals; the port adds eight for the pool of pseudo terminals (pty.c, terminals 10 to 17; x86 untouched)
+	sed -i.bak -e 's|^#define TERMINALS 10$$|#define TERMINALS 18   // (the book has 10; the pseudo terminals of the port are 10 to 17)|' -e 's|^#define MAX_VT 9$$|#define MAX_VT 17   // (the book has 9)|' $(GENDIR)/ulix-decl.h && rm $(GENDIR)/ulix-decl.h.bak
+	grep -q '^#define TERMINALS 18' $(GENDIR)/ulix-decl.h && grep -q '^#define MAX_VT 17' $(GENDIR)/ulix-decl.h
 
 $(GENDIR)/ulix-port.c $(GENDIR)/ulix-api.h: $(GENFILES) port.manifest tools/port.py Makefile
 	python3 tools/port.py $(GENDIR) port.manifest $(GENDIR)/ulix-port.c
@@ -293,7 +296,7 @@ pipes.o linux_abi.o: audio.h
 fatvfs.o: fatvfs.c fat.h usb.h $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -I. -c -o $@ $<
 # the screen code moves megabytes (a scroll): optimised, but without the "replace this loop by a call of memmove" (the kernel has none)
-fbcon.o: fbcon.c
+fbcon.o: fbcon.c libc/termcore.h
 	$(CC) $(CFLAGS) -O2 -fno-tree-loop-distribute-patterns -c -o $@ $<
 # the fonts of the HDMI console: C table made from the BDF files of Terminus (third_party/terminus, SIL OFL 1.1)
 FONTS = ../third_party/terminus/ter-u16n.bdf ../third_party/terminus/ter-u24n.bdf ../third_party/terminus/ter-u28n.bdf ../third_party/terminus/ter-u32n.bdf
@@ -523,6 +526,15 @@ mixer-test: ulix-shell.bin $(DISK)
 	mkdir -p $(GENDIR)
 	cc -Wall -Werror -Ilibc -o $(GENDIR)/mixcore_test tools/mixcore_test.c -lm && $(GENDIR)/mixcore_test
 	python3 tools/mixer_test.py ulix-shell.bin $(DISK)
+
+# the pool of pseudo terminals (chapter "Servers as programs"): two shells at once on pairs, sizes, SIGWINCH, hang-up (qemu virt, an ordinary user)
+pty-test: ulix-shell.bin $(DISK)
+	python3 tools/pty_test.py ulix-shell.bin $(DISK)
+
+# the terminal emulator of the HDMI console (chapter "Screen: the HDMI Console"): termcore.h alone on the host, fed with the output of ls, nano and ncurses
+termcore-test:
+	mkdir -p $(GENDIR)
+	cc -Wall -Werror -Ilibc -o $(GENDIR)/termcore_test tools/termcore_test.c && $(GENDIR)/termcore_test
 
 # Wi-Fi setup (chapter "Setting up Wi-Fi"): the parser of /etc/wifi.conf on the host, then wifisetup and wifid with the fake Wi-Fi driver in qemu (wifi=fake)
 wifisetup-test: ulix-shell.bin $(DISK)

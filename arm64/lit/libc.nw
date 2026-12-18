@@ -1106,6 +1106,7 @@ static long linux_sigprocmask (int how, u64 *set, u64 *old, u64 size) {
 //  - SIG_IGN, and a default action that ignores the signal (SIGCHLD, SIGURG): nothing happens.
 // Stop and continue (and every process that is not a program of musl) stay with the book. The result is 1 when the signal is dealt with here.
 extern int signal_ends_process (TCB *t, int signo);                 // pipes.c: the default action ends the process
+extern void pty_before_kill (int pid, int signo);                  // pty.c
 extern void pipes_before_kill (int pid, int signo), net_before_kill (int pid);
 extern blocked_queue keyboard_queue;
 
@@ -1133,6 +1134,7 @@ int linux_signal_send (int pid, int signo) {
   int fatal = signo == SIGKILL || (h == SIG_DFL && signal_ends_process (t, signo));
   if (!fatal && (h == SIG_DFL || h == SIG_IGN)) return 1;           // ignored (the default action of SIGCHLD and SIGURG is to ignore)
   if (t->state == TSTATE_ZOMBIE || t->state == TSTATE_EXIT) return 1;      // (nothing to signal)
+  if (fatal) pty_before_kill (pid, signo);                          // a holder of pseudo terminals (a server, a terminal window) hangs up its sessions; the book's u_kill does it for the other processes
   if (signo == SIGKILL && t->state != TSTATE_READY && t->state != TSTATE_WAITPIPE && t->state != TSTATE_WAITFUTEX && t->state != TSTATE_WAITNET &&
       t->state != TSTATE_WAITKEY && t->state != TSTATE_STOPPED && t->state != TSTATE_WAITFOR && t->state != TSTATE_FORK)
     return 0;                                                       // asleep in a place that no signal wakes (a disk, a lock): the book's kill
@@ -1296,7 +1298,7 @@ static long ulix_call (context_t *r, void (*handler) (context_t *), long a, long
 extern void tty_get_termios (void *t), tty_set_termios (const void *t), tty_reset (void);
 extern int tty_is_raw (void), tty_key_ready (void);
 extern void vt_raw_out (unsigned char c);
-extern int pty_room (void), pty_vt;
+extern int pty_room_here (void);
 extern void net_wake_all (void);
 // A program that has put the terminal in raw mode draws its screen with escape sequences; the book's [[write]] would print them as ^[ (see the termios
 // section of the console chapter). They go out unchanged. A session (telnet, ssh) takes the bytes from a ring of 8 KByte: when it is nearly full the program waits.
@@ -1305,8 +1307,8 @@ static long linux_write (context_t *r, int fd, long buf, long len) {
   if ((gfd != DEV_STDOUT && gfd != DEV_STDERR) || !tty_is_raw ()) return ulix_call (r, syscall_write, fd, buf, len, 0, 0);
   const unsigned char *s = (const unsigned char *) buf;
   for (long i = 0; i < len; i++) {
-    if (pty_vt >= 0 && (i & 255) == 0)
-      while (pty_room () < 600) { net_wake_all (); if (futex_nap () == -LE_EINTR) return i ? i : -LE_EINTR; }
+    if ((i & 255) == 0)
+      while (pty_room_here () < 600) { net_wake_all (); if (futex_nap () == -LE_EINTR) return i ? i : -LE_EINTR; }
     vt_raw_out (s[i]);
   }
   return len;

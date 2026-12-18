@@ -185,6 +185,9 @@ hdmicalc.h
 libc/play.c
 libc/unixtest.c
 libc/mixcore.h
+libc/termcore.h
+libc/ulixpty.h
+libc/ptypool.c
 libc/mixer.h
 libc/mixd.c
 libc/mixctl.c
