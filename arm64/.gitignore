@@ -178,3 +178,10 @@ audio.h
 audioring.h
 pwmaudio.c
 libc/play.c
+libc/unixtest.c
+libc/mixcore.h
+libc/mixer.h
+libc/mixd.c
+libc/mixctl.c
+libc/mixtest.c
+etc/rc.d/mixd

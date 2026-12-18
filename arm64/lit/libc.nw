@@ -1942,7 +1942,8 @@ static long linux_getrandom (char *buf, u64 n, unsigned flags) {
 \label{sec:libc:sockets}
 
 The sockets themselves are chapter \ref{ch:sockets}; this is the translation. A socket address of Linux is a \texttt{struct sockaddr\_in}: the family
-(2 for IPv4) and then port and address in \emph{network} byte order, the network stack of the kernel keeps host order. IPv6 addresses (\texttt{sockaddr\_in6}) are translated, too, but only datagram sockets can be IPv6 (the family of a socket decides which addresses it takes). Every other family is
+(2 for IPv4) and then port and address in \emph{network} byte order, the network stack of the kernel keeps host order. IPv6 addresses (\texttt{sockaddr\_in6}) are translated, too, but only datagram sockets can be IPv6 (the family of a socket decides which addresses it takes). A name of \texttt{AF\_UNIX} (family 1, a path instead of an address) goes to the named
+sockets of chapter \ref{ch:sockets}; \texttt{getsockname} and \texttt{accept} tell only the family for them. Every other family is
 refused with \texttt{EAFNOSUPPORT} (which is what the resolver of musl expects when it tries IPv6 first). \texttt{sendmsg}/\texttt{recvmsg} (without ancillary data), \texttt{MSG\_PEEK}, and the socket options \texttt{SO\_ERROR} and \texttt{SO\_RCVTIMEO} are here and in chapter \ref{ch:sockets}. \texttt{listen} and \texttt{accept} (\texttt{accept4}) are translated, too (chapter \ref{ch:sockets}: a server socket). \texttt{ppoll} and \texttt{pselect6} look at every descriptor in the list: a socket or a pipe knows whether it can be
 read or written; a file or a device is always ready (a read on it may take time but does not wait for somebody else), and so is the terminal for input
 (a read waits, but there is no call that asks the terminal driver for a key without taking it). If nothing is ready the call waits in a loop like the others do,
@@ -1953,6 +1954,7 @@ struct saddr { int v6; unsigned ip; unsigned char ip6[16]; unsigned short port; 
 extern int  sock_new (int family, int type, int nonblock), sock_close (int gfd), sock_bind (int gfd, const struct saddr *a);
 extern int  sock_connect (int gfd, const struct saddr *a), sock_shutdown (int gfd, int how), sock_ready (int gfd), is_sock (int gfd);
 extern int  sock_name (int gfd, int peer, struct saddr *a), sock_type (int gfd), sock_is_nonblock (int gfd), sock_error (int gfd);
+extern int  sock_bind_unix (int gfd, const char *path), sock_connect_unix (int gfd, const char *path), sock_is_unix (int gfd);
 extern long sock_send (int gfd, const void *buf, u64 n, const struct saddr *to);
 extern long sock_recv (int gfd, void *buf, u64 n, struct saddr *from, int flags);
 extern void sock_set_nonblock (int gfd, int on), sock_set_rcvtimeo (int gfd, long ms);
@@ -2011,6 +2013,27 @@ static void put_sockaddr (void *p, unsigned *len, const struct saddr *s) {
   if (len) *len = size;
 }
 
+// the name of an AF_UNIX address (struct sockaddr_un: the family, then the path): a string of at most 107 characters; the abstract names of
+// Linux (the first byte is zero) and a name without any character are refused
+static int get_unix_path (const void *p, u64 len, char *path) {
+  if (!p || len < 3 || !user_ok ((u64) p, len < 110 ? len : 110, 0)) return -LE_EFAULT;
+  const char *name = (const char *) p + 2;
+  u64 max = len - 2 < 107 ? len - 2 : 107;
+  u64 k = 0;
+  while (k < max && name[k]) { path[k] = name[k];  k++; }
+  path[k] = 0;
+  return k == 0 ? -LE_EINVAL : 0;
+}
+
+// a socket of AF_UNIX that has no name to tell: only the family goes into the address
+static void put_unix_family (void *p, unsigned *len) {
+  if (!p) return;
+  unsigned short family = 1;
+  unsigned room = len ? *len : 2;
+  memcpy (p, &family, room < 2 ? room : 2);
+  if (len) *len = 2;
+}
+
 static int sock_arg (int fd, long *err) {                 // the global descriptor of a socket, or -1 and the error
   int gfd = pfd2gfd (fd);
   if (fd < 0 || gfd == -1) { *err = -LE_EBADF;  return -1; }
@@ -2019,7 +2042,7 @@ static int sock_arg (int fd, long *err) {                 // the global descript
 }
 
 static long linux_socket (int domain, int type, int protocol) {
-  if (domain != 2 && domain != 10) return -LE_EAFNOSUPPORT;
+  if (domain != 1 && domain != 2 && domain != 10) return -LE_EAFNOSUPPORT;
   int gfd = sock_new (domain, type & 0xf, (type & SOCK_NONBLOCK_) != 0);
   if (gfd < 0) return linux_error (LE_EMFILE);
   int pfd = gfd2pfd (gfd);
@@ -2044,6 +2067,11 @@ static long linux_connect_or_bind (int fd, const void *addr, u64 len, int connec
   long e;  int gfd = sock_arg (fd, &e);
   struct saddr a;
   if (gfd < 0) return e;
+  if (addr && len >= 2 && user_ok ((u64) addr, 2, 0) && *(const unsigned short *) addr == 1) {      // AF_UNIX: a name, not an IP address
+    char path[108];
+    if ((e = get_unix_path (addr, len, path)) != 0) return e;
+    return connect ? sock_connect_unix (gfd, path) : sock_bind_unix (gfd, path);
+  }
   if ((e = get_sockaddr (addr, len, &a)) != 0) return e;
   return connect ? sock_connect (gfd, &a) : sock_bind (gfd, &a);
 }
@@ -2082,7 +2110,8 @@ static long linux_accept (int fd, void *addr, unsigned *alen, int flags) {
   int pfd = gfd2pfd (ng);
   if (pfd < 0) { sock_close (ng);  return -LE_EMFILE; }
   struct saddr a = { 0, ip, { 0 }, port };
-  put_sockaddr (addr, alen, &a);
+  if (sock_is_unix (ng)) put_unix_family (addr, alen);
+  else put_sockaddr (addr, alen, &a);
   return pfd;
 }
 
@@ -2091,6 +2120,7 @@ static long linux_getname (int fd, void *addr, unsigned *alen, int peer) {
   struct saddr a;
   if (gfd < 0) return e;
   if (!alen || !user_ok ((u64) alen, 4, 1) || !user_ok ((u64) addr, *alen, 1)) return -LE_EFAULT;
+  if (sock_is_unix (gfd)) { put_unix_family (addr, alen);  return 0; }
   if ((e = sock_name (gfd, peer, &a)) != 0) return e;
   put_sockaddr (addr, alen, &a);
   return 0;

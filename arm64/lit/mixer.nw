@@ -1,0 +1,634 @@
+\chapter{The Mixer Daemon}
+\label{ch:mixer}
+
+[[/dev/audio]] (chapter \ref{ch:sound}) has room for one sound at a time: if two programs write to it, their frames are heard interleaved, which is noise.
+Every desktop system solves this with a \emph{sound server} that sits between the programs and the device. The model for the idea (and only the idea; no code was taken)
+is [[sndiod]] of OpenBSD (the interface of [[sio_open]], one stream per client) and in the
+same spirit [[mixerd]] and the sound servers of other systems. The Ulix version is as small as it can be and still be honest:
+
+\begin{itemize}
+\item \textbf{[[mixd]]} is a daemon (chapter \ref{ch:daemons}): an ordinary program in [[/musl]], started by [[service mixd start]]. It is the \emph{only} program that writes to
+[[/dev/audio]].
+\item A program that wants to make a sound \emph{connects} to [[mixd]], says at which rate it plays and how loud, and then writes 16 bit stereo frames into the connection, exactly as it
+would write them to [[/dev/audio]]. When it closes the connection, its sound ends.
+\item [[mixd]] adds the streams of all clients that are connected at that moment, frame by frame, with the volume of each client, and writes the sum to [[/dev/audio]].
+\item The programs that talk to the mixer are [[play -m]] (plays tones and WAV files through it), [[mixctl]] (shows the clients, sets volumes) and the test [[mixtest]].
+\end{itemize}
+
+\section{Why a stream socket with a name}
+\label{sec:mixer:ipc}
+
+The clients and the daemon are different processes, which have nothing in common but the file system and the system calls. What does Ulix offer for talking to a process that
+is not your child?
+
+\begin{description}
+\item[Pipes] (chapter \ref{ch:pipes}) are made by [[pipe]] and inherited. There is no [[mkfifo]]: a pipe has no name, so a client that is not a descendant of the daemon cannot find it.
+\item[Shared memory] ([[mmap]] with [[MAP_SHARED]], section 36 of [[ARM64-PORT.md]]) works between related processes only, and needs a lock that does not exist yet (futexes of different processes are not done).
+\item[TCP on 127.0.0.1] would work as a name (a port number), but there is no loopback: the kernel's network stack sends frames out of the card, and a
+[[connect]] to the local address waits for a handshake that never comes (issue \#151: up to 30 seconds in which the kernel waits). It would also expose the mixer to the network.
+\item[\texttt{socketpair}] is a connection without a name, like a pipe.
+\item[The message channels] of section 52 are for threads of one process; the kernel's own \texttt{uchan} (issue \#38) is not there, and this work does not wait for it.
+\end{description}
+
+What is missing is a \emph{name} for a local stream connection, and that is small: the sockets of chapter \ref{ch:sockets} already had the pair of connected buffers of
+[[socketpair]]. Section \ref{sec:sockets:unix} adds [[bind]], [[listen]], [[accept]] and [[connect]] for [[AF_UNIX]]: the server binds the name [[/var/run/mixd.sock]], a client
+connects to it, and the kernel makes a pair and hands one end to each. About 80 lines of kernel, and every program that expects Unix sockets (Python's [[socket.AF_UNIX]], for example) profits.
+The name is a string in the socket table, \emph{not} a file; section \ref{sec:sockets:unix} says why.
+
+A stream also fits the job: audio \emph{is} a stream of bytes, the connection gives the mixer a natural place to hold back a client that is too fast (the client's [[write]] sleeps when
+the buffer of the connection is full, as it sleeps on [[/dev/audio]] when its ring is full), and the end of the sound is the end of the stream, which the daemon sees as [[read]] returning 0.
+
+\section{The protocol}
+
+A connection starts with a request of 16 bytes: four numbers in the byte order of the machine (the client and the daemon run on the same machine). The first is a \emph{magic number}, which
+makes a mistake (somebody who connects with the wrong program) a refused request instead of noise on the loudspeaker.
+
+\begin{center}
+\begin{tabular}{lll}
+kind & request & answer \\ \hline
+[[MIX_PLAY]]   & [[a]] = rate in Hz (8000 to 96000), [[b]] = volume in percent (0 to 200) & an [[int]]: the number of the client (1 or more), or $-1$ (refused). \\
+               & then the connection \emph{is} the sound: frames follow, 4 bytes each (left and right sample, signed 16 bit little endian). & \\
+[[MIX_VOLUME]] & [[a]] = number of a client (0 is the master volume), [[b]] = percent & an [[int]]: 0, or $-1$ (no such client, volume above 200). \\
+[[MIX_LIST]]   & ---  & text lines until the end of the connection \\
+\end{tabular}
+\end{center}
+
+\paragraph{Rates.} The mixer runs at \emph{one} output rate (48000 Hz; [[mixd -r 44100]] chooses the other one of the device). A client with another rate is converted by the mixer:
+the \emph{linear interpolation} of section \ref{sec:mixer:core} takes the two frames on both sides of the point where an output frame would lie. That is cheap, simple and good enough to
+hear what is being played; it is not hi-fi (a sound with much energy at high frequencies gets some noise from the missing low-pass filter when it is converted down). The alternative, to refuse every rate that is not the output rate, would make half of the WAV files
+unplayable; the other alternative, a better filter, is a longer chapter than the one that ought to explain how mixing works.
+
+\paragraph{Volume.} A volume is a percentage. 100 leaves the samples as they are, 50 halves them, 200 doubles them (which can clip, see below). Each client has its own, and the master
+volume is applied to the sum. A number is simpler for a teaching system than decibels, even if the ear hears loudness logarithmically.
+
+\paragraph{Limits.} Four clients play at once ([[MAX_PLAY]]; a fifth is refused with $-1$), six connections exist at a time (the others are requests that are being read, one for each
+program that asks a question). Every connection uses two of the 16 sockets of the kernel, so that is a limit of the system, not a choice of the mixer. Each client has a queue of 4096 frames (85 ms at 48 kHz).
+
+\section{The mixing core}
+\label{sec:mixer:core}
+\label{src:libc/mixcore.h}
+
+The part that has to be right is a few lines of arithmetic, and it needs no operating system, so it is a header of its own: [[mixcore.h]] is included by the daemon \emph{and} by a test on the host
+([[tools/mixcore_test.c]], run by [[make mixer-test]] before anything is started in qemu).
+
+\paragraph{The queue.} A client's frames arrive in pieces of any size from the connection and are taken out one by one. Between the two sits a ring of bytes, with the same trick as the
+ring of [[/dev/audio]]: two counters that only ever grow, whose difference is the fill level, and whose wrap-around at $2^{32}$ does no harm because the size of the ring
+divides $2^{32}$. The ring holds \emph{bytes}, because a [[read]] on a connection may end in the middle of a frame; [[mix_queued]] counts only whole frames, and [[tail]] always moves by four,
+so a frame never wraps around the end of the ring.
+
+\paragraph{The sum.} The samples are 16 bit numbers, the sum of four of them can need 18 bits, so it is computed in a wider type, and only then is it \emph{saturated}: a sum above 32767 is 32767, below $-32768$ it is
+$-32768$. The alternative, to let it wrap around in 16 bits, turns a loud peak into a loud click of the opposite sign. Saturation (\emph{clipping}) also sounds bad, but less bad, and it is what
+the hardware of a loudspeaker does anyway.
+
+\paragraph{The conversion.} The stream has the rate $r$, the output the rate $R$. For every output frame the stream advances by $r/R$ of one of its own frames. [[phase]] is where the output
+frame lies between two frames of the stream: a number with 16 bits after the binary point (so it needs no floating point, which the kernel and the first versions of the daemon
+avoid, and the result is the same on every machine). Output frame = frame$_0$ + (frame$_1$ - frame$_0$) $\cdot$ phase. When the rates are equal, [[phase]] stays 0 and the frames pass unchanged.
+To interpolate, the next frame must be there, so a stream that has only one frame in its queue is asked to wait, unless it has ended ([[eof]]): then the last frame is repeated once.
+
+\paragraph{Streams of different length.} [[mix_period]] fills a buffer with up to [[max]] output frames; a frame exists as long as \emph{at least one} stream has something to give. So the output is as long as the \emph{longest}
+sound, not the sum of the lengths: a sound of two seconds and one of one second played together take two seconds. Where only one stream is left, its frames
+pass alone. (It also means that silence is not made up: the mixer writes frames to the device when and only when a client has given some. A device that never sees a frame turns itself off, see [[audio_period]].)
+
+<<libc/mixcore.h>>=
+#ifndef MIXCORE_H
+#define MIXCORE_H
+// The arithmetic of the mixer (chapter "The Mixer Daemon"): no system calls, so that it can also be tested on the host.
+#define MIX_QBYTES 16384u                  // the queue of one client: 4096 frames. A power of two, a multiple of 4
+
+struct mix_stream {
+  int rate, volume;                        // the client's rate in Hz and its volume in percent
+  int eof;                                 // the client has closed the connection: what is queued is the rest
+  unsigned head, tail;                     // bytes ever put in, bytes ever taken out (the tail only moves by whole frames)
+  unsigned phase;                          // 16.16 fixed point: how far the next output frame lies behind frame "tail"
+  unsigned char q[MIX_QBYTES];
+};
+
+static inline unsigned mix_room (const struct mix_stream *c) { return MIX_QBYTES - (c->head - c->tail); }       // bytes
+static inline unsigned mix_queued (const struct mix_stream *c) { return (c->head - c->tail) / 4; }              // whole frames
+
+static inline void mix_init (struct mix_stream *c, int rate, int volume) {
+  c->rate = rate;  c->volume = volume;  c->eof = 0;
+  c->head = c->tail = 0;  c->phase = 0;
+}
+
+static inline void mix_put (struct mix_stream *c, const unsigned char *data, unsigned n) {     // n <= mix_room
+  for (unsigned i = 0; i < n; i++) c->q[c->head++ % MIX_QBYTES] = data[i];
+}
+
+static inline void mix_frame (const struct mix_stream *c, unsigned ahead, int *l, int *r) {    // the frame "ahead" frames after the tail
+  const unsigned char *p = &c->q[(c->tail + 4 * ahead) % MIX_QBYTES];
+  *l = (short) (p[0] | p[1] << 8);
+  *r = (short) (p[2] | p[3] << 8);
+}
+
+// The next output frame of the stream (at the output rate "out"), with the volume applied: 1, or 0 if the stream has nothing to give now.
+static inline int mix_next (struct mix_stream *c, int out, int *l, int *r) {
+  unsigned have = mix_queued (c);
+  if (have == 0 || (have == 1 && !c->eof)) return 0;      // to interpolate we need the frame after this one
+  int l0, r0, l1, r1;
+  mix_frame (c, 0, &l0, &r0);
+  if (have > 1) mix_frame (c, 1, &l1, &r1);
+  else { l1 = l0;  r1 = r0; }
+  long long f = c->phase;
+  long long wl = l0 + (((long long) (l1 - l0) * f) >> 16);
+  long long wr = r0 + (((long long) (r1 - r0) * f) >> 16);
+  *l = (int) (wl * c->volume / 100);
+  *r = (int) (wr * c->volume / 100);
+  c->phase += (unsigned) (((unsigned long long) c->rate << 16) / out);     // the step: rate / out, in 16.16
+  unsigned step = c->phase >> 16;                          // whole frames that we have passed
+  c->phase &= 0xffff;
+  if (step > have) step = have;
+  c->tail += 4 * step;
+  return 1;
+}
+
+static inline short mix_clip (long long v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : (short) v; }
+
+// Mixes up to "max" output frames of the n streams (a null pointer is a free place) into out (left, right, left, ...). The master volume is
+// applied to the sum. Returns the number of frames: it ends when no stream has a frame to give.
+static inline unsigned mix_period (struct mix_stream **s, int n, int out, int master, short *buf, unsigned max) {
+  unsigned f;
+  for (f = 0; f < max; f++) {
+    long long sl = 0, sr = 0;
+    int any = 0;
+    for (int i = 0; i < n; i++) {
+      int l, r;
+      if (s[i] && mix_next (s[i], out, &l, &r)) { sl += l;  sr += r;  any = 1; }
+    }
+    if (!any) break;
+    buf[2 * f]     = mix_clip (sl * master / 100);
+    buf[2 * f + 1] = mix_clip (sr * master / 100);
+  }
+  return f;
+}
+#endif
+@
+
+\section{The client library}
+\label{src:libc/mixer.h}
+
+Everything a client needs is in a header of a few functions: [[mix_open]] connects, asks to play and hands back the descriptor that the program writes to; [[mix_call]] asks a
+single question (set a volume) and returns the answer; [[mix_list]] copies the status text to the standard output. They are [[static inline]], so
+that a program that needs them has them without a library to link, which is how the header of the book's [[ulixlib.h]] works, too.
+
+<<libc/mixer.h>>=
+#ifndef MIXER_H
+#define MIXER_H
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include "mixcore.h"
+
+#define MIX_SOCKET "/var/run/mixd.sock"    // the name of the daemon (a name of the socket table, not a file)
+#define MIX_MAGIC  0x3158494du             // "MIX1"
+#define MIX_PLAY   1
+#define MIX_VOLUME 2
+#define MIX_LIST   3
+
+struct mix_request { unsigned magic, kind, a, b; };
+
+static inline int mix_connect (void) {                    // a connection to the mixer, or -1 (errno: ENOENT if mixd does not run)
+  struct sockaddr_un name;
+  memset (&name, 0, sizeof name);
+  name.sun_family = AF_UNIX;
+  strcpy (name.sun_path, MIX_SOCKET);
+  int fd = socket (AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  if (connect (fd, (struct sockaddr *) &name, sizeof name) != 0) { close (fd);  return -1; }
+  return fd;
+}
+
+static inline int mix_read_all (int fd, void *buf, int n) {   // n bytes, unless the stream ends first; returns how many
+  int done = 0;
+  while (done < n) {
+    int k = read (fd, (char *) buf + done, n - done);
+    if (k <= 0) break;
+    done += k;
+  }
+  return done;
+}
+
+static inline int mix_write_all (int fd, const void *buf, int n) {
+  int done = 0;
+  while (done < n) {
+    int k = write (fd, (const char *) buf + done, n - done);
+    if (k <= 0) return -1;
+    done += k;
+  }
+  return n;
+}
+
+// Starts a sound: the descriptor to write the frames to, or -1 (the mixer does not run, is full, or does not like the rate). *id gets the number of the client.
+static inline int mix_open (int rate, int volume, int *id) {
+  int fd = mix_connect ();
+  struct mix_request q = { MIX_MAGIC, MIX_PLAY, (unsigned) rate, (unsigned) volume };
+  int answer = -1;
+  if (fd < 0) return -1;
+  if (mix_write_all (fd, &q, sizeof q) < 0 || mix_read_all (fd, &answer, 4) != 4 || answer <= 0) { close (fd);  return -1; }
+  if (id) *id = answer;
+  return fd;
+}
+
+// One question and its answer (MIX_VOLUME): the answer of the mixer, or -1 (which is also the answer "no").
+static inline int mix_call (unsigned kind, unsigned a, unsigned b) {
+  int fd = mix_connect (), answer = -1;
+  struct mix_request q = { MIX_MAGIC, kind, a, b };
+  if (fd < 0) return -1;
+  if (mix_write_all (fd, &q, sizeof q) < 0 || mix_read_all (fd, &answer, 4) != 4) answer = -1;
+  close (fd);
+  return answer;
+}
+
+// The status of the mixer as text, to the given descriptor. 0, or -1 if the mixer cannot be reached.
+static inline int mix_list (int out) {
+  int fd = mix_connect ();
+  struct mix_request q = { MIX_MAGIC, MIX_LIST, 0, 0 };
+  char text[512];
+  int k;
+  if (fd < 0) return -1;
+  if (mix_write_all (fd, &q, sizeof q) < 0) { close (fd);  return -1; }
+  while ((k = read (fd, text, sizeof text)) > 0) write (out, text, k);
+  close (fd);
+  return 0;
+}
+#endif
+@
+
+\section{The daemon}
+\label{src:libc/mixd.c}
+
+[[mixd]] is one process with one loop. The loop waits (with [[poll]]) until something can be read: a new connection on the listening socket, the request of a connection that has just
+been made, or the frames of a client. It reads what is there, mixes what the queues hold into a period of up to 1024 frames, and writes the period to [[/dev/audio]]. The write
+\emph{sleeps} while the ring of the device is full, which is the clock of the whole system: the mixer produces sound exactly as fast as the loudspeaker consumes it, and the clients,
+whose connections fill up, are held back by their own [[write]]. There are no threads and no timers, so there is nothing to lock.
+
+A connection goes through two states. In [[HELLO]] the 16 bytes of the request are collected (they may come in pieces). If the request is [[MIX_PLAY]], the connection becomes a
+[[PLAYING]] client and stays; any other request is answered and the connection is closed. A connection that ends (the client closes it or is killed: the kernel closes the sockets of a killed process)
+sets [[eof]] in its stream; the mixer plays what is queued and then frees the place.
+
+When all queues are empty the loop does not write anything and \emph{waits for ever} in [[poll]]: the daemon uses no CPU while nothing plays, and the device, which gets no frames, switches off by itself.
+After a period that has produced frames, the next [[poll]] has a time limit of 0: it only looks, so that the mixer comes back to the device at once. The loop never spins, because a period with no frames
+leads to the blocking [[poll]].
+
+<<libc/mixd.c>>=
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include "mixer.h"
+
+#define MAX_PLAY   4                       // clients that play at once
+#define MAX_CONN   6                       // connections: the players and the requests that are being read
+#define PERIOD     1024                    // frames that are mixed and written at once (21 ms at 48 kHz)
+#define AUDIO_SETRATE 0x4101
+
+enum { FREE, HELLO, PLAYING };
+
+struct conn {
+  int state, fd, id, got;                  // got: bytes of the request that have arrived
+  struct mix_request req;
+  struct mix_stream st;                    // used when PLAYING
+};
+
+static struct conn conns[MAX_CONN];
+static int audio, listener, out_rate = 48000, master = 100, next_id = 1, peak;
+static unsigned long long frames_mixed;
+static volatile int stop;
+
+static void on_term (int signo) { stop = 1; }          // SIGTERM: leave the loop, close everything
+
+static void drop (struct conn *c) { close (c->fd);  c->state = FREE; }
+
+static int players (void) {
+  int n = 0;
+  for (int i = 0; i < MAX_CONN; i++) n += conns[i].state == PLAYING;
+  return n;
+}
+
+static void reply (struct conn *c, int value) { write (c->fd, &value, 4); }
+@
+
+The answer to [[MIX_LIST]] is text, for [[mixctl]]. [[peak]] is the largest sample that the mixer has written since the last look; a test (and a user who wants to know why it is so quiet) can see in it whether
+the sum of the clients was formed, whether the volumes work, and whether the sum was clipped.
+
+<<libc/mixd.c>>=
+static void send_list (struct conn *c) {
+  char text[256];
+  int k = snprintf (text, sizeof text, "mixd: %d Hz, master %d%%, %llu frames mixed, peak %d\n", out_rate, master, frames_mixed, peak);
+  write (c->fd, text, k);
+  peak = 0;                                // "peak" is the maximum since the last look
+  for (int i = 0; i < MAX_CONN; i++)
+    if (conns[i].state == PLAYING) {
+      k = snprintf (text, sizeof text, "client %d: %d Hz, volume %d%%, %u frames queued\n", conns[i].id, conns[i].st.rate, conns[i].st.volume, mix_queued (&conns[i].st));
+      write (c->fd, text, k);
+    }
+}
+
+static int set_volume (unsigned id, unsigned percent) {
+  if (percent > 200) return -1;
+  if (id == 0) { master = percent;  return 0; }
+  for (int i = 0; i < MAX_CONN; i++)
+    if (conns[i].state == PLAYING && conns[i].id == (int) id) { conns[i].st.volume = percent;  return 0; }
+  return -1;
+}
+
+// the request of a connection is complete
+static void handle (struct conn *c) {
+  struct mix_request *q = &c->req;
+  if (q->magic != MIX_MAGIC) { drop (c);  return; }               // not a client of ours: no answer
+  if (q->kind == MIX_PLAY) {
+    if (players () >= MAX_PLAY || q->a < 8000 || q->a > 96000 || q->b > 200) { reply (c, -1);  drop (c);  return; }
+    mix_init (&c->st, q->a, q->b);
+    c->id = next_id++;
+    c->state = PLAYING;                                          // the connection stays: from now on it is a sound
+    reply (c, c->id);
+    return;
+  }
+  if (q->kind == MIX_VOLUME) reply (c, set_volume (q->a, q->b));
+  else if (q->kind == MIX_LIST) send_list (c);
+  else reply (c, -1);
+  drop (c);
+}
+
+static void new_connection (void) {
+  int fd = accept (listener, 0, 0);
+  if (fd < 0) return;
+  for (int i = 0; i < MAX_CONN; i++)
+    if (conns[i].state == FREE) {
+      conns[i].state = HELLO;  conns[i].fd = fd;  conns[i].got = 0;
+      return;
+    }
+  close (fd);                                                      // no place: the client reads the end of the stream and knows
+}
+
+static void read_connection (struct conn *c) {
+  static unsigned char bytes[4096];
+  if (c->state == HELLO) {
+    int k = read (c->fd, (char *) &c->req + c->got, sizeof c->req - c->got);
+    if (k <= 0) { drop (c);  return; }
+    c->got += k;
+    if (c->got == sizeof c->req) handle (c);
+    return;
+  }
+  unsigned room = mix_room (&c->st);                               // a full queue is not read: the client waits in its write
+  if (room > sizeof bytes) room = sizeof bytes;
+  int k = read (c->fd, bytes, room);
+  if (k > 0) mix_put (&c->st, bytes, k);
+  else if (k == 0 || (errno != EINTR && errno != EAGAIN)) c->st.eof = 1;
+}
+@
+
+The main loop. A connection is only put into the list of [[poll]] when there is something to do with it: a client with a full queue, or one that has ended, is not (otherwise [[poll]] would return at once for ever).
+
+<<libc/mixd.c>>=
+static int mix_and_play (void) {                                    // 1: frames were written
+  static short buf[2 * PERIOD];
+  struct mix_stream *s[MAX_CONN];
+  for (int i = 0; i < MAX_CONN; i++) s[i] = conns[i].state == PLAYING ? &conns[i].st : 0;
+  unsigned n = mix_period (s, MAX_CONN, out_rate, master, buf, PERIOD);
+  if (n > 0) {
+    for (unsigned i = 0; i < 2 * n; i++) {
+    int v = buf[i] < 0 ? -buf[i] : buf[i];
+    if (v > 32767) v = 32767;                                      // (-32768 is full scale, too)
+    if (v > peak) peak = v;
+  }
+    mix_write_all (audio, buf, 4 * n);                             // sleeps while the device's ring is full
+    frames_mixed += n;
+  }
+  for (int i = 0; i < MAX_CONN; i++)                               // a client that has ended and is played to the end is done
+    if (conns[i].state == PLAYING && conns[i].st.eof && mix_queued (&conns[i].st) == 0) drop (&conns[i]);
+  return n > 0;
+}
+
+int main (int argc, char **argv) {
+  if (argc == 3 && !strcmp (argv[1], "-r")) out_rate = atoi (argv[2]);
+  else if (argc != 1) { printf ("usage: mixd [-r 44100|48000]\n");  return 2; }
+  if (out_rate != 44100 && out_rate != 48000) { printf ("mixd: the device plays 44100 or 48000 Hz\n");  return 2; }
+
+  struct sigaction sa;                                             // SIGTERM ends the loop (no SA_RESTART: poll must return)
+  memset (&sa, 0, sizeof sa);
+  sa.sa_handler = on_term;
+  sigaction (SIGTERM, &sa, 0);
+
+  audio = open ("/dev/audio", O_WRONLY);
+  if (audio < 0 || ioctl (audio, AUDIO_SETRATE, &out_rate) != 0) { printf ("mixd: cannot use /dev/audio\n");  return 1; }
+  mkdir ("/var", 0755);  mkdir ("/var/run", 0755);
+  struct sockaddr_un name;
+  memset (&name, 0, sizeof name);
+  name.sun_family = AF_UNIX;
+  strcpy (name.sun_path, MIX_SOCKET);
+  listener = socket (AF_UNIX, SOCK_STREAM, 0);
+  if (listener < 0 || bind (listener, (struct sockaddr *) &name, sizeof name) != 0 || listen (listener, 4) != 0) {
+    printf ("mixd: cannot listen on %s (is mixd running already?)\n", MIX_SOCKET);
+    return 1;
+  }
+  printf ("mixd: mixing at %d Hz, clients connect to %s\n", out_rate, MIX_SOCKET);
+  fflush (stdout);
+
+  int timeout = -1;                                                // wait for ever, until a period has produced frames
+  while (!stop) {
+    struct pollfd p[1 + MAX_CONN];
+    struct conn *of[1 + MAX_CONN];
+    int n = 0;
+    p[n] = (struct pollfd) { listener, POLLIN, 0 };  of[n++] = 0;
+    for (int i = 0; i < MAX_CONN; i++) {
+      struct conn *c = &conns[i];
+      if (c->state == HELLO || (c->state == PLAYING && !c->st.eof && mix_room (&c->st) > 0)) {
+        p[n] = (struct pollfd) { c->fd, POLLIN, 0 };
+        of[n++] = c;
+      }
+    }
+    if (poll (p, n, timeout) < 0) continue;                        // (a signal: look at "stop")
+    for (int i = 0; i < n; i++) {
+      if (!(p[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+      if (of[i]) read_connection (of[i]);
+      else new_connection ();
+    }
+    timeout = mix_and_play () ? 0 : -1;
+  }
+  for (int i = 0; i < MAX_CONN; i++) if (conns[i].state != FREE) drop (&conns[i]);
+  close (listener);
+  printf ("mixd: stopped\n");
+  return 0;
+}
+@
+
+\section{The service}
+\label{src:etc/rc.d/mixd}
+
+The description of the service is a data file, like that of [[heartbeat]] (chapter \ref{ch:daemons}). The mixer is \emph{off} unless [[/etc/rc.conf]] says [[mixd_enable="YES"]]: a system on which
+nobody plays sound has no use for it, and a program that writes to [[/dev/audio]] directly ([[play]] without [[-m]]) must not meet a mixer that has the device open for ever. Start and stop by hand with
+[[service mixd start]] and [[service mixd stop]]; [[SIGTERM]] ends the loop, closes the connections and removes the name.
+
+<<etc/rc.d/mixd>>=
+# mixd: the sound mixer, the only writer of /dev/audio (clients: play -m, mixctl). Off unless rc.conf says mixd_enable="YES".
+command="/musl/mixd"
+rcvar="mixd_enable"
+default="NO"
+pidfile="/var/run/mixd.pid"
+@
+
+\section{\texttt{mixctl}: look and turn the knobs}
+\label{src:libc/mixctl.c}
+
+[[mixctl]] without arguments prints the status of the mixer: the rate, the master volume, how many frames have been mixed, the peak and one line for each client. [[mixctl master 50]] sets the master volume,
+[[mixctl volume 3 80]] the volume of client number 3. [[mixctl audio]] does not talk to the mixer at all: it opens [[/dev/audio]] (for reading, which is allowed and changes nothing) and shows the
+statistics of the device (the ioctl [[0x4103]] of chapter \ref{ch:sound}): how many frames the driver has fetched since the boot.
+
+<<libc/mixctl.c>>=
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include "mixer.h"
+
+#define AUDIO_GETSTAT 0x4103
+struct audio_stat { unsigned rate, played, underruns, running, pwm; };
+
+static int usage (void) {
+  printf ("usage: mixctl                   status of the mixer\n"
+          "       mixctl master PERCENT    master volume (0 to 200)\n"
+          "       mixctl volume ID PERCENT volume of client ID (see the status)\n"
+          "       mixctl audio             statistics of /dev/audio\n");
+  return 2;
+}
+
+int main (int argc, char **argv) {
+  if (argc == 2 && !strcmp (argv[1], "audio")) {
+    struct audio_stat st;
+    int fd = open ("/dev/audio", O_RDONLY);
+    if (fd < 0 || ioctl (fd, AUDIO_GETSTAT, &st) != 0) { printf ("mixctl: cannot read the statistics of /dev/audio\n");  return 1; }
+    printf ("audio: %u Hz, %u frames played since boot, %u underruns, %s\n", st.rate, st.played, st.underruns, st.pwm ? "PWM" : "null driver");
+    return 0;
+  }
+  if (argc == 1) {
+    if (mix_list (1) < 0) { printf ("mixctl: the mixer does not run (service mixd start)\n");  return 1; }
+    return 0;
+  }
+  if ((argc == 3 && !strcmp (argv[1], "master")) || (argc == 4 && !strcmp (argv[1], "volume"))) {
+    unsigned id = argc == 4 ? atoi (argv[2]) : 0, percent = atoi (argv[argc - 1]);
+    int answer = mix_call (MIX_VOLUME, id, percent);
+    if (answer != 0) { printf ("mixctl: refused (no such client, or the mixer does not run, or more than 200 percent)\n");  return 1; }
+    printf ("%s %u%%\n", id ? "client volume" : "master", percent);
+    return 0;
+  }
+  return usage ();
+}
+@
+
+\section{\texttt{play -m}}
+
+The test program [[play]] of chapter \ref{ch:sound} has three new options. [[-m]] sends the sound to the mixer instead of to [[/dev/audio]]: the connection is opened when the rate is known (for a WAV file
+that is after its header), and the program ends when the last frame is \emph{sent}; the mixer plays what is queued, so the sound lasts a little longer than the program. [[-v PERCENT]] gives the
+client's volume. [[-t HZ SECONDS]] plays one sine tone on both channels (several of them in different terminals at once make the easiest demonstration of mixing). Its source is part of the chapter on sound.
+
+\section{Tests}
+\label{sec:mixer:tests}
+
+[[make mixer-test]] runs three tests, from the inside out.
+
+\begin{enumerate}
+\item \textbf{On the host} ([[tools/mixcore_test.c]]): the mixing core alone. Two constant streams add up; the sum saturates in both directions; the volume of a client and the master volume; a short stream next
+to a long one gives a result as long as the long one; a ring whose counters wrap around $2^{32}$; frames that arrive in pieces of 3 bytes; conversion 44100 to 48000 and 48000 to 44100
+(number of frames, a ramp stays a ramp, a constant stays constant); and two sines, whose sum is compared sample by sample with an independent computation.
+\item \textbf{The sockets} ([[unixtest]], section \ref{sec:sockets:unix}): in qemu, by one program that is server and client.
+\item \textbf{In qemu} (the null driver, [[tools/mixer_test.py]]): [[service mixd start]]; the program [[mixtest]] starts two clients at the same moment, a tone of 440 Hz for two seconds at 48000 Hz and one of
+660 Hz for one second at 44100 Hz, each with an amplitude of 20000, so that the sum must clip; afterwards the statistics of [[/dev/audio]] say that the driver has fetched \emph{about 96000 frames} (the longer stream), not 144000
+(the sum of both), and [[mixctl]] shows the peak 32767. Then the master volume (10\%) and the volume of one client (50\%) are checked through the peak of a single tone; a fifth client is refused; and after [[service mixd stop]]
+a client gets a clear error. That the frame count is exact says that the mixer neither makes up silence nor plays the streams one after the other.
+\end{enumerate}
+
+\subsection{\texttt{mixtest}}
+\label{src:libc/mixtest.c}
+
+The tones are computed \emph{before} the connection is opened. Otherwise a client that is slow in computing sines would run dry, the mixer would play the other stream alone for a moment, and the number
+of frames would depend on the speed of the emulated CPU. For the same reason the short sound waits (on a pipe) until the long one is connected \emph{and} its first 4096 frames are in the queue of the mixer: if it were first, it would play alone
+until the other one arrived, and those frames would be added to the length of the long one. The two clients then play at the same time, and the long one covers the whole short one.
+
+<<libc/mixtest.c>>=
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include "mixer.h"
+
+static int fails = 0;
+#define CHECK(c, msg) do { if (c) printf ("  user ok:   %s\n", msg); \
+                           else { printf ("  user FAIL: %s\n", msg); fails++; } } while (0)
+
+static short tone[2 * 48000 * 2];                          // two seconds at most
+
+// a client: connects, plays a sine of the given frequency and ends; 0 if all went well
+static int client (int rate, int seconds, double hz, int amplitude, int wait_for, int tell) {
+  int frames = rate * seconds, id;
+  char c = 'x';
+  for (int i = 0; i < frames; i++) tone[2 * i] = tone[2 * i + 1] = (short) (amplitude * sin (2 * M_PI * hz * i / rate));
+  if (wait_for >= 0 && read (wait_for, &c, 1) != 1) return 3;      // (the other client says that it is connected)
+  int fd = mix_open (rate, 100, &id);
+  if (fd < 0) { if (tell >= 0) write (tell, &c, 1);  return 1; }     // (nobody must wait for ever)
+  int first = frames < 4096 ? frames : 4096;
+  int ok = mix_call (MIX_VOLUME, id, 100) == 0 && mix_write_all (fd, tone, 4 * first) == 4 * first;     // (its own volume: a question while it plays)
+  if (tell >= 0) write (tell, &c, 1);                                // the mixer has the start of this sound in its queue: the other one may come
+  ok = ok && mix_write_all (fd, tone + 2 * first, 4 * (frames - first)) == 4 * (frames - first);
+  close (fd);
+  return ok ? 0 : 2;
+}
+
+int main (void) {
+  int status;
+  int go[2];
+  if (pipe (go) != 0) return 1;
+  int a = fork ();
+  if (a == 0) _exit (client (48000, 2, 440, 20000, -1, go[1]));
+  int b = fork ();
+  if (b == 0) _exit (client (44100, 1, 660, 20000, go[0], -1));
+  close (go[0]);  close (go[1]);
+  int ra = waitpid (a, &status, 0) == a && status == 0;
+  int rb = waitpid (b, &status, 0) == b && status == 0;
+  CHECK (ra, "client 1: 2 s of 440 Hz at 48000 Hz played to the end");
+  CHECK (rb, "client 2: 1 s of 660 Hz at 44100 Hz (converted by the mixer) played to the end");
+
+  CHECK (mix_call (MIX_VOLUME, 999, 50) == -1, "volume of a client that does not exist: refused");
+  CHECK (mix_call (MIX_VOLUME, 0, 201) == -1, "more than 200 percent: refused");
+  CHECK (mix_open (7000, 100, 0) < 0, "a rate that is too low: refused");
+
+  int fd[5], opened = 0;
+  for (int i = 0; i < 5; i++) { fd[i] = mix_open (48000, 100, 0);  opened += fd[i] >= 0; }
+  CHECK (opened == 4 && fd[4] < 0, "four clients at once, the fifth is refused");
+  for (int i = 0; i < 5; i++) if (fd[i] >= 0) close (fd[i]);
+  int again = mix_open (48000, 100, 0);
+  CHECK (again >= 0, "after they have closed, the places are free again");
+  if (again >= 0) close (again);
+  return fails;
+}
+@
+
+\section{What is not done}
+
+\begin{itemize}
+\item \textbf{Latency.} A client's sound is heard after the ring of the device (up to 170 ms) and the queue of the connection. For music that is nothing, for a game it is too much. The ring is chosen by the sound chapter; a
+smaller one needs the PWM driver to be tested on the board first.
+\item \textbf{No recording}, no other sample formats (a client has to send 16 bit stereo), no pause and no position of a sound (the sndio of OpenBSD has both).
+\item \textbf{One output rate.} Changing it means restarting the mixer.
+\item \textbf{The resampler is linear} and has no low-pass filter (see above).
+\item \textbf{The device is not locked.} Nothing keeps another program from opening [[/dev/audio]] while [[mixd]] runs; the mixer is the only writer by convention (as in the BSDs, where [[sndiod]] simply
+owns the device). A [[play]] without [[-m]] while the mixer plays is heard interleaved with it.
+\item \textbf{No access control.} Every program may connect, change the volume of another client, and play. A system with several users would need the owner of the connection (which the kernel does not tell).
+\item \textbf{Not tried on the board:} the whole chapter was tested with the null driver of qemu, in which the speed of the ``loudspeaker'' is the timer. The first listening test is [[service mixd start]], then
+[[play -m -t 440 5]] in one terminal and [[play -m -t 660 5]] in another: two tones, both heard.
+\end{itemize}
+
+\section{What the book chapter should say}
+
+The chapter for the book (issue \#78) has to make one point clear to a student: \emph{multiplexing a device is a program, not a kernel feature.} The device has one ring and one writer; the policy (who plays, how loud, at which rate)
+lives in a daemon that anyone can read and replace. The order in which to tell it: (1) what goes wrong with two writers; (2) the stream socket with a name as the way to reach a server (and why a pipe, a file and TCP to the
+local address do not fit); (3) the sum with saturation and why wrapping around is worse than clipping, shown with the numbers 30000 + 30000; (4) the output as long as the longest stream, and why silence is not made up;
+(5) the single loop whose clock is the blocking [[write]] to the device; (6) the test that proves it (the frame count). Everything for it exists in this chapter and in section 78 of [[ARM64-PORT.md]].
