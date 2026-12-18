@@ -322,6 +322,14 @@ the other processes run. Two calls at the same time would use the one scan buffe
 #include "wifiabi.h"
 #include "wifinet.h"
 
+extern int wifi_boot (void);                                      // bwfm.c: attaches the driver the command line asks for (wifi=sdio)
+static const struct wifi_ops *driver (void) {                     // the first call looks for the chip (the root file system is there now)
+  static int tried;
+  if (!wifi_driver () && !tried) { tried = 1;  wifi_boot (); }
+  return wifi_driver ();
+}
+
+
 extern unsigned net_my_ip;
 extern const char *net_if_name;
 extern int net_dev_wired_link (void);
@@ -349,7 +357,7 @@ static int copy_string (char *to, const char *from, int max) {      // 0 if it f
 void syscall_wifi_scan (context_t *r) {
   struct wifi_ap *list = (struct wifi_ap *) r->ebx;
   int max = (int) r->ecx;
-  const struct wifi_ops *ops = wifi_driver ();
+  const struct wifi_ops *ops = driver ();
   if (!is_root ()) eax_return (WIFI_E_ROOT);
   if (!ops) eax_return (WIFI_E_NOWIFI);
   if (busy) eax_return (WIFI_E_BUSY);
@@ -371,7 +379,7 @@ void syscall_wifi_scan (context_t *r) {
 <<wifisys.c: calls>>=
 void syscall_wifi_join (context_t *r) {
   char ssid[WIFI_SSID_MAX + 1], psk[WIFI_PSK_MAX + 1];
-  const struct wifi_ops *ops = wifi_driver ();
+  const struct wifi_ops *ops = driver ();
   if (!is_root ()) eax_return (WIFI_E_ROOT);
   if (!ops) eax_return (WIFI_E_NOWIFI);
   if (copy_string (ssid, (const char *) r->ebx, sizeof ssid) != 0 || ssid[0] == 0) eax_return (WIFI_E_ARGS);
@@ -388,7 +396,7 @@ void syscall_wifi_join (context_t *r) {
 }
 
 void syscall_wifi_leave (context_t *r) {
-  const struct wifi_ops *ops = wifi_driver ();
+  const struct wifi_ops *ops = driver ();
   if (!is_root ()) eax_return (WIFI_E_ROOT);
   if (!ops) eax_return (WIFI_E_NOWIFI);
   eax_return (ops->leave () == 0 ? 0 : WIFI_E_FAILED);
@@ -407,7 +415,7 @@ static void put_text (char *to, const char *from, int max) {
 
 void syscall_wifi_status (context_t *r) {
   struct wifi_status_args *u = (struct wifi_status_args *) r->ebx;
-  const struct wifi_ops *ops = wifi_driver ();
+  const struct wifi_ops *ops = driver ();
   struct wifi_state st;
   char *z = (char *) u;
   for (unsigned i = 0; i < sizeof *u; i++) z[i] = 0;

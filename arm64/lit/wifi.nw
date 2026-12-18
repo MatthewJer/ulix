@@ -1583,6 +1583,23 @@ int bwfm_attach (const struct wifi_bus *b) {
   return 0;
 }
 
+// The SDIO driver of section "The SDIO bus" (sdio.c) has its own table, with other names and sizes. The two were written apart; this is the glue.
+extern int sdio_start (void);
+extern int sdio_cmd52_read (int func, u32 addr, u8 *value);
+extern int sdio_cmd52_write (int func, u32 addr, u8 value);
+extern int sdio_read_bytes (int func, u32 addr, void *buf, u32 len);
+extern int sdio_write_bytes (int func, u32 addr, const void *buf, u32 len);
+extern int sdio_read_fifo (int func, u32 addr, void *buf, u32 len);
+extern int sdio_write_fifo (int func, u32 addr, const void *buf, u32 len);
+
+static int ad_read (int func, u32 addr, int increment, void *buf, int len) {
+  return increment ? sdio_read_bytes (func, addr, buf, len) : sdio_read_fifo (func, addr, buf, len);
+}
+static int ad_write (int func, u32 addr, int increment, const void *buf, int len) {
+  return increment ? sdio_write_bytes (func, addr, buf, len) : sdio_write_fifo (func, addr, buf, len);
+}
+static const struct wifi_bus sdio_adapter = { "sdio0", sdio_cmd52_read, sdio_cmd52_write, ad_read, ad_write };
+
 extern const char *plat_cmdline (void);                           // dt.c
 
 int wifi_boot (void) {
@@ -1592,8 +1609,12 @@ int wifi_boot (void) {
     const char *w = p;
     while (*p && *p != ' ') p++;
     if (p - w == 9 && equal (w, "wifi=fake", 9)) return bwfm_attach (&fakechip_bus);
+    if (p - w == 9 && equal (w, "wifi=sdio", 9)) {                // the real chip: switched on by the command line, because nothing of this has run on a board yet
+      if (sdio_start ()) return -1;                               // (it says why on the console)
+      return bwfm_attach (&sdio_adapter);
+    }
   }
-  return -1;                                                      // (no real bus yet)
+  return -1;
 }
 @
 
