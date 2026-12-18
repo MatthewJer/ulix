@@ -213,3 +213,10 @@ libc/wificonf.h
 libc/wifisetup.c
 libc/wifid.c
 etc/rc.d/wifid
+libc/gui/lv_conf.h
+libc/gui/guievent.h
+libc/gui/lvport.h
+libc/gui/lvport.c
+libc/gui/icons.h
+libc/gui/icons.list
+libc/lvtest.c

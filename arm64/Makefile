@@ -43,6 +43,16 @@ NANO_SYNTAX = python c sh makefile
 NANO_DISK_FILES = /bin/nano=libc/build/nano.elf /etc/nanorc=etc/nanorc --mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/nano \
                   $(foreach n,$(NANO_SYNTAX),/usr/share/nano/$(n).nanorc=../third_party/nano/syntax/$(n).nanorc)
 endif
+# the GUI toolkit (third_party/lvgl, third_party/bootstrap-icons, third_party/opensans; chapter "The GUI Toolkit" of lit/gui.nw): /musl/lvtest and the fonts and licence texts
+# under /usr/share. make GUI=0 leaves it out; the default is GUI=1 when the submodule lvgl is checked out, GUI=0 when it is not (so a clone without it still builds)
+GUI ?= $(if $(wildcard ../third_party/lvgl/lvgl.h),1,0)
+ifeq ($(GUI),1)
+MUSL_NAMES += lvtest
+GUI_DISK_FILES = --mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/fonts --mkdir=/usr/share/licenses \
+                 /usr/share/fonts/OpenSans-Regular.ttf=../third_party/opensans/OpenSans-Regular.ttf /usr/share/fonts/OpenSans-Bold.ttf=../third_party/opensans/OpenSans-Bold.ttf \
+                 /usr/share/licenses/OpenSans-OFL.txt=../third_party/opensans/OFL.txt /usr/share/licenses/lvgl-LICENCE.txt=../third_party/lvgl/LICENCE.txt \
+                 $(if $(wildcard ../third_party/bootstrap-icons/LICENSE),/usr/share/licenses/bootstrap-icons-LICENSE=../third_party/bootstrap-icons/LICENSE)
+endif
 MUSL_PROGS = $(foreach p,$(MUSL_NAMES),libc/build/$(p).elf) $(ARCHIVE_PROGS) $(NANO_PROGS)
 
 # Disk image: the Minix image of the x86 version plus the AArch64 user programs.
@@ -62,6 +72,7 @@ TLS ?= 1
 SUBMODULES_NEEDED = musl:COPYRIGHT llvm-project:libcxx/include/vector $(if $(filter 1,$(TLS)),bearssl:LICENSE.txt) \
   $(if $(filter 1,$(PYTHON)),cpython:configure zlib:zlib.h libffi:configure.ac sqlite:configure ncurses:configure openssl:Configure bzip2:bzlib.h xz:configure.ac readline:readline.h) \
   $(if $(filter 1,$(NANO)),nano:configure ncurses:configure) \
+  $(if $(filter 1,$(GUI)),lvgl:lvgl.h) \
   $(if $(filter 1,$(ARCHIVE)),libarchive:CMakeLists.txt $(if $(filter 1,$(PYTHON)),,zlib:zlib.h bzip2:bzlib.h xz:configure.ac))
 check-submodules:
 	@missing=""; for e in $(sort $(SUBMODULES_NEEDED)); do d=$${e%%:*}; f=$${e#*:}; \
@@ -71,7 +82,7 @@ check-submodules:
 	  case "$$missing" in *llvm-project*) echo "  llvm-project (C++ library, sparse checkout):  arm64/tools/fetch-llvm.sh"; missing=`echo "$$missing" | sed 's, third_party/llvm-project,,'`;; esac; \
 	  case "$$missing" in *bearssl*) echo "  bearssl (its server does not serve single commits):  git submodule update --init third_party/bearssl"; missing=`echo "$$missing" | sed 's, third_party/bearssl,,'`;; esac; \
 	  test -z "$$missing" || echo "  fetch them with:  git submodule update --init --depth 1$$missing   (from the top of the repository)"; \
-	  echo "  or leave a feature out: make TLS=0 (no BearSSL), make ARCHIVE=0 (no tar/unzip), make PYTHON=0 (no Python)"; \
+	  echo "  or leave a feature out: make TLS=0 (no BearSSL), make ARCHIVE=0 (no tar/unzip), make PYTHON=0 (no Python), make GUI=0 (no LVGL)"; \
 	  exit 1; fi
 all: check-submodules
 .PHONY: check-submodules
@@ -101,7 +112,7 @@ disk.img: etc/rc.d/wifid $(wildcard userland/build/bin/*.elf) $(wildcard firmwar
 	python3 tools/minix_add.py $@ --mkdir=/var --mkdir=/var/run --mkdir=/var/log --chmod=/tmp:1777 --chmod=/var:1777 --chmod=/var/run:1777 --chmod=/var/log:1777 hello64=user/hello.elf cat64=user/cat.elf crash64=user/crash.elf forktest64=user/forktest.elf sigtest64=user/sigtest.elf contest64=user/contest.elf cowtest64=user/cowtest.elf thtest64=user/thtest.elf badptr64=user/badptr.elf swaptest64=user/swaptest.elf screentest64=user/screentest.elf stacktest64=user/stacktest.elf memtest64=user/memtest.elf pipetest64=user/pipetest.elf muslhello64=libc/build/hello.elf \
 		badarch64=bad-arch.elf badwx64=bad-wx.elf \
 		$(WIFI_FW_DISK_FILES) \
-		--mkdir=/musl $(foreach p,$(MUSL_NAMES),/musl/$(p)=libc/build/$(p).elf) $(PYTHON_DISK_FILES) $(PYTHON_LINKS) $(ARCHIVE_DISK_FILES) $(NANO_DISK_FILES) /init=$(USERLAND_BIN)/init.elf /etc/rc.conf=etc/rc.conf /etc/hosts=etc/hosts /etc/resolv.conf=etc/resolv.conf /etc/services=etc/services $(if $(filter --v2,$(ROOT_MKFS_FLAGS)),,--hi-inode=/etc/hi-inode.txt=etc/hosts) --mkdir=/etc/rc.d /etc/rc.d/heartbeat=etc/rc.d/heartbeat /etc/rc.d/echod=etc/rc.d/echod /etc/rc.d/telnetd=etc/rc.d/telnetd /etc/rc.d/mixd=etc/rc.d/mixd /etc/rc.d/wifid=etc/rc.d/wifid \
+		--mkdir=/musl $(foreach p,$(MUSL_NAMES),/musl/$(p)=libc/build/$(p).elf) $(PYTHON_DISK_FILES) $(PYTHON_LINKS) $(ARCHIVE_DISK_FILES) $(NANO_DISK_FILES) $(GUI_DISK_FILES) /init=$(USERLAND_BIN)/init.elf /etc/rc.conf=etc/rc.conf /etc/hosts=etc/hosts /etc/resolv.conf=etc/resolv.conf /etc/services=etc/services $(if $(filter --v2,$(ROOT_MKFS_FLAGS)),,--hi-inode=/etc/hi-inode.txt=etc/hosts) --mkdir=/etc/rc.d /etc/rc.d/heartbeat=etc/rc.d/heartbeat /etc/rc.d/echod=etc/rc.d/echod /etc/rc.d/telnetd=etc/rc.d/telnetd /etc/rc.d/mixd=etc/rc.d/mixd /etc/rc.d/wifid=etc/rc.d/wifid \
 		$(if $(filter 1,$(TLS)),--mkdir=/etc/ssl /etc/ssl/cacert.pem=etc/ssl/cacert.pem --mkdir=/etc/ssh /etc/ssh/ssh_host_ecdsa_key=etc/ssh/ssh_host_ecdsa_key --chmod=/etc/ssh/ssh_host_ecdsa_key:600 /etc/rc.d/sshd=etc/rc.d/sshd) \
 		$$(for f in $(USERLAND_BIN)/*.elf; do n=$$(basename $$f .elf); [ $$n != init ] && echo /bin/$$n=$$f; done)
 
@@ -139,7 +150,7 @@ user/%.elf: FORCE
 
 # the programs linked with musl (libc/Makefile builds musl first, from the unmodified submodule third_party/musl)
 libc/build/%.elf: FORCE
-	$(MAKE) -C libc PYTHON=$(PYTHON) ARCHIVE=$(ARCHIVE) NANO=$(NANO)
+	$(MAKE) -C libc PYTHON=$(PYTHON) ARCHIVE=$(ARCHIVE) NANO=$(NANO) GUI=$(GUI)
 
 # the book of the ARM64 part (lit/build/ulix-arm64.pdf)
 book:
@@ -488,6 +499,11 @@ scp-test: ulix-shell.bin $(DISK)
 # tar and unzip (libarchive): packs, lists and unpacks tar, tar.gz and zip files in a login session
 archive-test: ulix-shell.bin $(DISK)
 	python3 tools/archive_test.py ulix-shell.bin $(DISK)
+
+# the GUI toolkit (chapter "The GUI Toolkit"): LVGL, the port layer, the font and the icons draw a small screen into memory and the pixels are checked (no window server needed)
+lvgl-test: ulix-shell.bin $(DISK)
+	python3 tools/lvgl_test.py ulix-shell.bin $(DISK)
+.PHONY: lvgl-test
 
 # the text editor nano (chapter "nano"): typing, editing, colours, saving in a login session and through telnet
 nano-test: ulix-shell.bin $(DISK)

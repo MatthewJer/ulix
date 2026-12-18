@@ -26,6 +26,16 @@ ifeq ($(NANO),1)
 PROGS += nano
 endif
 
+# The GUI toolkit (LVGL v9.6.1, third_party/lvgl, and Bootstrap Icons, third_party/bootstrap-icons; chapter "The GUI Toolkit" of lit/gui.nw): liblvgl.a, the icon
+# bitmaps made at build time, and the test program /musl/lvtest. make GUI=0 leaves it all out (and then the submodules need not be there); the default is
+# GUI=1 when the submodule lvgl is checked out and GUI=0 when it is not.
+LVGL = $(abspath ../../third_party/lvgl)
+BOOTSTRAP_ICONS = $(abspath ../../third_party/bootstrap-icons)
+GUI ?= $(if $(wildcard $(LVGL)/lvgl.h),1,0)
+ifeq ($(GUI),1)
+PROGS += lvtest
+endif
+
 # CPython (third_party/cpython, issue #59): make PYTHON=1 also builds build/python.elf. It is configured out of the tree for
 # --host=aarch64-linux-musl with the compiler wrapper musl-cc, which links with the script musl.ld like every program here
 # (the build of CPython needs a CPython of the same version on the host).
@@ -233,6 +243,50 @@ $(B)/python.elf: $(B)/python/Makefile $(B)/dl/dlshim.o $(B)/dl/semshim.o FORCE .
 	$(PYLINK) >> $(B)/python/make.log 2>&1
 	$(CROSS)strip -o $@ $(B)/python/python.exe
 	python3 ../tools/mark_musl.py $@
+
+# --- LVGL (unmodified submodule, built out of tree, file by file; chapter "The GUI Toolkit") ---
+# Only the directories of the core, the software renderer, the widgets of lv_conf.h and tiny_ttf are compiled: not src/libs (decoders with other licences), not src/drivers,
+# demos, examples, tests. A file whose feature lv_conf.h switches off compiles to nothing.
+LV_DIRS = core display draw draw/sw draw/sw/blend draw/convert font/fmt_txt font/tiny_ttf indev layouts layouts/flex layouts/grid misc misc/cache misc/cache/class \
+          misc/cache/instance stdlib stdlib/clib themes themes/default tick logging
+LV_WIDGETS = bar button buttonmatrix checkbox dropdown image label line menu slider switch textarea
+LV_SRC = $(LVGL)/src/lv_init.c $(LVGL)/src/fs/lv_fs.c $(LVGL)/src/osal/lv_os.c $(LVGL)/src/font/lv_font.c $(LVGL)/src/font/lv_font_unscii_8.c $(LVGL)/src/image/lv_bin_decoder.c $(LVGL)/src/image/lv_image_decoder.c \
+         $(foreach d,$(LV_DIRS),$(wildcard $(LVGL)/src/$(d)/*.c)) $(foreach w,$(LV_WIDGETS),$(wildcard $(LVGL)/src/widgets/$(w)/*.c))
+LV_OBJS = $(patsubst $(LVGL)/%.c,$(B)/lvgl/%.o,$(LV_SRC))
+GUI_INC = -DLV_CONF_INCLUDE_SIMPLE -I$(LVGL) -I$(abspath gui)
+GUI_CFLAGS = -O2 -g0 -fno-pic -mno-outline-atomics -std=gnu11 $(GUI_INC) -nostdinc -isystem $(SYSROOT)/include -isystem $(shell $(CC) -print-file-name=include)
+
+$(B)/lvgl/%.o: $(LVGL)/%.c gui/lv_conf.h $(SYSROOT)/lib/libc.a
+	mkdir -p $(@D)
+	$(CC) $(GUI_CFLAGS) -w -c -o $@ $<
+$(SYSROOT)/lib/liblvgl.a: $(LV_OBJS)
+	$(RM) $@
+	$(CROSS)ar rcs $@ $(LV_OBJS)
+
+# the icons: bitmaps from the icon font (tools/mkicons.py; without Pillow on the host it falls back to six built-in shapes and says so)
+$(B)/gui/icons.c: ../tools/mkicons.py gui/icons.list $(wildcard $(BOOTSTRAP_ICONS)/font/fonts/bootstrap-icons.woff)
+	mkdir -p $(B)/gui
+	python3 ../tools/mkicons.py --font $(BOOTSTRAP_ICONS)/font/fonts/bootstrap-icons.woff --names $(BOOTSTRAP_ICONS)/font/bootstrap-icons.json --list gui/icons.list --out $@
+$(B)/gui/icons.o: $(B)/gui/icons.c gui/icons.h gui/lv_conf.h
+	$(CC) $(GUI_CFLAGS) -w -c -o $@ $<
+$(B)/gui/lvport.o: gui/lvport.c gui/lvport.h gui/guievent.h gui/icons.h gui/lv_conf.h $(SYSROOT)/lib/libc.a
+	mkdir -p $(B)/gui
+	$(CC) $(GUI_CFLAGS) -Wall -c -o $@ $<
+$(B)/lvtest.o: lvtest.c gui/lvport.h gui/guievent.h gui/icons.h gui/lv_conf.h $(SYSROOT)/lib/libc.a
+	mkdir -p $(B)
+	$(CC) $(GUI_CFLAGS) -Wall -c -o $@ $<
+$(B)/lvtest.elf: $(B)/lvtest.o $(B)/gui/lvport.o $(B)/gui/icons.o $(SYSROOT)/lib/liblvgl.a musl.ld ../tools/mark_musl.py
+	$(CC) -static -nostdlib -nostartfiles -mno-outline-atomics -z max-page-size=4096 -z noexecstack -T musl.ld -o $@ \
+	  $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(B)/lvtest.o $(B)/gui/lvport.o $(B)/gui/icons.o $(SYSROOT)/lib/liblvgl.a $(SYSROOT)/lib/libc.a -lgcc $(SYSROOT)/lib/crtn.o
+	python3 ../tools/mark_musl.py $@
+
+# the same test on the host (the library does not depend on the system): make gui-host writes build/host/lvtest.ppm, a picture to look at
+gui-host: $(B)/gui/icons.c
+	@mkdir -p $(B)/host
+	@echo cc -O1 lvtest.c gui/lvport.c and the sources of LVGL '(host)'
+	@cc -O1 -w $(GUI_INC) -I$(B)/gui -o $(B)/host/lvtest lvtest.c gui/lvport.c $(B)/gui/icons.c $(LV_SRC) -lm
+	$(B)/host/lvtest $(abspath ../../third_party/opensans) $(B)/host/lvtest.ppm
+.PHONY: gui-host
 
 FORCE:
 
