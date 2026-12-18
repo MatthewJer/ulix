@@ -54,6 +54,16 @@ See `LICENCE-CHECK-musl.md`.
 | what we add | `arm64/userland/https.c`, `arm64/userland/tls/` (glue, `string.h`) and `arm64/sshcrypto.c` (chapters `lit/tls.nw`, `lit/tlsuser.nw`, `lit/ssh.nw`); no configuration, no patches |
 | what it costs | 2.3 MByte of source; linked into `https`: 110 KByte of code, 192 KByte of static data (128 KByte of it for the certificate authorities); client context 3.7 KByte, record buffer 16.7 KByte; no `malloc`; needs only `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`; TLS 1.2 at most |
 
+### lvgl, bootstrap-icons, opensans (the GUI toolkit, issues #84 and #88)
+
+| field | content |
+|---|---|
+| upstream, tag | LVGL <https://github.com/lvgl/lvgl> `v9.6.1` (commit a57f5f6), Bootstrap Icons <https://github.com/twbs/icons> `v1.13.2` (commit afbfcbc); both shallow submodules: `git submodule update --init --depth 1 third_party/lvgl third_party/bootstrap-icons` |
+| licence | LVGL MIT (`third_party/lvgl/LICENCE.txt`), Bootstrap Icons MIT (`LICENSE`, `package.json`), Open Sans SIL OFL 1.1 (`third_party/opensans/OFL.txt`), checked 2026-12-18; see `LICENCE-CHECK-lvgl-icons.md` |
+| why compatible with GPLv3 | permissive (MIT) or a font licence that allows bundling (OFL); the notices stay with the files and are copied to `/usr/share/licenses` on the disk |
+| what we add | `arm64/libc/gui/` (`lv_conf.h`, `lvport.c/h`, `guievent.h`, `icons.h`, `icons.list`), `arm64/libc/lvtest.c`, `arm64/tools/mkicons.py`, `arm64/tools/lvgl_test.py`, rules in `arm64/libc/Makefile`; the chapter "The GUI Toolkit" in `lit/gui.nw`; no patches |
+| what it costs | LVGL compiles to 1.0 MByte of `liblvgl.a` (the 117 icons at four sizes are another 0.5 MByte); `lvtest.elf` is 1.2 MByte with symbols, 0.97 MByte of code and data; build: 13 s on one core, 2.3 s with `make -j8` (15 cores); needs `malloc`, `memcpy`, `snprintf`, `clock_gettime` from musl; Pillow on the host for the icons (without it: six built-in shapes); `make GUI=0` leaves it out (default: on when `third_party/lvgl` is checked out) |
+
 ### nano (the release tarball in `third_party/nano`, not a submodule)
 
 See `LICENCE-CHECK-nano.md`: GNU nano 8.7.1, GPL-3.0-or-later, unmodified; it needs only ncurses. `make NANO=0` leaves it out.
