@@ -69,3 +69,477 @@ static const struct wifi_ops *driver;
 void wifi_register (const struct wifi_ops *ops) { driver = ops; }
 const struct wifi_ops *wifi_driver (void) { return driver; }
 @
+
+\section{The SDIO bus (see \texttt{sdio.c}, \texttt{sdiocalc.h} and \texttt{wifibus.h}; issue \#80)}
+\label{src:sdio.c}
+
+\paragraph{Status.} \emph{This code has never run on a board.} Qemu has no SDIO card, so only the pure parts are tested (the encoding of the commands and responses, the split of a transfer,
+the walk through the card's information tuples; \texttt{make sdio-test}) and the check that the SD card, which shares the register code, still works. Every number that only the board can confirm is marked \emph{(unchecked)}.
+The first board run is a checklist, section~82 of \texttt{ARM64-PORT.md}.
+
+\subsection*{What SDIO is}
+
+SDIO is the SD card bus used for things that are not memory: a card slot that holds a Wi-Fi card or, as here, a chip that is soldered on and uses the same wires. The wires are a clock, a command line and four data lines.
+The host (our controller) sends \emph{commands} on the command line and the chip answers with a \emph{response}; data moves on the four data lines. What a chip offers is split into \emph{functions}, numbered from 0:
+function~0 is the card itself (a small register file, the CCCR, plus the table of contents of the card, the CIS), function~1 and following are the real jobs. On the CYW43455 function~1 is the \emph{backplane} (a window into the chip's own memory and registers; the firmware is written through it) and function~2 is the \emph{frame channel}, through which the Wi-Fi frames travel (the next sections).
+
+Four commands are enough:
+
+\begin{itemize}
+\item \textbf{CMD5} (\texttt{IO\_SEND\_OP\_COND}) asks the chip which voltages it accepts and how many functions it has (answer R4), and tells it which voltage we supply. A chip that is not an SDIO card does not answer.
+\item \textbf{CMD3} gives the card a short address (the RCA) and \textbf{CMD7} selects it. Both are the same as for a memory card.
+\item \textbf{CMD52} (\texttt{IO\_RW\_DIRECT}) reads or writes \emph{one byte} of one function. The argument says the direction, the function, and a 17 bit register address; the answer (R5) holds the byte and some error flags.
+\item \textbf{CMD53} (\texttt{IO\_RW\_EXTENDED}) moves \emph{many bytes}. In \emph{byte mode} the count is up to 512 bytes; in \emph{block mode} it is a number of blocks of the size that was set for the function. A flag says whether the register address counts up with every byte (a memory-like window, the backplane) or stays (a FIFO: the frame channel of function~2).
+\end{itemize}
+
+The register file of function 0 (the CCCR) is addressed with CMD52 like everything else: address 0x02 enables functions, 0x03 says which are ready, 0x07 chooses the bus width, 0x10 and 0x11 hold the block size of function 0, and 0x13 switches to high speed.
+The registers of function $n$ ($n\ge1$) that function~0 manages are the \emph{function basic registers}, 0x100 $n$ + 0: function~1 has them at 0x100, function~2 at 0x200. The block size of function $n$ is at their offsets 0x10 and 0x11. (The numbers are those of the SDIO specification;
+OpenBSD's \texttt{sdmmc\_io.c} and \texttt{sdmmcreg.h} use the same names. Nothing is copied from it.)
+
+\subsection{The pure part: \texttt{sdiocalc.h}}
+
+Everything that is arithmetic is written as small functions in a header that the host test (\texttt{tools/sdio\_test.c}) includes as well. [[sdio_cmd52_arg]] and [[sdio_cmd53_arg]] build the 32 bit argument; the bits are:
+
+\begin{center}\begin{tabular}{l|l|l}
+bits & CMD52 & CMD53\\\hline
+31 & 1: write & 1: write\\
+30..28 & function & function\\
+27 & RAW: read back after a write (not used) & 1: block mode\\
+26 & --- & 1: the address counts up\\
+25..9 & register address & start address\\
+8..0 & (bit 7..0) the byte to write & number of bytes or blocks (0 means 512)\\
+\end{tabular}\end{center}
+
+The answer R5 of a CMD52 and a CMD53 has the data byte in bits 7..0 and eight flags in bits 15..8 (the controller delivers the 32 bits from bit 8 up of the 48 bit response): the checksum was wrong (bit 15), the command was illegal (14), a general error (11), the function number was wrong (9), the address was out of range (8). If one of them is set the command failed.
+R4, the answer to CMD5, has the ``ready'' flag in bit 31, the number of functions in 30..28, a flag for ``this card also has a memory part'' in 27, and the supported voltages in bits 23..0.
+
+A transfer is cut into pieces that one CMD53 can do: whole blocks if the function has a block size and at least one block is left (at most 511 blocks at a time), otherwise up to 512 bytes. [[sdio_chunk]] chooses.
+
+The table of contents of the card (CIS) is a list of tuples, each a code byte, a length byte and that many bytes of data, ended by the code 0xff; it starts at the address in the CCCR (0x09 to 0x0b). The tuple 0x20 holds the manufacturer and card number; it is what tells a board test that the chip is the one we
+expect (Broadcom has 0x02d0). [[sdio_cis_manfid]] looks for it with a function that reads one byte, so the host test can play a CIS from an array.
+
+<<sdiocalc.h>>=
+#ifndef SDIOCALC_H
+#define SDIOCALC_H
+
+#define SDIO_CCCR_REV      0x00      // CCCR and SDIO revision
+#define SDIO_CCCR_IOEN     0x02      // bit n: function n is enabled
+#define SDIO_CCCR_IORDY    0x03      // bit n: function n is ready
+#define SDIO_CCCR_IEN      0x04      // bit 0: interrupts on, bit n: function n may interrupt
+#define SDIO_CCCR_ABORT    0x06      // bit 3: reset the whole card
+#define SDIO_CCCR_BUSCTL   0x07      // bits 1..0: bus width (2 = four lines)
+#define SDIO_CCCR_CAPS     0x08
+#define SDIO_CCCR_CIS      0x09      // three bytes: where the CIS of function 0 is
+#define SDIO_CCCR_BLKSIZE  0x10      // two bytes: the block size of function 0
+#define SDIO_CCCR_SPEED    0x13      // bit 0: the card can do high speed, bit 1: switch it on
+#define SDIO_FBR(func, reg) ((u32)(func) * 0x100 + (reg))     // function basic registers: 0x10, 0x11: block size of the function
+#define SDIO_FBR_BLKSIZE   0x10
+
+#define SDIO_R5_ERRORS     0xcb00    // the flag bits that say "failed" in the R5 answer
+
+static inline u32 sdio_cmd52_arg (int write, int func, u32 addr, u8 data) {
+  return (write ? 0x80000000u : 0) | ((u32)func @<< 28) | ((addr & 0x1ffff) @<< 9) | data;
+}
+
+static inline u32 sdio_cmd53_arg (int write, int func, int block, int incr, u32 addr, u32 count) {
+  return (write ? 0x80000000u : 0) | ((u32)func @<< 28) | (block ? 1u @<< 27 : 0) | (incr ? 1u @<< 26 : 0) |
+         ((addr & 0x1ffff) @<< 9) | (count & 0x1ff);
+}
+
+static inline int sdio_r5_ok (u32 r)   { return (r & SDIO_R5_ERRORS) == 0; }
+static inline u8  sdio_r5_data (u32 r) { return r & 0xff; }
+
+static inline int sdio_r4_ready (u32 r)     { return (r >> 31) & 1; }
+static inline int sdio_r4_functions (u32 r) { return (r >> 28) & 7; }
+static inline int sdio_r4_memory (u32 r)    { return (r >> 27) & 1; }
+static inline u32 sdio_r4_ocr (u32 r)       { return r & 0xffffff; }
+
+#define SDIO_OCR_3V3       0x00300000u   // the 3.2 to 3.4 V windows: the Wi-Fi chip of the Pi 4B has 3.3 V I/O, nothing else is offered
+
+// Cut the next piece off a transfer of len bytes. block != 0: 'count' blocks of blksz bytes, else 'count' bytes (1..512). Returns the bytes the piece covers.
+static inline u32 sdio_chunk (u32 len, u32 blksz, int *block, u32 *count) {
+  if (blksz && len >= blksz) {
+    u32 n = len / blksz;
+    if (n > 511) n = 511;
+    *block = 1;  *count = n;  return n * blksz;
+  }
+  *block = 0;  *count = len > 512 ? 512 : len;  return *count;
+}
+
+// Look through the tuples of the CIS for the manufacturer tuple (0x20). rd reads one byte at an address of the CIS area. 0: found.
+static inline int sdio_cis_manfid (int (*rd) (void *ctx, u32 addr, u8 *v), void *ctx, u32 cis, u32 *vendor, u32 *device) {
+  for (int n = 0; n < 32; n++) {                              // (a damaged table must not keep us here)
+    u8 code, link, b[4];
+    if (rd (ctx, cis, &code) != 0 || code == 0xff) return -1;
+    if (code == 0) { cis++; continue; }                       // 0: a tuple of no length (padding)
+    if (rd (ctx, cis + 1, &link) != 0 || link == 0xff) return -1;
+    if (code == 0x20 && link >= 4) {
+      for (int i = 0; i < 4; i++) if (rd (ctx, cis + 2 + i, &b[i]) != 0) return -1;
+      *vendor = b[0] | (b[1] @<< 8);  *device = b[2] | (b[3] @<< 8);
+      return 0;
+    }
+    cis += 2 + link;
+  }
+  return -1;
+}
+#endif
+
+@
+\subsection{The interface for the layers above: \texttt{wifibus.h}}
+
+The code that talks to the chip (the backplane window, the firmware download, the frames of the next sections) does not want to know that SDIO exists; it asks for ``read these bytes of function 1 at this address''.
+These calls are the whole interface, as a table of functions, so that a test can put a fake chip underneath, as the chapter introduction promised.
+Reading and writing one register of the chip's own memory is the job of the layer above; here are only bytes.
+
+\begin{itemize}
+\item [[read8]], [[write8]]: one byte of a function register (CMD52).
+\item [[read_bytes]], [[write_bytes]]: [[len]] bytes whose address counts up (the backplane window of function 1).
+\item [[read_fifo]], [[write_fifo]]: [[len]] bytes at one address (the frame channel of function 2).
+\item [[enable]]: switch a function on and wait until it says ``ready''; [[set_block_size]]: the size of the blocks of one function (before the first block transfer); until then everything goes in byte mode.
+\item [[irq_pending]]: 1 if the chip pulls the interrupt line (data line 1) low. The caller polls it; to make the chip pull it, set the bit of the function and bit~0 in the CCCR register 4 with [[write8]].
+\end{itemize}
+
+All of them return 0, or $-1$ if the chip did not answer or said ``error''. A length that is not a multiple of 4 works, but is slower.
+
+<<wifibus.h>>=
+#ifndef WIFIBUS_H
+#define WIFIBUS_H
+#include "ulix.h"
+
+struct wifi_bus {
+  const char *name;                                                     // "sdio"
+  int (*read8)  (int func, u32 addr, u8 *value);
+  int (*write8) (int func, u32 addr, u8 value);
+  int (*read_bytes)  (int func, u32 addr, void *buf, u32 len);          // the address counts up
+  int (*write_bytes) (int func, u32 addr, const void *buf, u32 len);
+  int (*read_fifo)   (int func, u32 addr, void *buf, u32 len);          // the address stays
+  int (*write_fifo)  (int func, u32 addr, const void *buf, u32 len);
+  int (*enable) (int func);
+  int (*set_block_size) (int func, int size);
+  int (*irq_pending) (void);
+};
+
+extern const struct wifi_bus sdio_bus;
+int  sdio_start (void);                    // power the chip up and start the card: 0 = it is there and selected (and again, if done)
+void sdio_boot_probe (void);               // sdio_start () if the command line says sdio=probe
+int  sdio_set_clock (u32 hz);              // 400 kHz .. 25 MHz (default speed), up to 50 MHz if the card does high speed
+
+int sdio_cmd52_read  (int func, u32 addr, u8 *value);
+int sdio_cmd52_write (int func, u32 addr, u8 value);
+int sdio_read_bytes  (int func, u32 addr, void *buf, u32 len);
+int sdio_write_bytes (int func, u32 addr, const void *buf, u32 len);
+int sdio_read_fifo   (int func, u32 addr, void *buf, u32 len);
+int sdio_write_fifo  (int func, u32 addr, const void *buf, u32 len);
+int sdio_enable_function (int func);
+int sdio_set_block_size (int func, int size);
+int sdio_irq_pending (void);
+#endif
+
+@
+\subsection{Power and pins}
+
+Before the chip can answer, three things must be true. They are board facts, read from the device tree sources of the Raspberry Pi 4B, and none of them is confirmed on a board \emph{(unchecked)}.
+
+\begin{itemize}
+\item \textbf{The pins.} GPIO 34 to 39 carry the SDIO clock, command and the four data lines, in the pin function ``ALT3''. A GPIO function is chosen in the pin function select registers; ten pins to a register, three bits each; GPFSEL3 (offset 0x0c of the GPIO block at 0xfe200000) holds pins 30 to 39, and the value for ALT3 is 7. The clock pin gets no pull resistor, the other five a pull-up (the 2711 has two bits per pin in the pull registers, starting at 0xe4; pins 32 to 47 are in the third, 0xec; 1 means pull-up). The firmware may have set them already; we do it anyway and print the register afterwards.
+\item \textbf{Power: the line WL\_ON.} The chip is switched on by a line of a small port expander on the board that only the VideoCore (the GPU) can reach. We ask the VideoCore, through the mailbox that the frame buffer driver uses (\texttt{mbox\_property}): the tag \texttt{0x00038043} (set GPIO configuration) makes the line an output, \texttt{0x00038041} (set GPIO state) sets it. The expander's lines are numbered from 128, and WL\_ON is its line 1 (BT\_ON is 0): 129. The sequence is the one of the Linux ``mmc-pwrseq-simple'' binding that the board's device tree uses: the line low for 150~ms (the chip is in reset), high, then 250~ms for the chip to start.
+\item \textbf{The clock of the controller.} The Arasan controller has no capability register that names its base clock. The VideoCore says it (mailbox tag \texttt{0x00030002}, clock 1 = EMMC); the divider of [[sdhci_set_clock]] is computed from it. If the answer is 0 the driver guesses 50~MHz and says so.
+\end{itemize}
+
+<<sdio.c>>=
+#include "ulix.h"
+#include "plat.h"
+#include "delay.h"
+#include "fb.h"
+#include "sdhci.h"
+#include "sdiocalc.h"
+#include "wifibus.h"
+
+#define PERI        0xFE000000UL
+#define GPIO(off)   (*(volatile u32 *)(KERNEL_VA + PERI + 0x200000 + (off)))
+#define GPFSEL3     0x0c              // function select of pins 30 to 39
+#define GPPULL2     0xec              // pull up/down of pins 32 to 47 (BCM2711)
+#define WL_ON       129               // line 1 of the expansion GPIO (numbers from 128): the power of the Wi-Fi chip
+
+static struct sdhci h;                // the Arasan controller of the chip
+static u32  rca;                      // the address of the card
+static int  started;                  // 0: not tried, 1: the card is selected, -1: failed
+static u32  blksz[8];                 // block sizes by function (0: byte mode only)
+
+static void delay_ms (int ms) { while (ms-- > 0) delay_us (1000); }
+
+static int vc_ready (void) { return plat.mbox == PERI + 0x00b880; }      // the BCM2711 mailbox: only then are the addresses above right
+
+// one mailbox message: a tag with n values; the values are returned in place
+static u32 msg[16] __attribute__ ((aligned (16)));
+static int vc_tag (u32 tag, int n, const u32 *in, u32 *out) {
+  msg[0] = (6 + n) * 4;  msg[1] = 0;  msg[2] = tag;  msg[3] = 4 * n;  msg[4] = 0;
+  for (int i = 0; i < n; i++) msg[5 + i] = in[i];
+  msg[5 + n] = 0;
+  if (mbox_property (msg) != 0) return -1;
+  for (int i = 0; i < n; i++) out[i] = msg[5 + i];
+  return 0;
+}
+
+// switch a line of the expansion GPIO: configure as output, then set. In the answer the first value 0 means "done" (the fact is from Linux's driver, unchecked).
+static int expgpio (int line, int on) {
+  u32 cfg[6] = { line, 1, 1, 0, 0, on }, out[6], set[2] = { line, on };
+  if (vc_tag (0x00038043, 6, cfg, out) != 0 || out[0] != 0) return -1;
+  if (vc_tag (0x00038041, 2, set, out) != 0 || out[0] != 0) return -1;
+  return 0;
+}
+
+static void pins (void) {
+  u32 f = GPIO (GPFSEL3), p = GPIO (GPPULL2);
+  for (int pin = 34; pin <= 39; pin++) {
+    int fs = (pin - 30) * 3, ps = (pin - 32) * 2;
+    f = (f & ~(7u @<< fs)) | (7u @<< fs);                       // ALT3
+    p = (p & ~(3u @<< ps)) | ((pin == 34 ? 0u : 1u) @<< ps);    // clock: none, others: pull up
+  }
+  GPIO (GPFSEL3) = f;  GPIO (GPPULL2) = p;
+  printf ("wifi: SDIO: pins 34..39: GPFSEL3 0x%x (ALT3 is 7 in each field), pull register 0x%x\n", GPIO (GPFSEL3), GPIO (GPPULL2));
+}
+
+static void power_up (void) {
+  int a = expgpio (WL_ON, 0);
+  delay_ms (150);
+  int b = expgpio (WL_ON, 1);
+  delay_ms (250);
+  printf ("wifi: SDIO: WL_ON (expansion GPIO %d) low, high: mailbox answers %d, %d (0 = ok)\n", WL_ON, a, b);
+}
+
+@
+\subsection{Commands}
+
+R5 answers (CMD52, CMD53) are asked with the checks of CRC and index; the answer of CMD5 (R4) has neither a valid checksum nor an index, so it is asked without them.
+
+<<sdio.c>>=
+#define CMD_GO_IDLE        0
+#define CMD_SEND_RCA       3
+#define CMD_IO_OP_COND     5
+#define CMD_SELECT         7
+#define CMD_IF_COND        8
+#define CMD_IO_RW_DIRECT   52
+#define CMD_IO_RW_EXT      53
+#define R5   (CMD_R1 | CMD_CRC_CHECK | CMD_INDEX_CHECK)
+
+int sdio_cmd52_read (int func, u32 addr, u8 *value) {
+  u32 r[4];
+  if (!h.base || sdhci_command (&h, CMD_IO_RW_DIRECT, sdio_cmd52_arg (0, func, addr, 0), R5, 0, r) != 0 || !sdio_r5_ok (r[0])) return -1;
+  *value = sdio_r5_data (r[0]);
+  return 0;
+}
+
+int sdio_cmd52_write (int func, u32 addr, u8 value) {
+  u32 r[4];
+  if (!h.base || sdhci_command (&h, CMD_IO_RW_DIRECT, sdio_cmd52_arg (1, func, addr, value), R5, 0, r) != 0 || !sdio_r5_ok (r[0])) return -1;
+  return 0;
+}
+
+@
+\subsection{Moving data with CMD53}
+
+After the command the controller says ``buffer ready'' once per block, and the CPU moves the block through the data port, a 32 bit word at a time (polled PIO, like [[sdcard.c]]). The last word of a block whose size is not a multiple of 4 is partly empty: the bytes are
+assembled and taken apart one at a time, so that the buffer need not be aligned.
+
+<<sdio.c>>=
+static int data_phase (int write, u8 *buf, u32 size, u32 blocks) {
+  u32 ready = write ? INT_WRITE_READY : INT_READ_READY;
+  for (u32 b = 0; b < blocks; b++) {
+    for (int i = 0; ; i++) {
+      u32 st = sdhci_rd32 (&h, R_INT_STATUS);
+      if (st & INT_ERROR) goto failed;
+      if (st & ready) break;
+      if (i > 200000) goto failed;                         // about two seconds
+      if (i > 100) delay_us (10);
+    }
+    sdhci_wr32 (&h, R_INT_STATUS, ready);
+    for (u32 i = 0; i < size; i += 4) {
+      if (write) {
+        u32 w = 0;
+        for (u32 j = 0; j < 4 && i + j < size; j++) w |= (u32)buf[i + j] @<< (8 * j);
+        sdhci_wr32 (&h, R_DATA, w);
+      } else {
+        u32 w = sdhci_rd32 (&h, R_DATA);
+        for (u32 j = 0; j < 4 && i + j < size; j++) buf[i + j] = w >> (8 * j);
+      }
+    }
+    buf += size;
+  }
+  if (sdhci_wait (&h, R_INT_STATUS, 4, INT_XFER_DONE, INT_XFER_DONE, 1000) != 0) goto failed;
+  sdhci_wr32 (&h, R_INT_STATUS, INT_XFER_DONE);
+  return 0;
+failed:
+  sdhci_reset (&h, RESET_CMD | RESET_DAT);
+  return -1;
+}
+
+static int cmd53 (int write, int func, u32 addr, u8 *buf, u32 len, int incr) {
+  if (!h.base || func < 0 || func > 7) return -1;
+  while (len > 0) {
+    int block;  u32 count, r[4];
+    u32 bytes = sdio_chunk (len, blksz[func], &block, &count);
+    u32 size = block ? blksz[func] : bytes;                 // the controller's block: a real block, or all the bytes at once
+    sdhci_wr16 (&h, R_BLKSIZE, size);
+    sdhci_wr16 (&h, R_BLKCNT, block ? count : 1);
+    u32 mode = (write ? 0 : TRN_READ) | (block ? TRN_BLKCNT_EN | TRN_MULTI : 0);
+    if (sdhci_command (&h, CMD_IO_RW_EXT, sdio_cmd53_arg (write, func, block, incr, addr, count), R5 | CMD_DATA, mode, r) != 0) return -1;
+    if (!sdio_r5_ok (r[0])) { sdhci_reset (&h, RESET_CMD | RESET_DAT); return -1; }
+    if (data_phase (write, buf, size, block ? count : 1) != 0) return -1;
+    buf += bytes;  len -= bytes;
+    if (incr) addr += bytes;
+  }
+  return 0;
+}
+
+int sdio_read_bytes  (int func, u32 addr, void *buf, u32 len)       { return cmd53 (0, func, addr, buf, len, 1); }
+int sdio_write_bytes (int func, u32 addr, const void *buf, u32 len) { return cmd53 (1, func, addr, (u8 *)buf, len, 1); }
+int sdio_read_fifo   (int func, u32 addr, void *buf, u32 len)       { return cmd53 (0, func, addr, buf, len, 0); }
+int sdio_write_fifo  (int func, u32 addr, const void *buf, u32 len) { return cmd53 (1, func, addr, (u8 *)buf, len, 0); }
+
+@
+\subsection{Functions, block size, interrupt}
+
+<<sdio.c>>=
+int sdio_enable_function (int func) {
+  u8 v;
+  if (func < 1 || func > 7 || sdio_cmd52_read (0, SDIO_CCCR_IOEN, &v) != 0) return -1;
+  if (sdio_cmd52_write (0, SDIO_CCCR_IOEN, v | (1 @<< func)) != 0) return -1;
+  for (int i = 0; i < 1000; i++) {                          // the chip needs a moment (a second at most)
+    if (sdio_cmd52_read (0, SDIO_CCCR_IORDY, &v) == 0 && (v & (1 @<< func))) return 0;
+    delay_us (1000);
+  }
+  return -1;
+}
+
+int sdio_set_block_size (int func, int size) {
+  u32 reg = func == 0 ? SDIO_CCCR_BLKSIZE : SDIO_FBR (func, SDIO_FBR_BLKSIZE);
+  if (func < 0 || func > 7 || size < 1 || size > 2048) return -1;
+  if (sdio_cmd52_write (0, reg, size & 0xff) != 0 || sdio_cmd52_write (0, reg + 1, size >> 8) != 0) return -1;
+  blksz[func] = size;
+  return 0;
+}
+
+int sdio_irq_pending (void) { return h.base && (sdhci_rd32 (&h, R_INT_STATUS) & INT_CARD) != 0; }
+
+const struct wifi_bus sdio_bus = {
+  "sdio", sdio_cmd52_read, sdio_cmd52_write, sdio_read_bytes, sdio_write_bytes, sdio_read_fifo, sdio_write_fifo,
+  sdio_enable_function, sdio_set_block_size, sdio_irq_pending
+};
+
+@
+\subsection{Speed}
+
+Cards start at 400~kHz. After the bus is set up the clock goes to 25~MHz, the speed that every SD bus has. 50~MHz needs the card to say that it can do ``high speed'' (CCCR register 0x13, bit 0) and to be told to do it (bit 1), and the controller to know (the bit in the host control register).
+The first board run stays at 25~MHz; trying 50~MHz is a later step of the checklist.
+
+<<sdio.c>>=
+int sdio_set_clock (u32 hz) {
+  u8 v;
+  if (hz > 25000000) {
+    if (sdio_cmd52_read (0, SDIO_CCCR_SPEED, &v) != 0 || !(v & 1)) { printf ("wifi: SDIO: the card does not do high speed\n"); hz = 25000000; }
+    else { sdio_cmd52_write (0, SDIO_CCCR_SPEED, v | 2);  sdhci_wr8 (&h, R_HOSTCTL, sdhci_rd8 (&h, R_HOSTCTL) | HOSTCTL_HISPEED); }
+  } else {
+    sdhci_wr8 (&h, R_HOSTCTL, sdhci_rd8 (&h, R_HOSTCTL) & ~HOSTCTL_HISPEED);
+  }
+  int rc = sdhci_set_clock (&h, hz);
+  if (rc == 0) printf ("wifi: SDIO: SDCLK %u Hz\n", h.sdclk_hz);
+  return rc;
+}
+
+@
+\subsection{Starting the card}
+
+The order is that of every SDIO host (Linux and the BSDs): reset the card (CMD0), the interface condition (CMD8; an SDIO-only chip may ignore it), then CMD5 until the chip says ``ready'', CMD3 and CMD7. Then come the settings in the CCCR: four data lines, the speed.
+
+The log lines go to \texttt{/dev/kmsg}. They are what the first board run needs: the answer to CMD5 and the manufacturer from the CIS tell at once whether the chip is there.
+
+<<sdio.c>>=
+static int cis_byte (void *ctx, u32 addr, u8 *v) { (void) ctx; return sdio_cmd52_read (0, addr, v); }
+
+static int card_start (void) {
+  u32 r[4];
+  sdhci_command (&h, CMD_GO_IDLE, 0, CMD_NO_RESPONSE, 0, 0);
+  sdhci_command (&h, CMD_IF_COND, 0x1aa, R5, 0, r);                              // (the answer is not needed)
+  if (sdhci_command (&h, CMD_IO_OP_COND, 0, CMD_R1, 0, r) != 0) {
+    printf ("wifi: SDIO: no answer to CMD5: no chip (WL_ON, pins and the clock of the controller are the things to check)\n");
+    return -1;
+  }
+  int nfunc = sdio_r4_functions (r[0]);
+  printf ("wifi: SDIO: CMD5 OCR 0x%x, %d function(s), memory part %d\n", sdio_r4_ocr (r[0]), nfunc, sdio_r4_memory (r[0]));
+  u32 window = sdio_r4_ocr (r[0]) & SDIO_OCR_3V3;
+  if (!window) { printf ("wifi: SDIO: the chip does not take 3.3 V\n"); return -1; }
+  for (int i = 0; ; i++) {                                                       // we tell it the voltage, it starts up and says "ready"
+    if (sdhci_command (&h, CMD_IO_OP_COND, window, CMD_R1, 0, r) != 0) return -1;
+    if (sdio_r4_ready (r[0])) break;
+    if (i > 1000) { printf ("wifi: SDIO: the chip does not become ready\n"); return -1; }
+    delay_us (1000);
+  }
+  if (sdhci_command (&h, CMD_SEND_RCA, 0, CMD_R1 | CMD_CRC_CHECK | CMD_INDEX_CHECK, 0, r) != 0) return -1;
+  rca = r[0] >> 16;
+  if (sdhci_command (&h, CMD_SELECT, rca @<< 16, CMD_R1B | CMD_CRC_CHECK | CMD_INDEX_CHECK, 0, r) != 0) return -1;
+  started = 1;                                                                   // from here on the register calls work
+
+  u8 rev = 0, bus = 0;
+  sdio_cmd52_read (0, SDIO_CCCR_REV, &rev);
+  if (sdio_cmd52_read (0, SDIO_CCCR_BUSCTL, &bus) != 0 || sdio_cmd52_write (0, SDIO_CCCR_BUSCTL, (bus & ~3) | 2) != 0) {
+    printf ("wifi: SDIO: cannot read or set the bus width\n");
+    return -1;
+  }
+  sdhci_wr8 (&h, R_HOSTCTL, sdhci_rd8 (&h, R_HOSTCTL) | HOSTCTL_4BIT);
+  printf ("wifi: SDIO: card address %u, CCCR revision %d, SDIO revision %d, four data lines\n", rca, rev & 15, rev >> 4);
+
+  u8 c0 = 0, c1 = 0, c2 = 0;
+  u32 vendor = 0, device = 0;
+  sdio_cmd52_read (0, SDIO_CCCR_CIS, &c0);  sdio_cmd52_read (0, SDIO_CCCR_CIS + 1, &c1);  sdio_cmd52_read (0, SDIO_CCCR_CIS + 2, &c2);
+  u32 cis = c0 | (c1 @<< 8) | ((u32)c2 @<< 16);
+  if (sdio_cis_manfid (cis_byte, 0, cis, &vendor, &device) == 0) printf ("wifi: SDIO: manufacturer 0x%x, card 0x%x (CIS at 0x%x)\n", vendor, device, cis);
+  else printf ("wifi: SDIO: no manufacturer tuple in the CIS at 0x%x\n", cis);
+  for (int f = 1; f <= nfunc && f < 8; f++) {
+    u8 code = 0;
+    sdio_cmd52_read (0, SDIO_FBR (f, 0), &code);
+    printf ("wifi: SDIO: function %d: interface code 0x%x\n", f, code);
+  }
+  return sdio_set_clock (25000000);
+}
+
+@
+@
+\subsection{\texttt{sdio\_start}: the whole sequence}
+
+The controller is reset, the clock of the VideoCore is read, the pins and the power are set, and the card is started. Every step has a time limit, so that a board without a chip (or with the wrong pins) ends with a message and not with a hang;
+the exception, which no software can guard against, is a controller whose own clock is off: then even the first register read stalls the bus. That is why the call at boot is opt-in (\texttt{sdio=probe} on the kernel command line, see [[sdio_boot_probe]]) until a board run has shown that it is safe.
+
+<<sdio.c>>=
+int sdio_start (void) {
+  if (started != 0) return started > 0 ? 0 : -1;
+  started = -1;
+  if (!plat.sdio || !vc_ready ()) return -1;                              // no such controller (qemu virt, other boards): nothing to say
+  printf ("wifi: SDIO: controller at 0x%lx, interrupt %d\n", plat.sdio, plat.sdio_irq);
+  h.base = KERNEL_VA + plat.sdio;  h.arasan = 1;
+  u32 in[2] = { 1, 0 }, out[2] = { 0, 0 };                                // clock 1 = EMMC
+  if (vc_tag (0x00030002, 2, in, out) == 0 && out[1] != 0) h.base_hz = out[1];
+  else h.base_hz = 50000000;
+  printf ("wifi: SDIO: base clock %u Hz (%s)\n", h.base_hz, out[1] ? "from the VideoCore" : "a guess");
+  pins ();
+  power_up ();
+  if (sdhci_reset (&h, RESET_ALL) != 0) { printf ("wifi: SDIO: the controller does not reset\n"); h.base = 0; return -1; }
+  printf ("wifi: SDIO: controller version register 0x%x\n", sdhci_rd32 (&h, 0xfc));
+  if (sdhci_power_on (&h) != 0) { printf ("wifi: SDIO: the clock of the controller does not become stable\n"); h.base = 0; return -1; }
+  started = 0;
+  if (card_start () != 0) { started = -1; return -1; }
+  printf ("wifi: SDIO: ready\n");
+  return 0;
+}
+
+// Called once at boot, after the SD card: the bring-up only if asked for (see above)
+void sdio_boot_probe (void) {
+  const char *c = plat_cmdline ();
+  for (; *c; c++) {
+    const char *k = "sdio=probe";
+    int i = 0;
+    while (k[i] && c[i] == k[i]) i++;
+    if (!k[i]) { sdio_start (); return; }
+  }
+}
+@

@@ -169,7 +169,7 @@ static void map_ram (u64 base, u64 size) {
 void platform_map (void) {
   for (int i = 0; i < plat.nbanks; i++) map_ram (plat.bank[i].base, plat.bank[i].size);
   map_block (plat.gicd, 1);  map_block (plat.gicc, 1);  map_block (plat.gicr, 1);  map_block (plat.gicr + plat.gicr_size, 1);
-  map_block (plat.uart, 1);  map_block (plat.rtc, 1);  map_block (plat.sdhci, 1);  map_block (plat.genet, 1);  map_block (plat.rng, 1);  map_block (plat.mbox, 1);
+  map_block (plat.uart, 1);  map_block (plat.rtc, 1);  map_block (plat.sdhci, 1);  map_block (plat.sdio, 1);  map_block (plat.genet, 1);  map_block (plat.rng, 1);  map_block (plat.mbox, 1);
   for (int i = 0; i < plat.nvirtio; i++) map_block (plat.virtio[i], 1);
   __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
 }

@@ -28,6 +28,7 @@ sd.img
 sd-pi.img
 sd-boot/
 firmware/
+firmware-wifi/
 etc/ssh/
 ulix-net.elf
 
@@ -190,3 +191,8 @@ libc/mixtest.c
 etc/rc.d/mixd
 wifi.c
 wifi.h
+sdhci.h
+sdhci.c
+sdiocalc.h
+wifibus.h
+sdio.c

@@ -53,6 +53,38 @@ and the FreeBSD notices of `genet.c` use. ISC is compatible with GPLv3.
 No Linux file was copied or kept. When a driver is written, the register and structure facts are taken from the OpenBSD headers wherever they exist there (almost
 everything above does), so that Linux stays a reading aid.
 
+## 4. SDIO and the Arasan controller (issue #80, checked 2026-12-18)
+
+Written new for Ulix (`arm64/lit/wifi.nw` section "The SDIO bus", `arm64/lit/disks.nw` section "The SD host controller"); **no source file of any other
+project was copied or kept open as a template for the text.** What each source gave, and under which licence it is allowed:
+
+| source | licence | what was taken |
+|---|---|---|
+| SD Association, "SDIO Simplified Specification" and "SD Host Controller Simplified Specification" (public) | free to read; facts | CMD5, 3, 7, 52, 53 and their arguments, R4/R5/R6 layouts, the CCCR and FBR registers, the SDHCI register layout and the clock divider |
+| OpenBSD `sys/dev/sdmmc/sdmmc_io.c`, `sdmmcreg.h` (ISC, Copyright 2006 Uwe Stuehler and others) | ISC | the order of the start (CMD5 loop, CMD3, CMD7, then CCCR), the register names; the chapter text says "OpenBSD uses the same names", nothing is copied. If code is ever adapted from it, the ISC notice goes into the chapter and into `THIRD-PARTY.md` |
+| FreeBSD `sys/dev/sdhci/sdhci_bcm.c` (BSD-2-Clause, Oleksandr Tymoshenko) | BSD-2-Clause | the fact that the BCM2835 "EMMC" controller has no capability register, takes only 32 bit accesses and has the transfer mode and the command in one register; nothing copied |
+| Linux `drivers/mmc/host/sdhci-iproc.c`, `sdhci-bcm2835.c` (GPL-2.0-only) | facts only | the same three facts, and the two SD clock periods of pause between writes (read from the code's comments; no code, no names) |
+| Linux `drivers/gpio/gpio-raspberrypi-exp.c`, `include/soc/bcm2835/raspberrypi-firmware.h` (GPL-2.0-only) | facts only | the mailbox tags 0x00038041/0x00038043/0x00030041 for the expansion GPIO, the line numbers from 128, the meaning of the answer; the field order of the "set configuration" tag is from memory **(unchecked)** |
+| Linux `arch/arm/boot/dts/broadcom/bcm283x.dtsi` (GPL-2.0) | facts only | pins 34 to 39, function ALT3, pull values |
+
+The mailbox clock tag 0x00030002 (clock id 1 = EMMC) and the pull register layout of the BCM2711 (two bits per pin from 0xe4) are from the public Raspberry Pi
+firmware wiki and the BCM2711 peripherals datasheet. All facts that only a board can confirm are marked "unchecked" in section 82 of `ARM64-PORT.md`.
+
+## 5. The firmware fetch script (issue #156)
+
+`arm64/tools/fetch_wifi_firmware.sh` is our own file (GPLv3 like the rest). It downloads the three files of section 1 from the `linux-firmware` repository, **commit
+`af1629cc577b2c04e16fffe5b930ae9a6a0b0a83`** (main on 2026-12-18), into the untracked `arm64/firmware-wifi/`, only after the user types "yes" to the licence names
+(or passes `--yes`), and installs nothing unless the size and the SHA-256 of **all three** match:
+
+| file (name in `firmware-wifi/`) | bytes | SHA-256 |
+|---|---|---|
+| `brcmfmac43455-sdio.bin` (from `cypress/cyfmac43455-sdio.bin`) | 616 233 | `eaff8d2b6d2501bb5c477ba343900c7487af915898eac13bc91b33b1285dadce` |
+| `brcmfmac43455-sdio.clm_blob` (from `cypress/cyfmac43455-sdio.clm_blob`) | 4 733 | `8fbe9fc2952e2fbab062a142c1ea3e261cd74604761e12f304781b911df4a328` |
+| `brcmfmac43455-sdio.raspberrypi,4-model-b.txt` (from `brcm/...`) | 1 883 | `edb6f4e4fb19e18940004124feb4ffe160d72fc607243a07a4480338a28b2748` |
+
+The sums were made on the day by fetching the three files into a scratch directory and deleting them afterwards; the files are not in the repository, and the
+Makefile copies them into the image only if the directory exists. The sizes agree with section 1.
+
 ## Status
 
-Report only. Open: the first board run settles the facts marked unchecked; each of them is then entered here with its source.
+Section 4 and 5 added for issues #80 and #156. Open: the first board run settles the facts marked unchecked; each of them is then entered here with its source.

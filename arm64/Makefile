@@ -76,7 +76,7 @@ check-submodules:
 all: check-submodules
 .PHONY: check-submodules
 
-OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdcard.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o \
+OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o \
        bookfs_test.o thread_test.o proc_test.o kmain.o
 
 all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-shell.bin $(DISK) $(GENDIR)/disk_expected.h
@@ -87,7 +87,10 @@ USERLAND_BIN = userland/build/bin
 userland/build/bin/init.elf: FORCE
 	$(MAKE) -C userland all PORT_PFD=$(PORT_PFD)          # (without "all" the default goal of userland/Makefile is its first rule, swapper.c: the programs were never rebuilt)
 
-disk.img: $(wildcard userland/build/bin/*.elf) $(if $(filter 1,$(PYTHON)),libc/hello.py libc/hello_http.py libc/zirkus.py libc/modtest.py libc/_sysconfigdata__linux_.py) ../bin-build/minixdata.img etc/rc.conf etc/hosts etc/resolv.conf etc/services user/hello.elf user/cat.elf user/crash.elf user/forktest.elf user/sigtest.elf user/contest.elf user/cowtest.elf user/thtest.elf user/badptr.elf user/swaptest.elf user/screentest.elf user/stacktest.elf user/memtest.elf user/pipetest.elf libc/build/hello.elf $(MUSL_PROGS) userland/build/bin/init.elf tools/minix_add.py tools/minix_copy.py tools/minix_mkfs.py etc/ssl/cacert.pem etc/rc.d/heartbeat etc/rc.d/echod etc/rc.d/telnetd etc/rc.d/mixd $(if $(filter 1,$(TLS)),etc/ssh/ssh_host_ecdsa_key etc/rc.d/sshd)
+# The Wi-Fi firmware (tools/fetch_wifi_firmware.sh puts it into firmware-wifi/, untracked): copied to /lib/firmware/brcm/ of the root file system if it is there
+WIFI_FW_DISK_FILES = $(if $(wildcard firmware-wifi/*),--mkdir=/lib --mkdir=/lib/firmware --mkdir=/lib/firmware/brcm) $(foreach f,$(wildcard firmware-wifi/*),/lib/firmware/brcm/$(notdir $(f))=$(f))
+
+disk.img: $(wildcard userland/build/bin/*.elf) $(wildcard firmware-wifi/*) $(if $(filter 1,$(PYTHON)),libc/hello.py libc/hello_http.py libc/zirkus.py libc/modtest.py libc/_sysconfigdata__linux_.py) ../bin-build/minixdata.img etc/rc.conf etc/hosts etc/resolv.conf etc/services user/hello.elf user/cat.elf user/crash.elf user/forktest.elf user/sigtest.elf user/contest.elf user/cowtest.elf user/thtest.elf user/badptr.elf user/swaptest.elf user/screentest.elf user/stacktest.elf user/memtest.elf user/pipetest.elf libc/build/hello.elf $(MUSL_PROGS) userland/build/bin/init.elf tools/minix_add.py tools/minix_copy.py tools/minix_mkfs.py etc/ssl/cacert.pem etc/rc.d/heartbeat etc/rc.d/echod etc/rc.d/telnetd etc/rc.d/mixd $(if $(filter 1,$(TLS)),etc/ssh/ssh_host_ecdsa_key etc/rc.d/sshd)
 	# a root file system of ROOT_ZONES KByte: the image of the book is too small for big programs (tools/minix_copy.py)
 	python3 tools/minix_mkfs.py $@ $(ROOT_ZONES) --inodes=$(ROOT_INODES) $(ROOT_MKFS_FLAGS) > /dev/null
 	python3 tools/minix_copy.py ../bin-build/minixdata.img $@ > /dev/null
@@ -97,6 +100,7 @@ disk.img: $(wildcard userland/build/bin/*.elf) $(if $(filter 1,$(PYTHON)),libc/h
 	python3 -c "d=bytearray(open('user/hello.elf','rb').read()); d[68]=7; open('bad-wx.elf','wb').write(d)"
 	python3 tools/minix_add.py $@ --mkdir=/var --mkdir=/var/run --mkdir=/var/log --chmod=/tmp:1777 --chmod=/var:1777 --chmod=/var/run:1777 --chmod=/var/log:1777 hello64=user/hello.elf cat64=user/cat.elf crash64=user/crash.elf forktest64=user/forktest.elf sigtest64=user/sigtest.elf contest64=user/contest.elf cowtest64=user/cowtest.elf thtest64=user/thtest.elf badptr64=user/badptr.elf swaptest64=user/swaptest.elf screentest64=user/screentest.elf stacktest64=user/stacktest.elf memtest64=user/memtest.elf pipetest64=user/pipetest.elf muslhello64=libc/build/hello.elf \
 		badarch64=bad-arch.elf badwx64=bad-wx.elf \
+		$(WIFI_FW_DISK_FILES) \
 		--mkdir=/musl $(foreach p,$(MUSL_NAMES),/musl/$(p)=libc/build/$(p).elf) $(PYTHON_DISK_FILES) $(PYTHON_LINKS) $(ARCHIVE_DISK_FILES) $(NANO_DISK_FILES) /init=$(USERLAND_BIN)/init.elf /etc/rc.conf=etc/rc.conf /etc/hosts=etc/hosts /etc/resolv.conf=etc/resolv.conf /etc/services=etc/services $(if $(filter --v2,$(ROOT_MKFS_FLAGS)),,--hi-inode=/etc/hi-inode.txt=etc/hosts) --mkdir=/etc/rc.d /etc/rc.d/heartbeat=etc/rc.d/heartbeat /etc/rc.d/echod=etc/rc.d/echod /etc/rc.d/telnetd=etc/rc.d/telnetd /etc/rc.d/mixd=etc/rc.d/mixd \
 		$(if $(filter 1,$(TLS)),--mkdir=/etc/ssl /etc/ssl/cacert.pem=etc/ssl/cacert.pem --mkdir=/etc/ssh /etc/ssh/ssh_host_ecdsa_key=etc/ssh/ssh_host_ecdsa_key --chmod=/etc/ssh/ssh_host_ecdsa_key:600 /etc/rc.d/sshd=etc/rc.d/sshd) \
 		$$(for f in $(USERLAND_BIN)/*.elf; do n=$$(basename $$f .elf); [ $$n != init ] && echo /bin/$$n=$$f; done)
@@ -271,6 +275,8 @@ usbd.o: usbd.c usb.h $(GENFILES) $(GENDIR)/ulix-api.h
 fat.o: fat.c fat.h
 audio.o pwmaudio.o: audio.h audioring.h plat.h gic.h cache.h delay.h ulix.h
 wifi.o: wifi.h ulix.h
+sdhci.o sdcard.o sdio.o: sdhci.h delay.h ulix.h
+sdio.o: sdiocalc.h wifibus.h plat.h fb.h
 hdmiaudio.o: audio.h hdmicalc.h plat.h gic.h cache.h delay.h fb.h ulix.h
 pipes.o linux_abi.o: audio.h
 fatvfs.o: fatvfs.c fat.h usb.h $(GENFILES) $(GENDIR)/ulix-api.h
@@ -285,7 +291,6 @@ $(GENDIR)/font.c: tools/bdf2c.py $(FONTS)
 	python3 tools/bdf2c.py $(FONTS) > $@
 fbfont.o: $(GENDIR)/font.c fb.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
-sdcard.o: delay.h
 input.o usbhid.o pipes.o: input.h
 
 %.o: %.S $(GENDIR)/ulix-decl.h
@@ -334,10 +339,15 @@ sd.img: tools/make_sdcard.py $(DISK) $(DISK2) $(DISK3)
 sd-pi.img: kernel8-shell.img rpi4-config.txt rpi4-cmdline.txt tools/make_sdcard.py $(DISK) $(DISK2) $(DISK3)
 	rm -rf sd-boot && mkdir sd-boot
 	if [ -d firmware ]; then cp -R firmware/. sd-boot/; else echo "note: no directory firmware/: the boot partition lacks the firmware files"; fi
+	if [ ! -d firmware-wifi ]; then echo "note: no directory firmware-wifi/: the root file system has no Wi-Fi firmware (make wifi-firmware fetches it)"; fi
 	cp rpi4-config.txt sd-boot/config.txt
 	cp rpi4-cmdline.txt sd-boot/cmdline.txt
 	cp kernel8-shell.img sd-boot/kernel8.img
 	python3 tools/make_sdcard.py --boot sd-boot $@ $(DISK) $(DISK2) $(DISK3)
+
+# The Wi-Fi firmware of the Pi 4B (not part of the repository, its licence asks you to accept it yourself): into firmware-wifi/, then make disk.img sd-pi.img
+wifi-firmware:
+	sh tools/fetch_wifi_firmware.sh
 
 # the system with login and shell on the emulated Pi (Ctrl-A X leaves qemu)
 run-rpi4-shell: kernel8-shell.img rpi4-qemu.dtb sd.img
@@ -490,6 +500,12 @@ audio-test: ulix-shell.bin $(DISK)
 	cc -Wall -Werror -I. -o $(GENDIR)/audio_ring_test tools/audio_ring_test.c && $(GENDIR)/audio_ring_test
 	cc -Wall -Werror -I. -o $(GENDIR)/hdmi_audio_test tools/hdmi_audio_test.c && $(GENDIR)/hdmi_audio_test
 	python3 tools/audio_test.py ulix-shell.bin $(DISK)
+
+# SDIO (chapter "Wi-Fi"): the pure parts on the host: command arguments, answers, the cutting of a transfer, the CIS, the register rule of the Arasan controller.
+# Nothing here says anything about the board: the SDIO code has not run on one yet.
+sdio-test:
+	mkdir -p $(GENDIR)
+	cc -Wall -Werror -I. -o $(GENDIR)/sdio_test tools/sdio_test.c && $(GENDIR)/sdio_test
 
 # the sound mixer (chapter "The Mixer Daemon"): the mixing arithmetic on the host, named AF_UNIX sockets, then two clients at once in qemu (null driver)
 mixer-test: ulix-shell.bin $(DISK)

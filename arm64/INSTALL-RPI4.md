@@ -25,6 +25,8 @@ sh arm64/tools/add_pi_firmware.sh ulix-rpi4-sd-<tag>.img
 ```
 (`make sd-pi.img` uses the directory `arm64/firmware/` instead, if it exists: put these files there.)
 
+**Wi-Fi firmware (optional, milestone M5):** `make wifi-firmware` (in `arm64/`) fetches the firmware of the Wi-Fi chip into `arm64/firmware-wifi/` after you accept its licence (Cypress, not free software: that is why it is not in the repository); `make sd-pi.img` then copies it to `/lib/firmware/brcm/` of the system. Without it the system works as before, without Wi-Fi.
+
 ## 3. Write the card
 **macOS** (the disk number can change: look every time, and take the card, not another disk):
 ```sh

@@ -22,6 +22,8 @@ arch_console.c
 arch_vt.c
 arch_clock.c
 virtio.c
+sdhci.h
+sdhci.c
 sdcard.c
 net.h
 netdev.c
@@ -153,3 +155,6 @@ libc/mixtest.c
 etc/rc.d/mixd
 wifi.h
 wifi.c
+sdiocalc.h
+wifibus.h
+sdio.c

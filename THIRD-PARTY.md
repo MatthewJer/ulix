@@ -36,7 +36,8 @@ Source of the tags: `third_party/LICENCE-CHECK-musl.md`, `LICENCE-CHECK-cpython.
 |---|---|---|---|---|
 | `arm64/etc/ssl/cacert.pem` | <https://curl.se/ca/cacert.pem> (extract of Mozilla's root store) | dated `Thu Nov  5 04:12:01 2026 GMT`, updated with `arm64/tools/update_cacert.sh` | MPL-2.0 (data; unmodified, header kept) | root certificates for `https` (`/etc/ssl/cacert.pem` on the disk) |
 | `arm64/genet.c` (chapter `lit/network.nw`) | FreeBSD `sys/arm64/broadcom/genet/if_genet.c`, `if_genetreg.h` (derived from NetBSD `bcmgenet.c`) | register names, layout and order of the set-up steps only; the code is written new | BSD-2-Clause, (c) 2020 Michael J Karels, (c) 2016, 2020 Jared McNeill; text kept in the file header | Ethernet of the Raspberry Pi 4B |
-| `arm64/sdcard.c` (chapter `lit/disks.nw`) | FreeBSD `sys/dev/sdhci/sdhci.h` | register names only, nothing copied | BSD-2-Clause | SD card controller (EMMC2) |
+| `arm64/sdhci.c`, `arm64/sdcard.c` (chapter `lit/disks.nw`) | FreeBSD `sys/dev/sdhci/sdhci.h`; the Arasan facts also from FreeBSD `sdhci_bcm.c` | register names and the controller's access rules only, nothing copied | BSD-2-Clause | SD host controller code of the card slot (EMMC2) and of the Wi-Fi chip (EMMC) |
+| `arm64/sdio.c` (chapter `lit/wifi.nw`) | OpenBSD `sys/dev/sdmmc/sdmmc_io.c`, `sdmmcreg.h` (SDIO Simplified Specification) | order of the start steps and register names only, nothing copied | ISC | SDIO bus of the Wi-Fi chip, see `third_party/LICENCE-CHECK-wifi.md` |
 | original Ulix, `ulix-book.nw` and `lib-build/`, `bin-build/` | <https://github.com/hgesser/ulix> | release `v0.13` and later upstream commits | GPLv3 | the kernel logic that the ARM64 port reuses (`arm64/port.manifest`) |
 
 Sound on the Raspberry Pi (`arm64/lit/sound.nw`): no code imported or adapted, see `third_party/LICENCE-CHECK-bsd-pi-audio.md`.

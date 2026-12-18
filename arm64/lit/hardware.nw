@@ -207,6 +207,9 @@ static void classify (const struct node *stack, int depth) {
   } else if (compat_has (n, "brcm,bcm2711-emmc2", 1) && n->reg) {
     plat.sdhci = address (stack, depth, n->reg);
     plat.sdhci_irq = (n->irq && n->irqlen >= 12) ? irq_number (n->irq) : 0;
+  } else if ((compat_has (n, "brcm,bcm2835-sdhci", 1) || compat_has (n, "brcm,bcm2835-mmc", 1)) && n->reg) {
+    plat.sdio = address (stack, depth, n->reg);                       // the Arasan controller of the Wi-Fi chip (the SD card is on the EMMC2 above)
+    plat.sdio_irq = (n->irq && n->irqlen >= 12) ? irq_number (n->irq) : 0;
   } else if (compat_has (n, "brcm,bcm2711-rng200", 1) && n->reg) {
     plat.rng = address (stack, depth, n->reg);
   } else if ((compat_has (n, "pci-host-ecam-generic", 1) || compat_has (n, "brcm,bcm2711-pcie", 1)) && n->reg) {   // the PCI Express host (chapter "USB")

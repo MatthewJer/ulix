@@ -1453,3 +1453,50 @@ The issues #80, #81 and #82 are the three the maintainer opened; their wording w
 6. Is the **kernel allowed to read the firmware from `/lib/firmware`** at the time of `netd` start (after the mount of the root file system), or do you want it earlier?
 7. The numbers and names of #80 to #82: please check the mapping in 6.
 8. Items that only a board can settle (the first board test): the SDHCI register quirks of the Arasan controller, the WL_ON mailbox pin number, the pin function and pulls of GPIO 34 to 39, whether the chip is on already when the kernel starts, whether `mpc` and power save need other values, the `scan_ver` of the firmware, the MAC address source.
+
+## 82. SDIO for the Wi-Fi chip and the firmware fetch script (branch `m5-sdio`; chapters `lit/disks.nw`, `lit/wifi.nw`; issues #80 and #156)
+
+**Status: the SDIO code has never run on a board.** What is proved: the SD card still works after the refactoring (qemu `raspi4b`, the `rpi4` job: card, partitions, all kernel checks), the pure parts on the host (`make sdio-test`, `sh tools/dt_host_test.sh`), the failure path of the bring-up in qemu, the fetch script with a local mirror. What only a board can show is listed in the checklist below.
+
+### What was done
+
+1. **`struct sdhci` per controller** (`sdhci.h`, `sdhci.c`, section "The SD host controller" of `lit/disks.nw`). The register offsets, `wait`, the clock divider, `reset`, `power_on` and `command` moved out of `sdcard.c` into `sdhci.c`; `sdcard.c` keeps the card, the PIO transfer and the partition table and calls them with its own `struct sdhci sd` (short macros keep the old names, so the diff of the body is small). Behaviour is unchanged for EMMC2.
+2. **The Arasan flavour** (`sdhci.arasan = 1`): all register accesses are 32 bit words (an 8 or 16 bit write reads the word, changes the bytes, writes it: `sdhci_merge`, host-tested), the transfer mode is kept back and goes out together with the command as one word at offset 0x0c, and every write is followed by a pause of two SD clocks (not for the data port). These are the "quirks" that section 81 named; the facts are from FreeBSD `sdhci_bcm.c` and Linux (facts only). The flavour was also switched on for the SD card once, as a test: qemu's controller accepts it, and the card init, the partition table and the first 171 kernel checks passed (`git diff` of that change is not kept).
+3. **The second controller from the device tree.** `dt.c` takes the node with `brcm,bcm2835-sdhci` or `brcm,bcm2835-mmc` as `plat.sdio` (0xfe300000 on the board) and its interrupt as `plat.sdio_irq`; `plat.sdhci` stays EMMC2 (0xfe340000). Checked with `tools/dt_host_test.sh` (new case). `memory.nw` maps the block (the same GByte as before).
+4. **`sdio.c`** (section "The SDIO bus" of `lit/wifi.nw`): CMD0, CMD8 (answer ignored), CMD5 (ask, then the 3.3 V window until "ready"), CMD3, CMD7, CMD52, CMD53 in byte mode (up to 512 bytes) and block mode (up to 511 blocks) for either an incrementing address or a FIFO address, function enable (CCCR 0x02/0x03), block size (FBR 0x10/0x11), four data lines (CCCR 0x07 and the host control bit), 25 MHz, optional 50 MHz with the high speed bit (`sdio_set_clock`), the manufacturer tuple of the CIS, and `sdio_irq_pending` (SDHCI status bit 8, polled). Pure helpers (arguments, R4/R5, `sdio_chunk`, `sdio_cis_manfid`) are in `sdiocalc.h`.
+5. **`wifibus.h`**: `struct wifi_bus` (name, `read8`, `write8`, `read_bytes`, `write_bytes`, `read_fifo`, `write_fifo`, `enable`, `set_block_size`, `irq_pending`), the table `sdio_bus`, and `sdio_start`, `sdio_set_clock` plus the plain functions under the names asked for (`sdio_cmd52_read`, `sdio_read_bytes`, ...). The control-channel code (#81) uses the table, so a fake chip can replace it. The backplane window and `read32/write32` are theirs.
+6. **Power and pins** in `sdio.c`: GPIO 34 to 39 to ALT3 (GPFSEL3 = 7 per field) with pulls (clock none, others up; BCM2711 pull register 0xec), then `WL_ON` = expansion GPIO line 1 = number 129 through the VideoCore mailbox (tag 0x00038043 set configuration, 0x00038041 set state): low 150 ms, high 250 ms. The clock of the controller from the mailbox tag 0x00030002 (clock id 1, EMMC); 50 MHz is assumed if the answer is 0. All of these are **unchecked**.
+7. **When it runs.** `sdio_start` is idempotent and silent on a machine without `plat.sdio` (qemu `virt`, the default `rpi4-qemu` tree). It is called at boot from `sd_disks` (after the SD card) **only if the kernel command line has `sdio=probe`** (`sdio_boot_probe`), because the code is untested and a controller with its clock off would stall the bus at the first register read: the board must not become unbootable by this. #81 calls `sdio_start` itself and can then drop the switch.
+8. **Firmware fetch (#156).** `tools/fetch_wifi_firmware.sh` (`--yes`, `--dry-run`, `--dir`, `--base`), `make wifi-firmware`, `firmware-wifi/` in `.gitignore`. Pinned `linux-firmware` commit `af1629cc577b2c04e16fffe5b930ae9a6a0b0a83`, three files with size and SHA-256 (table in `third_party/LICENCE-CHECK-wifi.md`, section 5); installed under the names the kernel looks for (`brcmfmac43455-sdio.bin`, `.clm_blob`, `.raspberrypi,4-model-b.txt`); all or nothing; asks for "yes" to the licence names. `disk.img` copies `firmware-wifi/*` to `/lib/firmware/brcm/` when the directory exists (and depends on its files); `make sd-pi.img` prints a note when it does not. Nothing was fetched into the repository.
+
+### Tests that were run
+
+| test | result |
+|---|---|
+| `make sdio-test` (host: CMD52/53 arguments, R4/R5, cutting of a transfer, CIS walk with bad tables, the 32 bit word rule of the Arasan) | all passed |
+| `sh tools/dt_host_test.sh` (with the new two-controller case) | all ok |
+| `make sdisk-test` (kernel tests on `virt`) | all passed |
+| `rpi4` job by hand (qemu raspi4b, `kernel8.img`, `sd.img`: card ready, 3 disks, all kernel checks) | `RESULT: all checks passed` |
+| the same with `sd.arasan = 1` (temporary) | card ready, partitions read, 171 checks ok, 0 failed |
+| qemu raspi4b with a tree that has a second controller (`brcm,bcm2835-sdhci` at 0x7e340000) and `sdio=probe` | log ends with `no answer to CMD5` (qemu has no SDIO card): the reset, power-on, clock and command path ran in the Arasan flavour and failed cleanly; the mailbox GPIO tags are refused by qemu (`-1`), which is expected |
+| `tools/fetch_wifi_firmware.sh` with a local mirror | consent refused (exit 1), good download installed, second run "have ... sum ok", one corrupted file: nothing installed (exit 1), missing file: nothing installed (exit 1); `--dry-run` writes nothing |
+| `make pcheck` | **not run**, by agreement (the lead runs it once for the whole milestone) |
+
+### First-board checklist (run with `sdio=probe` appended to `cmdline.txt`, read `cat /dev/kmsg | grep wifi`, or the serial console)
+
+1. Compare with the firmware's own device tree first (`dtc -I dtb -O dts bcm2711-rpi-4-b.dtb`): is there a node `mmc@7e300000` with `brcm,bcm2835-sdhci` (or `-mmc`), `bus-width <4>`, `non-removable`, a child `wifi@1`? The log must print `controller at 0xfe300000`. If not, the compatible string of `dt.c` is wrong, and nothing else will run.
+2. The boot reaches the login. If it **hangs** after `sd: disk 2 ...` before any `wifi:` line, the first read of the Arasan registers stalls: the controller's clock is off. Boot without `sdio=probe` again; the next step is to enable the clock through the mailbox (tag 0x00038002 set clock rate with clock id 1) before the first register read.
+3. `base clock N Hz (from the VideoCore)`: a real value (the old EMMC clock is 50 to 200 MHz); `(a guess)` means the tag did not answer.
+4. `pins 34..39: GPFSEL3 ... (ALT3 is 7 in each field)`: bits 12..29 must read `0x3ffff000` (ignoring pins 30..33). If the register reads differently, the pin function value or the register offset is wrong.
+5. `WL_ON ... mailbox answers 0, 0`: the line was switched. `-1` means the tag numbers or the field order are wrong (the sequence is from memory of Linux's `raspberrypi-exp-gpio`): check the answer words in a dump of `msg[]` and try the other polarity. Keep in mind the firmware may have the chip on already; the reset sequence turns it off and on again.
+6. `controller version register 0x????????`: the upper half is the SDHCI version register (qemu shows 0x2402), the lower half the slot interrupt status; `0xffffffff` or `0` means the register block is not there.
+7. **The decisive line:** `CMD5 OCR 0x00ff8000 (or similar), 2 function(s)`. `no answer to CMD5`: pins, WL_ON, clock or voltage window are wrong, in about this order of probability. Then: `card address N, CCCR revision 3 (or so), four data lines` and `manufacturer 0x2d0, card 0x????` (Broadcom 0x02d0). Function 1 and 2 interface codes are printed.
+8. `SDCLK 25000000 Hz` (or the nearest the divider gives). Then try `sdio_set_clock (50000000)` from the next step's code: it must say `SDCLK 50000000 Hz`; if the data later fail (CRC, timeout), stay at 25 MHz.
+9. For #81: `sdio_enable_function (1)` must return 0; `sdio_set_block_size (1, 64)` and `(2, 512)` too; a CMD53 read of the chip's ChipCommon at the backplane window gives the chip id `0x4345` (that step belongs to the control-channel code).
+10. If the board fails, the log lines say where. Save the whole `wifi:` part and compare with this list; the facts that this run settles are the ones marked "unchecked" here and in section 81.
+
+### Open points, licence
+
+* `sdio_irq_pending` depends on the controller reporting the card interrupt bit while no command runs; whether the Arasan does so (some need "interrupt at block gap" settings) is for the board.
+* Interrupt-driven SDIO (SPI 126 is shared with EMMC2) is left out; the control channel polls.
+* Licences: `third_party/LICENCE-CHECK-wifi.md` sections 4 and 5, `THIRD-PARTY.md`, `README.md` (third-party code). Nothing was copied; OpenBSD `sdmmc_io.c` (ISC) and FreeBSD `sdhci_bcm.c` (BSD-2-Clause) were the references for facts, Linux for facts only.
