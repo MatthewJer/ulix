@@ -188,3 +188,5 @@ libc/mixd.c
 libc/mixctl.c
 libc/mixtest.c
 etc/rc.d/mixd
+wifi.c
+wifi.h

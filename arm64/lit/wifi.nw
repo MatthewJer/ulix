@@ -1,0 +1,71 @@
+\chapter{Wi-Fi}
+\label{ch:wifi}
+
+This chapter is the home of the Wi-Fi support of the Raspberry Pi~4B (milestone M5; the research is section 81 of [[ARM64-PORT.md]]).
+It starts with the one thing the parts have to agree on: the \emph{interface between the kernel and the programs that set up a
+connection}. Everything below that line (the SDIO bus, the firmware of the CYW43455 chip, the scan and the join) and everything above it
+(the system calls, the file [[/etc/wifi.conf]], the program [[wifisetup]]) is written against it, and can be tested without the other side:
+a fake chip stands in for the hardware, and a fake driver stands in for the kernel.
+
+\section{The interface of a Wi-Fi driver (see \texttt{wifi.h})}
+\label{src:wifi.h}
+
+A driver offers four operations, and the kernel calls them; none of them is called from an interrupt.
+
+\begin{itemize}
+\item [[scan]] looks for networks and fills a table (blocking, a few seconds).
+\item [[join]] connects to one network with the passphrase (blocking, up to about fifteen seconds); [[psk]] is [[0]] for an open network.
+\item [[leave]] disconnects.
+\item [[status]] says whether the interface is joined, to which network, and how strong the signal is.
+\end{itemize}
+
+Only one driver exists at a time, so [[wifi_register]] simply remembers the table.
+
+<<wifi.h>>=
+#ifndef WIFI_H
+#define WIFI_H
+
+#define WIFI_SSID_MAX  32                          // bytes of a network name (802.11)
+#define WIFI_PSK_MAX   63                          // characters of a WPA passphrase (8 to 63)
+
+#define WIFI_OPEN      0                           // the kinds of protection a network announces
+#define WIFI_WPA2_PSK  1
+#define WIFI_OTHER     2                           // WEP, WPA3, enterprise: listed, but not supported
+
+struct wifi_ap {                                   // one network of a scan
+  char ssid[WIFI_SSID_MAX + 1];                    // text, 0-terminated (a hidden network has "")
+  unsigned char bssid[6];
+  int  rssi;                                       // signal strength in dBm (-30 strong, -90 weak)
+  int  channel;
+  int  security;                                   // WIFI_OPEN, WIFI_WPA2_PSK or WIFI_OTHER
+};
+
+struct wifi_state {
+  int  present;                                    // 1: there is a Wi-Fi chip (and its driver started)
+  int  joined;                                     // 1: connected and keys installed
+  char ssid[WIFI_SSID_MAX + 1];                    // the network joined, or the one being tried
+  int  rssi;
+  int  channel;
+};
+
+struct wifi_ops {
+  const char *name;                                                 // "bwfm0" or "fake0"
+  int (*scan)   (struct wifi_ap *out, int max);                     // number of networks found (strongest first), or -1
+  int (*join)   (const char *ssid, const char *psk);                // 0, or -1 (wrong key, not found, timeout)
+  int (*leave)  (void);
+  int (*status) (struct wifi_state *st);
+};
+
+void wifi_register (const struct wifi_ops *ops);                    // a driver announces itself
+const struct wifi_ops *wifi_driver (void);                          // 0 if there is none
+#endif
+@
+
+<<wifi.c>>=
+#include "wifi.h"
+
+static const struct wifi_ops *driver;
+
+void wifi_register (const struct wifi_ops *ops) { driver = ops; }
+const struct wifi_ops *wifi_driver (void) { return driver; }
+@
