@@ -1604,17 +1604,17 @@ extern const char *plat_cmdline (void);                           // dt.c
 
 int wifi_boot (void) {
   const char *p = plat_cmdline ();
+  int off = 0;
   for (; *p; ) {                                                  // the words of the command line
     while (*p == ' ') p++;
     const char *w = p;
     while (*p && *p != ' ') p++;
     if (p - w == 9 && equal (w, "wifi=fake", 9)) return bwfm_attach (&fakechip_bus);
-    if (p - w == 9 && equal (w, "wifi=sdio", 9)) {                // the real chip: switched on by the command line, because nothing of this has run on a board yet
-      if (sdio_start ()) return -1;                               // (it says why on the console)
-      return bwfm_attach (&sdio_adapter);
-    }
+    if (p - w == 8 && equal (w, "wifi=off", 8)) off = 1;          // the way out if the chip makes trouble
   }
-  return -1;
+  if (off) return -1;
+  if (sdio_start ()) return -1;                                   // the real chip is the default; on a machine without it this is quiet
+  return bwfm_attach (&sdio_adapter);
 }
 @
 

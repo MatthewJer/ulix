@@ -322,7 +322,7 @@ the other processes run. Two calls at the same time would use the one scan buffe
 #include "wifiabi.h"
 #include "wifinet.h"
 
-extern int wifi_boot (void);                                      // bwfm.c: attaches the driver the command line asks for (wifi=sdio)
+extern int wifi_boot (void);                                      // bwfm.c: attaches the driver the command line asks for (the default; wifi=off switches it off)
 static const struct wifi_ops *driver (void) {                     // the first call looks for the chip (the root file system is there now)
   static int tried;
   if (!wifi_driver () && !tried) { tried = 1;  wifi_boot (); }
