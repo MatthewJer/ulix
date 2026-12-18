@@ -1,0 +1,704 @@
+\chapter{Kernel Support for a Window Server}
+\label{ch:guikernel}
+
+A window server (section 85 of \texttt{ARM64-PORT.md}) is a user-space program, but it needs four things from the kernel that Ulix did not have: a way to be the
+\emph{only} program that draws on the screen and reads the keyboard (and a way back to the text console when it is gone), memory that two \emph{unrelated}
+processes can share (a window's pixels), enough sockets for many clients, and a way to turn a key into a character without a copy of the layout tables in
+every program. Each one is small; this chapter has them in the order of the issues \#165 to \#168.
+
+\section{Named shared memory: \texttt{ushm\_open}}
+\label{sec:ushm}
+
+\texttt{MAP\_SHARED} (chapter on musl) shares frames only between a process and its children, because \texttt{fork} copies the page table entries. A window server and its
+clients are not related that way: the clients are started by somebody else, and they find the server by a \emph{name}. The message channels of
+section~\ref{sec:libc:uchan} have a name; here is the same idea for memory.
+
+The kernel keeps a table of 32 \emph{regions}. A region has a name (up to 31 characters, by convention like \texttt{/winsrv/12.1}), a size and the list of its
+frames. A frame is the unit that the frame allocator hands out (4 KByte); the allocator counts how many page table entries use a frame (\texttt{frame\_refs}, chapter
+\ref{ch:memory}), and that count is all we need:
+
+\begin{itemize}
+\item The region itself holds \emph{one} reference to every frame of its list. So the frames live as long as the region does, and no page-out of the page-out code
+  (it only touches frames that have exactly one reference, the one of the page table) can take them away.
+\item \texttt{mmap} of the descriptor takes \emph{one more} reference for every page it maps ([[get_frame]]) and marks the entry [[PTE_SHARED]], exactly as the
+  \texttt{MAP\_SHARED} of the book does. Another process that opens the same name and maps it gets the same frames. \texttt{fork} keeps working as before, because the
+  entry is a shared one.
+\item A process that ends, or calls \texttt{munmap}, gives its references back through the code that always does that ([[free_table]], [[release_page]]). We need no code for it.
+\item The region is \emph{freed} (its own references are given back, so the frames go to the allocator when the last mapping is gone, too) when its name is gone
+  \emph{and} the last descriptor is closed. A region without a name is the same as an anonymous file in a deleted directory: it lives as long as somebody uses it.
+\end{itemize}
+
+\paragraph{The calls.} They are Ulix's own, like the semaphores and channels (651 and 652 outside the numbers of Linux).
+\texttt{ushm\_open (name, size, flags)} opens the region of that name; with \texttt{O\_CREAT} it makes it if it is not there (\texttt{O\_EXCL}: it must not be there).
+It returns a file descriptor; \texttt{size} is the size of a new region in bytes (0: make it later with \texttt{ftruncate}; a region that exists keeps its size). The
+size is rounded up to whole pages, at most 16 MByte, and not more than half of the free frames (a program cannot take all the RAM, the budget check). The frames are
+zeroed. \texttt{ftruncate (fd, n)} makes an empty region \emph{bigger} (it cannot be made smaller: a mapped frame would disappear under a program). \texttt{ushm\_unlink (name)} removes the
+name. \texttt{fstat} shows the size. \texttt{mmap (0, n, prot, MAP\_SHARED, fd, 0)} maps it; \texttt{MAP\_PRIVATE} is refused. Access control: there is none; the name is the
+protection (the window server makes the names of its buffers, the clients get them in the protocol).
+
+The code of the table is in [[ushm.c]], the glue to the system calls in [[linux_abi.c]] (a chunk below). The descriptor is of file system number 7, like a socket is number 6;
+[[u_close]], [[u_reopen]] (\texttt{dup}, \texttt{fork}) and the code for a killed process of chapter \ref{ch:pipes} call [[ushm_close]] and [[ushm_reopen]].
+
+<<ushm.c>>=
+#include "ulix.h"
+
+#define FS_SHM      7                              // the file system number of a shared region (Minix 1, devices 3, pipes 4, made-up files 5, sockets 6)
+#define MAX_USHM    32
+#define USHM_PAGES  4096                           // at most 16 MByte in a region
+#define USHM_NAME   32
+
+#define E_NOENT 2
+#define E_NOMEM 12
+#define E_EXIST 17
+#define E_INVAL 22
+#define E_NAMETOOLONG 36
+#define O_CREAT_ 0100                              // the flags of Linux, octal
+#define O_EXCL_  0200
+
+extern u64  alloc_frame_try (void);                // zeroed, with one reference; swaps a page out if the RAM is full
+extern void free_frame (u64 pa), get_frame (u64 pa);
+extern long frames_in_use;
+extern u64  arch_ram_frames (void);
+
+struct ushm {
+  char name[USHM_NAME];
+  int used, unlinked, refs;                        // refs: the descriptors that refer to the region (in all processes)
+  unsigned pages;                                  // the size in pages (the region is as big as that, even if the program asked for 5000 bytes)
+  unsigned long size;                              // the size that the program asked for (fstat tells it)
+  u32 pfn[USHM_PAGES];                             // the frames, as page numbers of the physical address (a pointer would need twice the room)
+};
+static struct ushm regions[MAX_USHM];
+
+int is_ushm (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_SHM; }
+static struct ushm *region_of (int gfd) { return (is_ushm (gfd) && (gfd & 0xff) < MAX_USHM && regions[gfd & 0xff].used) ? &regions[gfd & 0xff] : 0; }
+
+static int same_name (const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+
+// the frames of the region are given back (the mappings that exist keep theirs: they hold their own reference)
+static void region_free (struct ushm *g) {
+  for (unsigned i = 0; i < g->pages; i++) free_frame ((u64) g->pfn[i] << 12);
+  g->pages = 0;  g->used = 0;
+}
+
+static void region_check (struct ushm *g) { if (g->unlinked && g->refs <= 0) region_free (g); }
+
+// make the region bigger: new frames (zeroed) for the pages from the old size up to the new one; all or nothing
+static long region_grow (struct ushm *g, unsigned long size) {
+  unsigned pages = (size + 4095) >> 12;
+  if (size > (unsigned long) USHM_PAGES * 4096) return -E_INVAL;
+  if (pages > g->pages && (long) (pages - g->pages) > ((long) arch_ram_frames () - frames_in_use) / 2) return -E_NOMEM;     // the budget: never more than half of what is free
+  unsigned done = g->pages;
+  for (; done < pages; done++) {
+    u64 pa = alloc_frame_try ();
+    if (!pa) { while (done > g->pages) free_frame ((u64) g->pfn[--done] << 12);  return -E_NOMEM; }
+    g->pfn[done] = pa >> 12;
+  }
+  g->pages = pages;  g->size = size;
+  return 0;
+}
+
+// open (and perhaps make) the region of that name: the global descriptor, or minus an error number
+long ushm_open (const char *name, long size, int flags) {
+  int n = 0;
+  while (name[n] && n < USHM_NAME) n++;
+  if (n == 0) return -E_INVAL;
+  if (n >= USHM_NAME) return -E_NAMETOOLONG;
+  for (int i = 0; i < MAX_USHM; i++)
+    if (regions[i].used && !regions[i].unlinked && same_name (regions[i].name, name)) {
+      if ((flags & O_CREAT_) && (flags & O_EXCL_)) return -E_EXIST;
+      regions[i].refs++;
+      return (FS_SHM << 8) | i;
+    }
+  if (!(flags & O_CREAT_)) return -E_NOENT;
+  if (size < 0) return -E_INVAL;
+  for (int i = 0; i < MAX_USHM; i++)
+    if (!regions[i].used) {
+      struct ushm *g = &regions[i];
+      for (int k = 0; k < USHM_NAME; k++) g->name[k] = name[k];
+      g->unlinked = 0;  g->refs = 1;  g->pages = 0;  g->size = 0;
+      long r = size ? region_grow (g, size) : 0;
+      if (r < 0) return r;
+      g->used = 1;
+      return (FS_SHM << 8) | i;
+    }
+  return -E_NOMEM;                                  // the table is full
+}
+
+// ftruncate: a bigger region, never a smaller one
+long ushm_resize (int gfd, long size) {
+  struct ushm *g = region_of (gfd);
+  if (!g || size < 0) return -E_INVAL;
+  if ((unsigned long) size == g->size) return 0;
+  if ((unsigned long) size < g->size) return -E_INVAL;
+  return region_grow (g, size);
+}
+
+int ushm_close (int gfd) {
+  struct ushm *g = region_of (gfd);
+  if (!g) return -1;
+  if (g->refs > 0) g->refs--;
+  region_check (g);
+  return 0;
+}
+
+int ushm_reopen (int gfd) {                         // dup and fork: one more descriptor
+  struct ushm *g = region_of (gfd);
+  if (g) g->refs++;
+  return gfd;
+}
+
+long ushm_unlink (const char *name) {
+  for (int i = 0; i < MAX_USHM; i++)
+    if (regions[i].used && !regions[i].unlinked && same_name (regions[i].name, name)) { regions[i].unlinked = 1;  region_check (&regions[i]);  return 0; }
+  return -E_NOENT;
+}
+
+long ushm_size (int gfd) { struct ushm *g = region_of (gfd); return g ? (long) g->size : -1; }
+unsigned ushm_pages (int gfd) { struct ushm *g = region_of (gfd); return g ? g->pages : 0; }
+u64 ushm_frame (int gfd, unsigned page) {           // the physical address of one page of the region (0: outside)
+  struct ushm *g = region_of (gfd);
+  return g && page < g->pages ? (u64) g->pfn[page] << 12 : 0;
+}
+@
+
+The glue in [[linux_abi.c]]: the name is checked like every string of a program; the descriptor is put into the first free place of the table of the process (not with
+[[gfd2pfd]]: that function gives the \emph{same} descriptor again when the global number is in the table already, and a program may open one region twice).
+[[mmap]] asks [[ushm_frame]] for every page and takes a reference; if the table of a process runs full half way the pages that were mapped are released again (all or nothing, as for every mapping).
+
+<<linux_abi.c: shared memory>>=
+static long linux_ushm_open (const char *name, long size, int flags) {
+  if (!user_string_ok ((u64) name)) return -LE_EFAULT;
+  TCB *t = &thread_table[thread_table[current_task].pid];
+  int pfd = 0;
+  while (pfd < MAX_PFD && t->files[pfd] != -1) pfd++;
+  if (pfd == MAX_PFD) return -LE_EMFILE;
+  long gfd = ushm_open (name, size, flags);
+  if (gfd < 0) return gfd;
+  t->files[pfd] = gfd;
+  return pfd;
+}
+
+static long linux_ushm_unlink (const char *name) {
+  if (!user_string_ok ((u64) name)) return -LE_EFAULT;
+  return ushm_unlink (name);
+}
+@
+
+\section{More sockets}
+\label{sec:guikernel:socks}
+
+A window server holds a listening socket and \emph{two} sockets for every client (the server end and, inside the kernel, the client end), so 16 sockets were enough for
+a handful of windows only. The table of chapter~\ref{ch:sockets} now has 64 entries ([[MAX_SOCKS]]); the datagram handlers of the UDP code, one small function per socket
+(a handler gets no argument that says which socket it serves), are made by the same macro up to number 63. The cost: a socket is about 4.7 KByte (the buffer of a socketpair is part of it), 64 of them
+take 300 KByte of the kernel's data. The loops that look for a free socket or a listener go over 64 entries instead of 16; the code of [[poll]] looks only at the sockets
+the program names, so a program with five sockets pays the same as before. The TCP table of the network stack (16 connections) is a limit of its own, and a local
+(\texttt{AF\_UNIX}) connection does not use it. [[make gui-kernel-test]] opens all 64 and checks that the 65th fails with \texttt{EMFILE}.
+
+\section{Keys to characters: \texttt{keymap.h}}
+\label{src:keymap.h}
+
+\texttt{/dev/input} reports \emph{keys} (the USB usage number, chapter~\ref{ch:input}), not letters: a program needs the layout to know that usage 0x1d with Shift is a capital Z on a US
+keyboard and a capital Y on a German one. The tables lived in [[usbhid.c]], where the terminal needs them. A window server needs the same tables, and if there were two copies
+they would one day disagree. So the tables are in a header with plain C types, [[keymap.h]]; the kernel's [[usbhid.c]] includes it and so does every program that wants it
+(\texttt{\#include "../keymap.h"}, like \texttt{input.h}).
+
+\texttt{keymap\_char (layout, usage, mods, caps, numlock)} returns the Unicode code point that the key produces, or 0 (the key is not a character: arrows, function keys,
+modifiers). [[mods]] is the modifier byte of the USB report, one bit per key: 0x01 left Ctrl, 0x02 left Shift, 0x04 left Alt, 0x08 left GUI, 0x10 right Ctrl, 0x20 right Shift, 0x40 right Alt (AltGr), 0x80 right GUI.
+A program that reads \texttt{/dev/input} builds this byte itself from the events of the keys 0xE0 to 0xE7 (bit $n$ of the byte is the key $0xE0+n$). Caps Lock changes letters only; Num Lock decides whether the keypad
+types digits.
+With the German layout AltGr gives \texttt{@ \{ [ ] \} \textbackslash{} \~{} | €} and two exponents. The layout of the console is chosen with [[keymap=us]] or [[keymap=de]] on the command line;
+a program asks for it with the [[ioctl]] [[INPUT_GETLAYOUT]] (0x4681) on \texttt{/dev/input}: 0 is German, 1 is US.
+
+Two things are left out. \emph{Dead keys} (the accent key that waits for the next letter) do not exist: the keys give the accent itself, as they always did on the console. And Ctrl, Alt and the cursor keys
+do \emph{not} change the result: the terminal turns a letter into a control code in [[usbhid.c]], a window server will have its own idea of what Ctrl+C means.
+
+[[keymap_utf8]] writes a code point as UTF-8 (1 to 4 bytes, no terminating zero) and returns the length.
+
+<<keymap.h>>=
+#ifndef KEYMAP_H
+#define KEYMAP_H
+
+#define KEYMAP_DE 0                              // the layouts (the number that INPUT_GETLAYOUT returns)
+#define KEYMAP_US 1
+#define INPUT_GETLAYOUT 0x4681                   // ioctl on /dev/input: *(int *) arg = the layout of the console
+
+#define KM_LSHIFT 0x02                           // bits of the modifier byte of a USB keyboard report
+#define KM_RSHIFT 0x20
+#define KM_RALT   0x40                           // AltGr on the German layout
+
+// usage numbers 0x04 .. 0x38: a to z, 1 to 9 and 0, Enter, Esc, Backspace, Tab, Space, - = [ ] \ # ; ' ` , . /
+static const char km_us_plain[] = "abcdefghijklmnopqrstuvwxyz1234567890\r\033\177\t -=[]\\#;'`,./";
+static const char km_us_shift[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\033\177\t _+{}|~:\"~<>?";
+
+static inline unsigned km_us (int u, int shift) { return (unsigned char) (shift ? km_us_shift : km_us_plain)[u - 4]; }
+
+static inline unsigned km_de (int u, int shift, int altgr) {          // the German layout: y and z swapped, the digits and the symbols are elsewhere
+  if (u == 0x1c) u = 0x1d; else if (u == 0x1d) u = 0x1c;       // Y <-> Z
+  if (u >= 0x1e && u <= 0x27) {
+    static const char sh[] = "!\"\0$%&/()=";                   // the third one is the paragraph sign, below
+    int i = u - 0x1e;
+    if (altgr) { static const unsigned ag[] = { 0, 0, 0xb2, 0xb3, 0, 0, '{', '[', ']', '}' }; return ag[i]; }
+    if (shift) return i == 2 ? 0xa7 : (unsigned char) sh[i];
+  }
+  switch (u) {
+    case 0x14: if (altgr) return '@'; break;                   // Q
+    case 0x08: if (altgr) return 0x20ac; break;                // E
+    case 0x2d: return altgr ? '\\' : shift ? '?' : 0xdf;       // sz
+    case 0x2e: return shift ? '`' : '\'';                      // the acute key (no dead keys)
+    case 0x2f: return shift ? 0xdc : 0xfc;                     // u umlaut
+    case 0x30: return altgr ? '~' : shift ? '*' : '+';
+    case 0x31: case 0x32: return shift ? '\'' : '#';
+    case 0x33: return shift ? 0xd6 : 0xf6;                     // o umlaut
+    case 0x34: return shift ? 0xc4 : 0xe4;                     // a umlaut
+    case 0x35: return shift ? 0xb0 : '^';
+    case 0x36: return shift ? ';' : ',';
+    case 0x37: return shift ? ':' : '.';
+    case 0x38: return shift ? '_' : '-';
+    case 0x64: return altgr ? '|' : shift ? '>' : '<';         // the key left of Y on an ISO keyboard
+    default: break;
+  }
+  return km_us (u, shift);
+}
+
+// the code point of a key, 0 if it is none
+static inline unsigned keymap_char (int layout, int usage, int mods, int caps, int numlock) {
+  int shift = (mods & (KM_LSHIFT | KM_RSHIFT)) != 0;
+  int altgr = layout == KEYMAP_DE && (mods & KM_RALT);
+  if (usage >= 0x04 && usage <= 0x38) {
+    int letter = usage <= 0x1d;
+    return layout == KEYMAP_DE ? km_de (usage, shift ^ (caps && letter), altgr) : km_us (usage, shift ^ (caps && letter));
+  }
+  if (usage == 0x64 && layout == KEYMAP_DE) return km_de (usage, shift, altgr);
+  if (usage >= 0x54 && usage <= 0x63) {                        // the keypad: without Num Lock the keys 1 to 9, 0 and . move the cursor
+    static const char pad[] = "/*-+\r1234567890.";
+    if (usage >= 0x59 && !numlock) return 0;
+    return pad[usage - 0x54];
+  }
+  return 0;
+}
+
+static inline int keymap_utf8 (unsigned cp, char *out) {
+  if (cp < 0x80) { out[0] = cp;  return 1; }
+  if (cp < 0x800) { out[0] = 0xc0 | (cp >> 6);  out[1] = 0x80 | (cp & 63);  return 2; }
+  if (cp < 0x10000) { out[0] = 0xe0 | (cp >> 12);  out[1] = 0x80 | ((cp >> 6) & 63);  out[2] = 0x80 | (cp & 63);  return 3; }
+  out[0] = 0xf0 | (cp >> 18);  out[1] = 0x80 | ((cp >> 12) & 63);  out[2] = 0x80 | ((cp >> 6) & 63);  out[3] = 0x80 | (cp & 63);  return 4;
+}
+#endif
+@
+
+The host test [[tools/keymap_test.c]] includes the header and checks letters, digits, Shift, Caps Lock, AltGr, the umlauts, the keypad and the UTF-8 writer for both layouts; and, in the
+kernel, \texttt{usbhid.c} types exactly these characters into the terminal (the test of the keyboard, \texttt{make input-test}, still passes).
+
+\section{The owner of the screen and the keyboard}
+\label{sec:guikernel:owner}
+
+Two programs that draw on the same screen, or two that read the same keys, get in each other's way: the console writes its text over a window, and what the user types in
+a window also reaches the shell behind it. A window system therefore needs the idea of an \emph{owner}. Linux has virtual terminals for this; Ulix has a single, much simpler
+rule (issue \#165):
+
+\begin{itemize}
+\item The ioctl [[FBIOULIX_TAKE]] (0x4680, a number of our own) on [[/dev/fb0]] makes the caller the owner. A second one, from anybody (also the owner), fails with
+  \texttt{EBUSY}. The caller has to have the screen open, but it does not have to have mapped it yet. (The ioctl is also accepted on [[/dev/input]], see below.)
+\item While there is an owner, the console \emph{keeps running}: [[fbcon_putch]] goes on changing the grid of cells (the grid is the truth, see above), but nothing is drawn, and a
+  scroll moves cells, not pixels. [[usbhid.c]] does not give the keys to the terminal ([[input_grabbed]]); the events of [[/dev/input]] still come, and the owner reads them.
+  The ring of events is emptied at the moment of taking, so that old keys do not reach the new owner. Caps Lock and Num Lock still work (their LEDs are the keyboard's business, not the terminal's).
+\item The owner ends when its process closes the last descriptor of [[/dev/fb0]] (and of [[/dev/input]]), ends, or is killed. The kernel does not need a hook in each of these places: once per tick the
+  timer code asks [[owner_tick]] whether the owner is still alive \emph{and} still has the screen open, which also covers a process that was killed in a way that skips the
+  normal close. At most 10~ms later the kernel clears the screen (what the program left there is gone), draws the whole console again from the grid ([[repaint]]), and the
+  keys type again. The console shows what it would have shown without the program: nothing that the shell printed meanwhile is lost.
+\item A child that inherited the descriptor does not own the screen. If the owner ends while its child still has the descriptor open, the console comes back anyway: the owner is the process, not the file.
+\item \textbf{Ctrl+Alt+Backspace} kills the owner (\texttt{SIGKILL}), whatever it does and whether it still reads its events. It is checked in the keyboard code before anything else, so a window server that has hung does not need the power switch.
+  (Without an owner the key is an ordinary Backspace.)
+\end{itemize}
+
+The owner is a process id, one \texttt{int} that is written with a compare-and-swap (two CPUs may try at once). It lives in [[input.c]] and not in the screen code, because the keyboard is half of it: on a machine
+without a screen (the emulator \texttt{virt}, until it has \texttt{ramfb}) the same ioctl on \texttt{/dev/input} makes the caller the owner of the keyboard alone, and the test of the keyboard part runs there.
+Nothing in the owner code sleeps: it runs from the timer interrupt. The repaint takes a few milliseconds on the emulator and longer on the board (the screen is not cached), but it happens only when a program ends.
+
+<<input.c: owner>>=
+// Who owns the screen and the keyboard (chapter "Kernel Support for a Window Server"): a process id, 0 = nobody
+static int owner = 0;
+extern int owner_files_open (int pid);                             // pipes.c: is the process alive, and does it have /dev/fb0 or /dev/input open?
+extern void fbcon_suspend (void), fbcon_resume (void);             // fbcon.c: stop drawing the console / draw it again from its cells (nothing without a screen)
+
+int input_grabbed (void) { return __atomic_load_n (&owner, __ATOMIC_ACQUIRE) != 0; }
+int fb_owner_pid (void) { return __atomic_load_n (&owner, __ATOMIC_ACQUIRE); }
+
+// FBIOULIX_TAKE: 0, or -16 (EBUSY) if somebody owns the screen and the keyboard already
+int owner_take (int pid) {
+  int none = 0;
+  if (!__atomic_compare_exchange_n (&owner, &none, pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -16;
+  fbcon_suspend ();                                                // from here on the program draws, the console only keeps its cells
+  input_flush ();                                                  // keys of the time before do not belong to the new owner
+  return 0;
+}
+
+// once per timer tick (arch_clock_tick in arch_clock.c): is the owner still there, and does it still have /dev/fb0 or /dev/input open?
+void owner_tick (void) {
+  int pid = __atomic_load_n (&owner, __ATOMIC_ACQUIRE);
+  if (!pid) return;
+  int open = owner_files_open (pid);
+  if (open) return;
+  fbcon_resume ();                                                 // the console is on the screen again (a few milliseconds, see below)
+  __atomic_store_n (&owner, 0, __ATOMIC_RELEASE);                  // and the keys type into the terminal again
+}
+@
+
+<<fbcon.c: owner>>=
+// the screen belongs to a program (owner_take) or is the console's again (owner_tick); both in input.c
+void fbcon_suspend (void) { if (fbcon_active) painting = 0; }
+
+void fbcon_resume (void) {
+  if (!fbcon_active) return;
+  for (u64 *q = (u64 *) fb.base; q < (u64 *) (fb.base + fb.size); q++) *q = 0;      // what the program drew (also the margin right and below the last cell)
+  fb_clean (fb.base, fb.size);
+  painting = 1;
+  cursor_drawn = 0;
+  repaint ();                                                      // every cell, from the grid
+  cursor_show ();
+}
+@
+
+[[pipes.c]] knows the table of the files of a process; it answers the question of the tick:
+
+<<pipes.c: owner>>=
+// does the process still exist, and does it have /dev/fb0 or /dev/input open? (input.c: owner_tick)
+int owner_files_open (int pid) {
+  if (pid < 3 || pid >= MAX_THREADS) return 0;
+  TCB *t = &thread_table[pid];
+  if (!t->used || t->state == TSTATE_EXIT || t->state == TSTATE_ZOMBIE) return 0;
+  for (int pfd = 0; pfd < MAX_PFD; pfd++) if (is_fbdev (t->files[pfd]) || is_input (t->files[pfd])) return 1;
+  return 0;
+}
+@
+
+The two ioctls are answered in [[linux_ioctl]] (chapter on musl); [[INPUT_GETLAYOUT]] is for the keyboard layout (section~\ref{src:keymap.h}).
+\section{The shim for programs: \texttt{libc/ushm.h}}
+\label{src:libc/ushm.h}
+
+A program calls the system calls through [[syscall ()]], as it does for the semaphores. The header wraps them, and it gives the POSIX names [[shm_open]] and [[shm_unlink]] to the same
+calls (musl's own [[shm_open]] makes a file in [[/dev/shm]], which on Ulix is a file of the disk and not shared memory at all: see section 36 of \texttt{ARM64-PORT.md}). The names of musl are
+hidden by a macro that the header sets \emph{after} the system headers, so a program only has to include this file last. [[shm_open]] has no size: make a region with it,
+then [[ftruncate]], then [[mmap]] --- the usual order.
+
+<<libc/ushm.h>>=
+#ifndef USHM_H
+#define USHM_H
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+
+#define USHM_OPEN   651                          // the system calls of Ulix (linux_abi.c)
+#define USHM_UNLINK 652
+
+// the region of that name; with O_CREAT a new one of that many bytes (0: use ftruncate later). A file descriptor, or -1 and errno
+static inline int ushm_open (const char *name, long size, int flags) { return syscall (USHM_OPEN, name, size, flags); }
+static inline int ushm_unlink (const char *name) { return syscall (USHM_UNLINK, name); }
+
+// POSIX
+static inline int ulix_shm_open (const char *name, int oflag, mode_t mode) { (void) mode;  return ushm_open (name, 0, oflag); }
+#define shm_open   ulix_shm_open
+#define shm_unlink ushm_unlink
+#endif
+@
+
+\section{Tests of shared memory: \texttt{libc/shmtest.c}}
+\label{src:libc/shmtest.c}
+
+[[shmtest]] runs the checks one after the other. The important one makes a region, writes a pattern into it and starts \emph{another program} (\texttt{fork} and \texttt{exec} of itself with an argument): the second program has a new
+address space and nothing from the first, it finds the region by its name, maps it, sees the pattern and answers in the second page. A \emph{killed} process must give its mapping back (the test counts
+the free frames of the system before and after, with the book's system call 509; a few frames come back late, the kernel stack and the page tables of a process that has ended are freed when the next process starts, so the test allows 8), and so must a region that is unlinked while it is still mapped.
+
+<<libc/shmtest.c>>=
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <time.h>
+#include <sys/wait.h>
+#include "ushm.h"                                // (last: it renames shm_open)
+
+static int fails = 0;
+#define CHECK(c, msg) do { if (c) printf ("  user ok:   %s\n", msg); \
+                           else { printf ("  user FAIL: %s\n", msg); fails++; } } while (0)
+
+static void nap (int ms) { struct timespec t = { 0, ms * 1000000L }; nanosleep (&t, 0); }
+static long free_frames (void) { return syscall (1024 + 509); }          // the book's get_free_frames
+
+// the other program: no argument of the first one except its name
+static int child (const char *mode) {
+  int fd = ushm_open ("/shmtest/a", 0, 0);                              // no O_CREAT: the region must be there
+  if (fd < 0) return 2;
+  volatile unsigned char *p = mmap (0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) return 3;
+  if (strcmp (mode, "echo") == 0) {
+    for (int i = 0; i < 4096; i++) if (p[i] != (unsigned char) (i * 7 + 1)) return 4;       // the pattern of the parent
+    for (int i = 0; i < 4096; i++) p[4096 + i] = (unsigned char) ~p[i];                      // the answer
+    return 0;
+  }
+  p[0] = 1;                                                              // "hold": say that the mapping exists and wait to be killed
+  for (;;) nap (100);
+}
+
+static int run (const char *mode) {
+  pid_t pid = fork ();
+  if (pid == 0) { execl ("/musl/shmtest", "shmtest", mode, (char *) 0);  _exit (9); }
+  return pid;
+}
+
+int main (int argc, char **argv) {
+  if (argc > 1) return child (argv[1]);
+  long before = free_frames ();
+
+  int fd = ushm_open ("/shmtest/a", 8192, O_CREAT | O_EXCL);
+  CHECK (fd >= 0, "ushm_open makes a region of 8192 bytes");
+  CHECK (ushm_open ("/shmtest/a", 8192, O_CREAT | O_EXCL) < 0 && errno == EEXIST, "O_CREAT | O_EXCL of an existing name fails with EEXIST");
+  CHECK (ushm_open ("/shmtest/none", 0, 0) < 0 && errno == ENOENT, "a name that does not exist (no O_CREAT) fails with ENOENT");
+  struct stat st;
+  CHECK (fstat (fd, &st) == 0 && st.st_size == 8192, "fstat shows the size");
+  volatile unsigned char *p = mmap (0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK (p != MAP_FAILED, "mmap of the descriptor");
+  int zero = 1;
+  for (int i = 0; i < 8192; i++) if (p[i]) zero = 0;
+  CHECK (zero, "a new region is filled with zeros");
+  CHECK (mmap (0, 8192, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EINVAL, "MAP_PRIVATE is refused");
+  CHECK (mmap (0, 12288, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED, "a mapping longer than the region is refused");
+
+  for (int i = 0; i < 4096; i++) p[i] = (unsigned char) (i * 7 + 1);
+  int pid = run ("echo"), status = 0;
+  CHECK (pid > 0 && waitpid (pid, &status, 0) == pid && WIFEXITED (status), "a second program (fork and exec, nothing in common) ends");
+  CHECK (WIFEXITED (status) && WEXITSTATUS (status) == 0, "it opened the region by its name and saw the pattern");
+  int answer = 1;
+  for (int i = 0; i < 4096; i++) if (p[4096 + i] != (unsigned char) ~p[i]) answer = 0;
+  CHECK (answer, "and its writes are in my mapping (two unrelated processes share the frames)");
+
+  int d = dup (fd);                                                      // another descriptor of the same region
+  CHECK (d >= 0 && close (fd) == 0, "dup and close of a descriptor");
+  CHECK (ushm_unlink ("/shmtest/a") == 0 && ushm_unlink ("/shmtest/a") < 0 && errno == ENOENT, "ushm_unlink removes the name (once)");
+  CHECK (ushm_open ("/shmtest/a", 0, 0) < 0 && errno == ENOENT, "the name is gone");
+  CHECK (p[100] == (unsigned char) (100 * 7 + 1), "the mapping still works after the unlink");
+  CHECK (fstat (d, &st) == 0 && st.st_size == 8192, "the duplicate still has the region");
+  CHECK (munmap ((void *) p, 8192) == 0, "munmap");
+  CHECK (close (d) == 0, "the last descriptor is closed: the region is freed");
+  nap (200);
+  printf ("  frames: %ld before, %ld now\n", before, free_frames ());
+  CHECK (free_frames () >= before - 8, "all frames are back (exit of a program, unlink, munmap, close)");
+
+  // the size comes later: ftruncate (and shm_open, the POSIX names)
+  fd = shm_open ("/shmtest/b", O_CREAT | O_RDWR, 0600);
+  CHECK (fd >= 0 && fstat (fd, &st) == 0 && st.st_size == 0, "shm_open makes an empty region");
+  CHECK (mmap (0, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED, "an empty region cannot be mapped");
+  CHECK (ftruncate (fd, 3 * 4096 - 5) == 0 && fstat (fd, &st) == 0 && st.st_size == 3 * 4096 - 5, "ftruncate gives it a size");
+  CHECK (ftruncate (fd, 4096) < 0 && errno == EINVAL, "a region cannot be made smaller");
+  CHECK (ftruncate (fd, 17L * 1024 * 1024) < 0, "more than 16 MByte is refused");
+  unsigned char *q = mmap (0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK (q != MAP_FAILED, "mmap after ftruncate");
+  q[3 * 4096 - 1] = 0x5a;
+  unsigned char *q2 = mmap (0, 4096, PROT_READ, MAP_SHARED, fd, 2 * 4096);          // the third page, with an offset
+  CHECK (q2 != MAP_FAILED && q2[4095] == 0x5a, "a mapping with an offset sees the same page");
+  pid = fork ();                                                          // fork keeps the sharing
+  if (pid == 0) { q[0] = 0x42;  _exit (0); }
+  waitpid (pid, 0, 0);
+  CHECK (q[0] == 0x42, "a child made by fork writes into the same frames");
+  munmap (q, 3 * 4096);  munmap (q2, 4096);  close (fd);
+  CHECK (shm_unlink ("/shmtest/b") == 0, "shm_unlink");
+
+  // a program that is killed while it has the region mapped gives everything back
+  long f0 = free_frames ();
+  fd = ushm_open ("/shmtest/a", 64 * 4096, O_CREAT);
+  p = mmap (0, 64 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK (p != MAP_FAILED && free_frames () <= f0 - 64, "64 pages of a new region are taken from the allocator");
+  pid = run ("hold");
+  for (int i = 0; i < 100 && !p[0]; i++) nap (50);
+  CHECK (p[0] == 1, "the second program has mapped the region (and says so through it)");
+  kill (pid, SIGKILL);
+  waitpid (pid, &status, 0);
+  CHECK (WIFSIGNALED (status), "it is killed");
+  munmap ((void *) p, 64 * 4096);  close (fd);  ushm_unlink ("/shmtest/a");
+  nap (300);
+  CHECK (free_frames () >= f0 - 8, "the frames are back although a process died with the mapping");
+
+  // no more regions than 32, and none that is too big for the RAM
+  int n = 0, fds[40];
+  for (int i = 0; i < 40; i++) { char name[24];  sprintf (name, "/shmtest/n%d", i);  fds[i] = ushm_open (name, 4096, O_CREAT);  if (fds[i] >= 0) n++; }
+  CHECK (n == 32, "the table has 32 regions");
+  for (int i = 0; i < 40; i++) if (fds[i] >= 0) { char name[24];  sprintf (name, "/shmtest/n%d", i);  close (fds[i]);  ushm_unlink (name); }
+  int big = ushm_open ("/shmtest/big", 16L * 1024 * 1024, O_CREAT);
+  CHECK (big >= 0 || errno == ENOMEM, "a region of 16 MByte is accepted, or refused with ENOMEM (RAM budget: at most half of the free frames)");
+  if (big >= 0) close (big);
+  ushm_unlink ("/shmtest/big");
+
+  printf ("shmtest: %s\n", fails ? "FAILED" : "all checks passed");
+  return fails != 0;
+}
+@
+
+\section{Tests of the owner, the keys and the sockets: \texttt{libc/gktest.c}}
+\label{src:libc/gktest.c}
+
+One program with four modes; [[tools/gui_kernel_test.py]] starts them and looks at the serial line, a screen dump and the keys it sends through the monitor of qemu.
+
+\begin{description}
+\item[\texttt{gktest screen [seconds]}] opens [[/dev/fb0]], takes the screen, checks that a second take fails with \texttt{EBUSY}, paints the whole screen blue and prints a line while it owns the screen
+  (this line must be in the console after the program has ended, because the cells go on changing). After the given time it ends; the descriptor is closed by the exit.
+\item[\texttt{gktest kill}] does the same in a second program and \emph{kills} it with \texttt{SIGKILL} after the test has seen the blue screen: the console has to come back although nobody closed anything.
+\item[\texttt{gktest keys}] takes the keyboard (the same ioctl on [[/dev/input]]), prints the events it gets (key repeat as ``repeat'') until Escape is released. The test sends keys and Ctrl+Alt+Backspace.
+\item[\texttt{gktest socks}] makes 20 connections to a named socket at the same time (41 sockets), polls them and fills the table up to its limit.
+\end{description}
+
+<<libc/gktest.c>>=
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "../input.h"
+#include "../keymap.h"
+#include "ushm.h"
+
+#define FBIOULIX_TAKE 0x4680
+struct var_info { uint32_t xres, yres, rest[38]; };
+struct fix_info { char id[16];  unsigned long smem_start;  uint32_t smem_len, type, type_aux, visual;  uint16_t xpanstep, ypanstep, ywrapstep;  uint32_t line_length;  uint8_t rest[28]; };
+static int fails = 0;
+#define CHECK(c, msg) do { if (c) printf ("gk: ok:   %s\n", msg); else { printf ("gk: FAIL: %s\n", msg); fails++; } } while (0)
+
+static void nap (int ms) { struct timespec t = { 0, ms * 1000000L }; nanosleep (&t, 0); }
+
+// the screen: take it, paint it blue, keep it for a while. flag: a byte of shared memory that says "I own the screen" (0: none)
+static int screen (int seconds, volatile unsigned char *flag) {
+  struct var_info var;  struct fix_info fix;
+  int fd = open ("/dev/fb0", O_RDWR);
+  if (fd < 0 || ioctl (fd, 0x4600, &var) || ioctl (fd, 0x4602, &fix)) { puts ("gk: no screen");  return 1; }
+  CHECK (ioctl (fd, FBIOULIX_TAKE, 0) == 0, "FBIOULIX_TAKE: this process owns the screen");
+  int again = ioctl (fd, FBIOULIX_TAKE, 0);
+  CHECK (again < 0 && errno == EBUSY, "a second FBIOULIX_TAKE fails with EBUSY");
+  uint8_t *px = mmap (0, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (px == MAP_FAILED) { puts ("gk: mmap failed");  return 1; }
+  for (unsigned y = 0; y < var.yres; y++) { uint32_t *line = (uint32_t *) (px + (size_t) y * fix.line_length);  for (unsigned x = 0; x < var.xres; x++) line[x] = 0x0000ff; }
+  puts ("gk: owner text, drawn while the program owns the screen (only in the cells)");
+  printf ("gk: screen is blue (%u x %u)\n", var.xres, var.yres);
+  fflush (stdout);
+  if (flag) *flag = 1;
+  sleep (seconds);
+  puts ("gk: screen program ends");
+  return fails != 0;
+}
+
+static int killer (void) {                                       // a second program owns the screen, and is killed
+  int fd = ushm_open ("/gk/flag", 4096, O_CREAT);
+  volatile unsigned char *flag = mmap (0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  pid_t pid = fork ();
+  if (pid == 0) { execl ("/musl/gktest", "gktest", "screen-flag", (char *) 0);  _exit (9); }
+  for (int i = 0; i < 400 && !flag[0]; i++) nap (50);
+  CHECK (flag[0] == 1, "the other program owns the screen");
+  sleep (2);                                                       // (time for a screen dump)
+  kill (pid, SIGKILL);
+  int status;  waitpid (pid, &status, 0);
+  CHECK (WIFSIGNALED (status), "it was killed (nobody closed the screen)");
+  puts ("gk: owner killed");
+  fflush (stdout);
+  ushm_unlink ("/gk/flag");
+  sleep (2);
+  puts ("gk: kill test ends");
+  return fails != 0;
+}
+
+static int keys (void) {                                           // the keyboard of the owner
+  int fd = open ("/dev/input", O_RDONLY);
+  CHECK (fd >= 0, "open /dev/input");
+  int layout = -1;
+  CHECK (ioctl (fd, INPUT_GETLAYOUT, &layout) == 0 && (layout == KEYMAP_DE || layout == KEYMAP_US), "INPUT_GETLAYOUT");
+  printf ("gk: layout %d\n", layout);
+  CHECK (ioctl (fd, FBIOULIX_TAKE, 0) == 0, "FBIOULIX_TAKE on /dev/input: this process owns the keyboard");
+  CHECK (ioctl (fd, FBIOULIX_TAKE, 0) < 0 && errno == EBUSY, "a second take fails with EBUSY");
+  puts ("gk: keys ready");
+  fflush (stdout);
+  struct input_event e[8];
+  int mods = 0;
+  for (;;) {
+    int n = read (fd, e, sizeof e);
+    if (n <= 0) break;
+    for (int i = 0; i < n / (int) sizeof e[0]; i++) {
+      struct input_event *v = &e[i];
+      if (v->type != INPUT_KEY) continue;
+      if (v->code >= 0xe0 && v->code <= 0xe7) { if (v->value) mods |= 1 << (v->code - 0xe0);  else mods &= ~(1 << (v->code - 0xe0)); }
+      unsigned cp = v->value ? keymap_char (layout, v->code, mods, 0, 1) : 0;
+      char u8[5] = { 0 };  if (cp >= 32) keymap_utf8 (cp, u8);
+      printf ("gk: key %d %s%s%s\n", v->code, v->value == INPUT_REPEAT ? "repeat" : v->value ? "down" : "up", u8[0] ? " char " : "", u8);
+      fflush (stdout);
+      if (v->code == 0x29 && !v->value) { puts ("gk: keys end");  return 0; }
+    }
+  }
+  return 1;
+}
+
+static int socks (void) {
+  struct sockaddr_un a = { AF_UNIX };
+  strcpy (a.sun_path, "/tmp/gk.sock");
+  unlink (a.sun_path);
+  int srv = socket (AF_UNIX, SOCK_STREAM, 0);
+  CHECK (srv >= 0 && bind (srv, (struct sockaddr *) &a, sizeof a) == 0 && listen (srv, 4) == 0, "a named socket listens");
+  int cl[20], sv[20], ok = 1;
+  for (int i = 0; i < 20; i++) {
+    cl[i] = socket (AF_UNIX, SOCK_STREAM, 0);
+    if (cl[i] < 0 || connect (cl[i], (struct sockaddr *) &a, sizeof a) != 0) { ok = 0;  break; }
+    sv[i] = accept (srv, 0, 0);
+    if (sv[i] < 0) { ok = 0;  break; }
+    char b = 'A' + i;
+    if (write (cl[i], &b, 1) != 1) ok = 0;
+  }
+  CHECK (ok, "20 clients are connected at once (41 sockets: more than the 16 of before)");
+  struct pollfd p[20];
+  for (int i = 0; i < 20; i++) { p[i].fd = sv[i];  p[i].events = POLLIN;  p[i].revents = 0; }
+  struct timespec t0, t1;  clock_gettime (CLOCK_MONOTONIC, &t0);
+  int ready = 0;
+  for (int k = 0; k < 200; k++) ready = poll (p, 20, 0);
+  clock_gettime (CLOCK_MONOTONIC, &t1);
+  long us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
+  printf ("gk: 200 polls of 20 sockets took %ld us\n", us);
+  CHECK (ready == 20, "poll sees data on all 20 server ends");
+  CHECK (us < 2000000, "poll of 20 of 64 sockets is fast enough");
+  int got = 1;
+  for (int i = 0; i < 20; i++) { char b = 0;  if (read (sv[i], &b, 1) != 1 || b != 'A' + i) got = 0; }
+  CHECK (got, "every server end reads the byte of its own client");
+  int fds[80], n = 0;
+  for (; n < 80; n++) { fds[n] = socket (AF_UNIX, SOCK_STREAM, 0);  if (fds[n] < 0) break; }
+  int e = errno;
+  printf ("gk: %d more sockets could be made\n", n);
+  CHECK (n < 80 && e == EMFILE, "the table ends with EMFILE");
+  CHECK (n + 41 >= 55 && n + 41 <= 64, "the table has 64 entries (some belong to the system)");
+  for (int i = 0; i < n; i++) close (fds[i]);
+  CHECK (socket (AF_UNIX, SOCK_STREAM, 0) >= 0, "a closed socket makes room");
+  unlink (a.sun_path);
+  printf ("gk: socks %s\n", fails ? "FAILED" : "all checks passed");
+  return fails != 0;
+}
+
+int main (int argc, char **argv) {
+  const char *mode = argc > 1 ? argv[1] : "";
+  if (strcmp (mode, "screen") == 0) return screen (argc > 2 ? atoi (argv[2]) : 3, 0);
+  if (strcmp (mode, "screen-flag") == 0) {
+    int fd = ushm_open ("/gk/flag", 0, 0);
+    volatile unsigned char *flag = mmap (0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    return screen (600, flag);
+  }
+  if (strcmp (mode, "kill") == 0) return killer ();
+  if (strcmp (mode, "keys") == 0) return keys ();
+  if (strcmp (mode, "socks") == 0) return socks ();
+  puts ("usage: gktest screen [seconds] | kill | keys | socks");
+  return 1;
+}
+@

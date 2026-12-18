@@ -174,3 +174,8 @@ libc/wificonf.h
 libc/wifisetup.c
 libc/wifid.c
 etc/rc.d/wifid
+ushm.c
+keymap.h
+libc/shmtest.c
+libc/ushm.h
+libc/gktest.c
