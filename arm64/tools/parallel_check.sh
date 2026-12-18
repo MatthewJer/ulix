@@ -47,6 +47,7 @@ JOBLIST=(
   "input|/dev/input: key and mouse events with read, poll and select|input|virt||128"
   "audio|/dev/audio and the program play (null driver), the ring buffer on the host|audio|virt||128"
   "mixer|the sound mixer: named AF_UNIX sockets, two clients at once through mixd (frame count of the longer stream, saturating sum, volumes, 44100 Hz converted), mixd_enable at boot|mixer|virt||128"
+  "pty|pool of pseudo terminals: two shells at once on pairs, own sizes and SIGWINCH, hang-up, a killed holder (ordinary user)|pty|virt||128"
   "fbmap|frame buffer mapped into a process on raspi4b, screen dump|fbmap|raspi4b||128"
   "dtram|memory banks of the device trees of 1 to 8 GByte Pis (on the host)|dtram|host||128"
   "daemon|services: service and daemon, /etc/rc.d, pid file, a daemon on its own terminal, started at boot by rc.conf|daemon|virt||128"
@@ -101,14 +102,15 @@ if [ "$1" = "--job" ]; then
       QEMU_BOARD=rpi4 HAVE_DISK2=1 HAVE_DISK3=1 QEMU_PORT=$port python3 tools/$script.py $img sd.img > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
       [ $rc -eq 0 ] && grep -q "all passed" <<< "$sum" && st=ok || st=FAILED ;;
-    usbhot|usbaudio|input|audio|mixer|fbmap|dtram)
+    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram)
       case $kind in
         usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbaudio) python3 tools/usbaudio_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         input) python3 tools/input_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         audio) { mkdir -p gen && cc -Wall -Werror -I. -o gen/audio_ring_test tools/audio_ring_test.c && gen/audio_ring_test && cc -Wall -Werror -I. -o gen/hdmi_audio_test tools/hdmi_audio_test.c && gen/hdmi_audio_test && python3 tools/audio_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
         mixer) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/mixcore_test tools/mixcore_test.c -lm && gen/mixcore_test && python3 tools/mixer_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
-        fbmap) python3 tools/fbmap_test.py kernel8-shell.img sd.img > "$log" 2>&1 ;;
+        pty) python3 tools/pty_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        fbmap) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/termcore_test tools/termcore_test.c && gen/termcore_test && python3 tools/fbmap_test.py kernel8-shell.img sd.img; } > "$log" 2>&1 ;;
         dtram) sh tools/dt_host_test.sh > "$log" 2>&1 ;;
       esac
       rc=$?; sum=$(tail -1 "$log")

@@ -13,7 +13,7 @@ SYSROOT = $(abspath $(B)/sysroot)
 # the flags of the kernel's user space: no PIC, no outlined atomics (they need a run-time check of the CPU features)
 CFLAGS = -O1 -g0 -fno-pic -mno-outline-atomics -std=gnu11 -Wall
 
-PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest
+PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool
 ARCHIVE ?= 1
 ifeq ($(ARCHIVE),1)
 PROGS += bsdtar bsdunzip
@@ -60,6 +60,7 @@ $(B)/%.o: %.c $(SYSROOT)/lib/libc.a
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) -nostdinc -isystem $(SYSROOT)/include -isystem $(shell $(CC) -print-file-name=include) -c -o $@ $<
 $(B)/play.o $(B)/mixd.o $(B)/mixctl.o $(B)/mixtest.o: mixer.h mixcore.h
+$(B)/ptypool.o: ulixpty.h
 $(B)/wifisetup.o $(B)/wifid.o: ulixwifi.h wificonf.h ../wifiabi.h
 $(B)/shmtest.o $(B)/gktest.o: ushm.h ../input.h ../keymap.h
 

@@ -354,7 +354,7 @@ void fbcon_resume (void) {
   fb_clean (fb.base, fb.size);
   painting = 1;
   cursor_drawn = 0;
-  repaint ();                                                      // every cell, from the grid
+  on_repaint (&tc);                                                // every cell, from the grid of termcore (draw_cell paints again now)
   cursor_show ();
 }
 @

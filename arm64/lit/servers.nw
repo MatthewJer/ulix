@@ -247,7 +247,7 @@ first one is still connected (it has to wait: the server serves one client at a 
 that connects and leaves without a word, and one that sends 20000 bytes (more than the buffers of TCP hold). A boot with the default
 (\texttt{echod} off) must not answer on the port.
 
-\section{A pseudo terminal: \texttt{pty\_attach}, \texttt{pty\_read}, \texttt{pty\_write}}
+\section{Pseudo terminals: \texttt{pty\_attach}, \texttt{pty\_read}, \texttt{pty\_write}, and a pool of pairs}
 \label{src:pty.c}
 
 A network server that offers a login does one more thing than moving bytes: it must be the \emph{keyboard and the screen of a terminal}.
@@ -262,11 +262,16 @@ terminals, and a student can read all of it on three pages. The kernel already h
 \texttt{telnet\_putch}); this section is that code, made available to programs.
 
 \begin{quote}\begin{verbatim}
+    the servers (telnetd, sshd): one of the terminals 0 to 4, root only; the calls know "my terminal"
     pty_attach (vt)        take the terminal vt (0 to 4): 0 = ok, -1 = somebody has it, -2 = only root, -3 = no such terminal (632)
     pty_read (&m)          m.buf, m.len, m.timeout_ms: the output of the terminal: its length, 0 = time over, -1 = you do not hold it (633)
     pty_write (&m)         m.buf, m.len: keys for the terminal, as if they were typed: m.len, or -1 (634)
     pty_hangup ()          end all programs on the terminal and let it go (635)
     pty_winsize (rows, cols)   the size of the client's window: 0 = ok, -1 = refused; programs of the session get SIGWINCH when it changes (636)
+
+    a pool of eight pairs (any user): the number n (0 to 7) says which one
+    pty_alloc ()                 take a free pair: n, or -1 if all eight are in use (660)
+    pty_nread (n, &m)  pty_nwrite (n, &m)  pty_nhangup (n)  pty_nwinsize (n, rows, cols)       as above, for pair n (661 to 664)
 \end{verbatim}\end{quote}
 
 \begin{quote}\begin{verbatim}
@@ -274,148 +279,221 @@ terminals, and a student can read all of it on three pages. The kernel already h
     screen:  login, shell, ... --> kputch () --> model of the terminal --> pty_putch () --> ring --> pty_read () --> server
 \end{verbatim}\end{quote}
 
-\paragraph{One session at a time.} There is one ring buffer, so one remote session can exist. \texttt{pty\_attach} says $-1$ to a second server,
-which is what makes the second telnet client hear ``this terminal is in use'', and what keeps an SSH client out while a telnet session runs. A
-more general system would number the pseudo terminals; the simple version is easier to follow and is all that the telnet and the SSH server need.
+\paragraph{Many pairs.} Every terminal has its own session slot (a [[struct pty]]: the holder, the size of the client's window, the ring buffer), so there can be as many sessions as there are terminals, at the
+same time. That is what a desktop needs: every window with a shell in it is one pair. The book has ten terminals and \texttt{login} waits on the first five; the servers take one of these (\texttt{telnetd} and
+\texttt{sshd} both take terminal 5, so the second one hears ``in use'', as before). For the windows the port gives the system \emph{eight more} terminals, numbers 10 to 17 ([[TERMINALS]] is 18 in the port; the
+Makefile changes the two constants in the generated header, the book and the x86 version keep their ten). Nobody runs \texttt{login} there: the program that opens a pair starts the shell itself. The terminals 5 to 9 are left alone (the log of the daemons goes to 9).
 
-\paragraph{Only root attaches.} Whoever holds the terminal sees everything that is printed there and types into the shell that is logged in: that is a job for a server
-that the administrator has started.
+\paragraph{Master and slave.} [[pty_alloc]] is the opening of the master: it takes a free pair and returns its number $n$ (0 to 7). The slave is the terminal number $10 + n$, which is a property of the \emph{process}: the book's [[setterm]] says
+which terminal the calling process uses (it is the field [[terminal]] of the process table, what Unix calls the controlling terminal). So the program that holds the master does
+\begin{quote}\begin{verbatim}
+    n = pty_alloc ();                     // the master
+    if (fork () == 0) { setterm (PTY_FIRST_VT + n);  execl ("/bin/sh", ...); }       // the slave: a shell that has the pair as its terminal
+\end{verbatim}\end{quote}
+and the shell and everything it starts have this terminal: they read their keys from its keyboard buffer, and their output goes through [[kputch]] to the master. The slave has no name in the file system; the string
+``\texttt{/dev/pts/n}'' that the header [[libc/ulixpty.h]] formats is only for messages. (A real device file would need the VFS to open a terminal; nothing needs it yet.)
 
-\paragraph{Output.} \texttt{kputch} (chapter on the console) calls \texttt{pty\_putch} for every character that a process prints on the
-terminal of the session. It must be quick and must not wait (it runs in the middle of the system call of the process that prints), so it only puts the
+\paragraph{Only the master's user.} Whoever calls [[pty_alloc]] needs no privilege: the pair is that user's own, the shell that runs on it has the user's rights because the user started it, and nobody else can read the output or type into it, because every call checks that the caller is the holder. The terminals 0 to 4 are still for root, since a
+\texttt{login} runs there that anybody who has the terminal could talk to.
+
+\paragraph{Output.} \texttt{kputch} (chapter on the console) calls \texttt{pty\_putch} for every character that a process prints on a terminal that a session holds. It must be quick and must not wait (it runs in the middle of the system call of the process that prints), so it only puts the
 character into a \emph{ring buffer}, an array that is written at \texttt{head} and read at \texttt{tail}; both only count up and the place in the array is the count
 modulo the size. A newline is stored as CR LF, as the console does it (the terminal ``cooks'' its output). If the ring is full, characters are lost; with 8 KByte that
-happens only when the server does not read. When the ring was empty before, the server is woken: it may be asleep in \texttt{pty\_read}.
+happens only when the server does not read. When the ring was empty before, the server is woken: it may be asleep in \texttt{pty\_read}. Which ring? The functions of the terminal model that send characters
+([[host_move]] and the others, chapter on the console) take no terminal as an argument, so [[pty_select]] says which one is meant before they are called.
 
 \paragraph{Input.} \texttt{pty\_write} gives every byte to \texttt{pty\_input} of the console code, which does what it does for a key of the UART: Enter and
 Delete are translated, Ctrl-C ends the foreground job of the terminal, everything else goes into the keyboard buffer and wakes the process that waits for a key.
 The server does not translate anything but its own protocol.
 
-\paragraph{The end.} \texttt{pty\_hangup} ends the session like a modem line that is hung up: all programs on the terminal, the shell too, are killed, and \texttt{login}
-starts again, ready for the next person. That is what keeps the next person from finding the shell of the last one. The same must happen when the \emph{server} dies
+\paragraph{The size.} Every pair has the size of its client's window (\texttt{pty\_winsize}, [[TIOCGWINSZ]] of the programs); a change sends [[SIGWINCH]] to the programs on that terminal only. A server may say the
+size \emph{before} it holds a terminal (\texttt{sshd} knows it when the shell is requested); then it is kept as ``pending'' for that process and goes to the terminal that it takes next.
+
+\paragraph{The end.} \texttt{pty\_hangup} ends the session like a modem line that is hung up: all programs on the terminal, the shell too, are killed. On a terminal with a \texttt{login}, the \texttt{login}
+starts again, ready for the next person. That is what keeps the next person from finding the shell of the last one. The same must happen when the \emph{holder} dies
 without hanging up (it is killed, it crashes): a root shell without a client would stay on the terminal. So \texttt{pty\_before\_kill}, which the kernel calls
-for every signal, hangs up when the signal ends the holder. (A holder that has vanished in another way is noticed by the next \texttt{pty\_attach}.)
+for every signal, hangs up all terminals of the holder when the signal ends it. (A holder that has vanished in another way is noticed by the next \texttt{pty\_attach} or \texttt{pty\_alloc}, which first look at every terminal.)
 
 <<pty.c: state>>=
-#define PTY_LAST_VT 4                         // a session may take the terminals 0 to 4: the ones on which login waits
+#define PTY_LAST_VT   4                       // a server may take the terminals 0 to 4: the ones on which login waits
+#define PTY_FIRST_VT  10                      // the pool: the terminals 10 to 17 (the Makefile makes TERMINALS 18), no login on them
+#define PTY_POOL      8
 
-int pty_vt = -1;                              // the terminal of the session; -1: nobody holds one (arch_vt.c looks at it)
-static int holder = 0;                        // the process that holds it (the server)
-int pty_rows = 0, pty_cols = 0;               // the size of the client's window, as the client has said it (0: nothing said; console.nw uses it)
-static unsigned char ring[8192];
-static volatile unsigned head = 0, tail = 0;  // written at head, read at tail; the place is the count modulo the size
+struct pty {
+  int holder;                                 // the process that holds the master (the server, the terminal window); 0: the terminal is free
+  int rows, cols;                             // the size of the client's window, as the client has said it (0: nothing said; console.nw uses it)
+  volatile unsigned head, tail;               // the ring is written at head and read at tail; the place is the count modulo the size
+  unsigned char ring[8192];
+};
+static struct pty pty[TERMINALS];             // one per terminal; only those with a holder are in use
+static int cur = 0;                           // the terminal that pty_putch writes to (set by pty_select)
+static int pending_rows = 0, pending_cols = 0, pending_owner = 0;       // a server's size, said before it holds a terminal
 
 static int is_root (void) { return thread_table[current_task].euid == 0; }
+
+int pty_held (int vt) { return vt >= 0 && vt < TERMINALS && pty[vt].holder != 0; }          // does a session hold the terminal? (arch_vt.c asks)
+int pty_rows_of (int vt) { return pty[vt].rows; }
+int pty_cols_of (int vt) { return pty[vt].cols; }
+void pty_select (int vt) { cur = vt; }
 @
 
-The ring. \texttt{pty\_putch} is the kernel's way in (from \texttt{kputch}), \texttt{pty\_get} the way out.
+The ring. \texttt{pty\_putch} is the kernel's way in (from \texttt{kputch}), \texttt{get} the way out.
 
 <<pty.c: ring>>=
-static void put (unsigned char c) {
-  if (head - tail >= sizeof ring) return;     // full: this character is lost
-  ring[head % sizeof ring] = c;
-  head++;
+static void put (struct pty *p, unsigned char c) {
+  if (p->head - p->tail >= sizeof p->ring) return;     // full: this character is lost
+  p->ring[p->head % sizeof p->ring] = c;
+  p->head++;
 }
 
-void pty_putch (char c) {                     // called by kputch for the session's terminal
-  if (pty_vt < 0) return;
-  int was_empty = (head == tail);
-  if (c == '\n') put ('\r');                  // a line ends with CR LF
-  put ((unsigned char)c);
+void pty_putch (char c) {                     // called by kputch for the terminal that pty_select has chosen
+  struct pty *p = &pty[cur];
+  if (!p->holder) return;
+  int was_empty = (p->head == p->tail);
+  if (c == '\n') put (p, '\r');               // a line ends with CR LF
+  put (p, (unsigned char)c);
   if (was_empty) net_wake_all ();             // the server may sleep: wake it
 }
 
-int pty_room (void) { return sizeof ring - (head - tail); }       // free bytes in the ring (the raw output of a program waits for room)
-
-int pty_ready (void) {                        // has the terminal output for the calling process (its holder)? net_syscalls.c asks
-  return pty_vt >= 0 && holder == current_task && head != tail;
+int pty_room_here (void) {                    // free bytes in the ring of the caller's terminal (the raw output of a program waits for room); a lot if no session holds it
+  int vt = thread_table[current_task].terminal;
+  if (!pty_held (vt)) return 1 << 20;
+  return sizeof pty[vt].ring - (pty[vt].head - pty[vt].tail);
 }
 
-int pty_get (unsigned char *buf, int max) {              // what has been written since the last call, at most max bytes
+int pty_ready (void) {                        // has a terminal of the calling process (its holder) output for it? net_syscalls.c asks
+  for (int vt = 0; vt < TERMINALS; vt++)
+    if (pty[vt].holder == current_task && pty[vt].head != pty[vt].tail) return 1;
+  return 0;
+}
+
+static int get (struct pty *p, unsigned char *buf, int max) {      // what has been written since the last call, at most max bytes
   int n = 0;
-  while (n < max && tail != head) { buf[n++] = ring[tail % sizeof ring];  tail++; }
+  while (n < max && p->tail != p->head) { buf[n++] = p->ring[p->tail % sizeof p->ring];  p->tail++; }
   return n;
 }
 @
 
-Taking and giving back the terminal. \texttt{pty\_open} first looks whether the holder is still alive (a process that has vanished without \texttt{pty\_hangup} would block
-the terminal for ever). It empties the ring, \texttt{console\_attach} throws away keys that are still in the keyboard buffer, and \texttt{arch\_vt\_pty\_attach} paints the whole screen
-of the terminal into the ring, so that the client sees the prompt of \texttt{login} at once and not only what is printed from now on.
+Taking and giving back a terminal. \texttt{pty\_open} first looks whether the holders are still alive (a process that has vanished without \texttt{pty\_hangup} would block
+its terminal for ever). It empties the ring, \texttt{console\_attach} throws away keys that are still in the keyboard buffer, and \texttt{arch\_vt\_pty\_attach} paints the whole screen
+of the terminal into the ring, so that the client sees the prompt of \texttt{login} at once and not only what is printed from now on. A pair of the pool starts with an empty screen
+(\texttt{arch\_vt\_clear}): its last user's text is not for the next one.
 
 <<pty.c: open and close>>=
+void pty_close (int vt) {
+  if (!pty_held (vt)) return;
+  pty[vt].holder = 0;
+  pty[vt].rows = pty[vt].cols = 0;            // the next client starts with the usual size
+  console_hangup (vt);                        // the programs of the session end; on a terminal with a login, it starts again
+}
+
+static void reap (void) {                     // the holders that have died without hanging up
+  for (int vt = 0; vt < TERMINALS; vt++)
+    if (pty[vt].holder && !thread_table[pty[vt].holder].used) pty_close (vt);
+}
+
 int pty_open (int vt, int who) {
-  if (vt < 0 || vt > PTY_LAST_VT) return -3;
-  if (pty_vt >= 0 && !thread_table[holder].used) pty_close ();      // the holder has died without hanging up
-  if (pty_vt >= 0) return -1;
-  head = tail = 0;
-  holder = who;  pty_vt = vt;
+  if (vt < 0 || vt >= TERMINALS) return -3;
+  reap ();
+  if (pty[vt].holder) return -1;
+  struct pty *p = &pty[vt];
+  p->head = p->tail = 0;
+  p->holder = who;
+  p->rows = p->cols = 0;
+  if (pending_owner == who) { p->rows = pending_rows;  p->cols = pending_cols; }
+  pending_owner = 0;
+  if (vt >= PTY_FIRST_VT) arch_vt_clear (vt);
   console_attach (vt);
-  arch_vt_pty_attach ();
+  arch_vt_pty_attach (vt);
   return 0;
 }
 
-void pty_close (void) {
-  if (pty_vt < 0) return;
-  int vt = pty_vt;
-  pty_vt = -1;  holder = 0;
-  pty_rows = pty_cols = 0;                    // the next client starts with the usual size
-  console_hangup (vt);                        // the programs of the session end, login starts again
+int pty_alloc (int who) {                     // a free pair of the pool: its number, or -1
+  reap ();
+  for (int n = 0; n < PTY_POOL; n++)
+    if (!pty[PTY_FIRST_VT + n].holder && pty_open (PTY_FIRST_VT + n, who) == 0) return n;
+  return -1;
 }
 
-// u_kill calls this before it signals a process: if that ends the process that holds the terminal, the session ends with it
+// u_kill calls this before it signals a process: if that ends the process that holds terminals, the sessions end with it
 void pty_before_kill (int pid, int signo) {
-  if (pty_vt >= 0 && pid == holder && signal_ends_process (&thread_table[pid], signo)) pty_close ();
+  if (pid < 1 || pid >= MAX_THREADS || !signal_ends_process (&thread_table[pid], signo)) return;
+  for (int vt = 0; vt < TERMINALS; vt++) if (pty[vt].holder == pid) pty_close (vt);
 }
 @
 
-The system calls. All but \texttt{pty\_attach} check that the caller is the holder. \texttt{pty\_read} sleeps in the queue of the network waiters
+The system calls. All but \texttt{pty\_attach} and \texttt{pty\_alloc} check that the caller is the holder. The calls of the servers do not say which terminal: it is the \emph{first} that the caller holds ([[first]]); a
+server holds one. The calls with an \texttt{n} name a pair of the pool. \texttt{pty\_read} sleeps in the queue of the network waiters
 (the section above) while the ring is empty; the ring and the network thread wake it, and the time limit is looked at after every wake-up. A server that
-has more than one thing to wait for (the TCP connection and the terminal) uses short time limits and looks at both, as \texttt{telnetd} does below.
+has more than one thing to wait for (the TCP connection and the terminal) uses short time limits and looks at both, as \texttt{telnetd} does below. A program with several pairs
+(the terminal windows of one process) reads them in turn with a time limit of zero.
 
 <<pty.c: system calls>>=
 struct pty_msg { unsigned char *buf; int len, timeout_ms; };       // the same as in userland/arm64-extra.h
 
-static int mine (void) { return pty_vt >= 0 && holder == current_task; }
-
-void syscall_pty_attach (context_t *r) {
-  if (!is_root ()) eax_return (-2);
-  eax_return (pty_open ((int)r->ebx, current_task));
+static int first (void) {                     // the terminal that the caller holds (the lowest number), -1: none
+  for (int vt = 0; vt < TERMINALS; vt++) if (pty[vt].holder == current_task) return vt;
+  return -1;
 }
 
-void syscall_pty_read (context_t *r) {
-  struct pty_msg *m = (struct pty_msg *)r->ebx;
-  if (!mine ()) eax_return (-1);
+static int pool_vt (int n) {                  // the terminal of the pair n of the pool if the caller holds it, else -1
+  if (n < 0 || n >= PTY_POOL) return -1;
+  return pty[PTY_FIRST_VT + n].holder == current_task ? PTY_FIRST_VT + n : -1;
+}
+
+static void do_read (context_t *r, int vt, struct pty_msg *m) {
+  if (vt < 0) eax_return (-1);
   unsigned long long start = net_now_ms ();
   for (;;) {
-    int n = pty_get (m->buf, m->len);
+    int n = get (&pty[vt], m->buf, m->len);
     if (n > 0) eax_return (n);
     if (m->timeout_ms >= 0 && net_now_ms () - start >= (unsigned)m->timeout_ms) eax_return (0);
-    net_wait ();
-    if (!mine ()) eax_return (-1);            // hung up while we slept
+    if (m->timeout_ms > 0) { if (input_wait_tick ()) eax_return (0); }      // a time limit: sleep one tick (10 ms) and look again; nobody wakes us at the end of it,
+    else net_wait ();                                                       // (the network thread does not run on a machine without a card). Without a limit the ring wakes us.
+    if (pty[vt].holder != current_task) eax_return (-1);     // hung up while we slept
   }
 }
 
-void syscall_pty_write (context_t *r) {
-  struct pty_msg *m = (struct pty_msg *)r->ebx;
-  if (!mine ()) eax_return (-1);
-  for (int i = 0; i < m->len; i++) pty_input (pty_vt, m->buf[i]);
+static void do_write (context_t *r, int vt, struct pty_msg *m) {
+  if (vt < 0) eax_return (-1);
+  for (int i = 0; i < m->len; i++) pty_input (vt, m->buf[i]);
   eax_return (m->len);
 }
 
 // The size of the client's window (ssh: pty-req and window-change, telnet: NAWS). A server may say it before it takes the terminal
 // (ssh knows the size when the shell starts), or later, when the client changes its window: then the programs of the session get SIGWINCH.
-void syscall_pty_winsize (context_t *r) {
-  int rows = (int)r->ebx, cols = (int)r->ecx;
-  if (!is_root () || (pty_vt >= 0 && !mine ()) || rows < 0 || rows > 1000 || cols < 0 || cols > 1000) eax_return (-1);
-  int changed = rows != pty_rows || cols != pty_cols;
-  pty_rows = rows;  pty_cols = cols;
-  if (changed && pty_vt >= 0) console_winch (pty_vt);
+static void do_winsize (context_t *r, int vt, int rows, int cols) {
+  if (rows < 0 || rows > 1000 || cols < 0 || cols > 1000) eax_return (-1);
+  if (vt < 0) {                               // a size for the terminal that the caller will take: only root (the terminals 0 to 4 are root's)
+    if (!is_root ()) eax_return (-1);
+    pending_rows = rows;  pending_cols = cols;  pending_owner = current_task;
+    r->eax = 0;  return;
+  }
+  int changed = rows != pty[vt].rows || cols != pty[vt].cols;
+  pty[vt].rows = rows;  pty[vt].cols = cols;
+  if (changed) console_winch (vt);
   r->eax = 0;
 }
 
-void syscall_pty_hangup (context_t *r) {
-  if (mine ()) pty_close ();
-  r->eax = 0;
+void syscall_pty_attach (context_t *r) {
+  if (!is_root ()) eax_return (-2);
+  int vt = (int)r->ebx;
+  if (vt > PTY_LAST_VT) eax_return (-3);
+  eax_return (pty_open (vt, current_task));
+}
+void syscall_pty_read (context_t *r)    { do_read (r, first (), (struct pty_msg *)r->ebx); }
+void syscall_pty_write (context_t *r)   { do_write (r, first (), (struct pty_msg *)r->ebx); }
+void syscall_pty_winsize (context_t *r) { do_winsize (r, first (), (int)r->ebx, (int)r->ecx); }
+void syscall_pty_hangup (context_t *r)  { pty_close (first ());  r->eax = 0; }
+
+void syscall_pty_alloc (context_t *r)   { eax_return (pty_alloc (current_task)); }          // anybody: the pair is the caller's own
+void syscall_pty_nread (context_t *r)   { do_read (r, pool_vt ((int)r->ebx), (struct pty_msg *)r->ecx); }
+void syscall_pty_nwrite (context_t *r)  { do_write (r, pool_vt ((int)r->ebx), (struct pty_msg *)r->ecx); }
+void syscall_pty_nhangup (context_t *r) { pty_close (pool_vt ((int)r->ebx));  r->eax = 0; }
+void syscall_pty_nwinsize (context_t *r) {
+  int vt = pool_vt ((int)r->ebx);
+  if (vt < 0) eax_return (-1);                // (a size for a pair that is not ours: refused, never "pending")
+  do_winsize (r, vt, (int)r->ecx, (int)r->edx);
 }
 @
 
@@ -428,14 +506,16 @@ extern void console_attach (int vt);            // arch_console.c: empty the key
 extern void console_hangup (int vt);            // arch_console.c: end the programs of the terminal
 extern void console_winch (int vt);             // arch_console.c: SIGWINCH for the programs of the terminal
 extern void pty_input (int vt, unsigned char c);       // arch_console.c: a key
-extern void arch_vt_pty_attach (void);          // arch_vt.c: paint the screen of the terminal into the ring
+extern void arch_vt_pty_attach (int vt);        // arch_vt.c: paint the screen of the terminal into the ring
+extern void arch_vt_clear (int vt);             // arch_vt.c: an empty screen for a pair of the pool
 extern void net_wake_all (void);                // net_syscalls.c: wake the sleepers of the network waiters' queue
 extern void net_wait (void);
+extern int  input_wait_tick (void);             // libc.nw: sleep one tick (10 ms); 1 if a signal came
 extern unsigned long long net_now_ms (void);
 extern int  signal_ends_process (TCB *t, int signo);   // pipes.c
 
 int  pty_open (int vt, int who);
-void pty_close (void);
+void pty_close (int vt);
 
 <<pty.c: state>>
 <<pty.c: ring>>
@@ -458,6 +538,46 @@ static inline int pty_read (struct pty_msg *m)    { return syscall2 (__NR_pty_re
 static inline int pty_write (struct pty_msg *m)   { return syscall2 (__NR_pty_write, (int)(long)m); }            // bytes, -1 = not yours
 static inline int pty_hangup (void)               { return syscall1 (__NR_pty_hangup); }
 static inline int pty_winsize (int rows, int cols) { return syscall3 (__NR_pty_winsize, rows, cols); }       // the client's window: 0 = ok, -1 = refused; 0 by 0: it is not known
+@
+
+\subsection{The pairs for programs of \texttt{/musl}: \texttt{libc/ulixpty.h}}
+\label{src:libc/ulixpty.h}
+
+A program that is built with musl calls the system calls of the book with the number plus 1024 (the same way as \texttt{ulixwifi.h} does it). The header has the four calls with a pair number, the structure of the messages,
+the number of the first terminal of the pool, and [[pty_slave_enter]], the two lines that make the calling process a user of the slave.
+
+<<libc/ulixpty.h>>=
+#ifndef ULIXPTY_H
+#define ULIXPTY_H
+// The pseudo terminals of the pool (pty.c, chapter "Servers as programs"): the master is held by the program that calls pty_alloc, the slave is the terminal PTY_FIRST_VT + n.
+#include <stdio.h>
+
+#define PTY_FIRST_VT 10                                          // the terminal of pair 0; the pool has 8 pairs
+#define PTY_POOL      8
+#define NR_pty_alloc    660                                      // the book's numbers (a musl program adds 1024)
+#define NR_pty_nread    661
+#define NR_pty_nwrite   662
+#define NR_pty_nhangup  663
+#define NR_pty_nwinsize 664
+#define NR_setterm      511
+
+struct pty_msg { unsigned char *buf; int len, timeout_ms; };
+
+static inline long ulix_svc3 (int nr, long a, long b, long c) {
+  register long x8 __asm__ ("x8") = 1024 + nr;
+  register long x0 __asm__ ("x0") = a, x1 __asm__ ("x1") = b, x2 __asm__ ("x2") = c;
+  __asm__ volatile ("svc 0" : "+r" (x0) : "r" (x8), "r" (x1), "r" (x2) : "memory", "cc");
+  return x0;
+}
+
+static inline int pty_alloc (void)                              { return (int) ulix_svc3 (NR_pty_alloc, 0, 0, 0); }                     // the master: n (0 to 7), or -1 if all are in use
+static inline int pty_nread (int n, struct pty_msg *m)          { return (int) ulix_svc3 (NR_pty_nread, n, (long) m, 0); }               // bytes, 0 = time over, -1 = not yours
+static inline int pty_nwrite (int n, struct pty_msg *m)         { return (int) ulix_svc3 (NR_pty_nwrite, n, (long) m, 0); }              // keys for the pair
+static inline int pty_nhangup (int n)                           { return (int) ulix_svc3 (NR_pty_nhangup, n, 0, 0); }                    // end the programs and give the pair back
+static inline int pty_nwinsize (int n, int rows, int cols)      { return (int) ulix_svc3 (NR_pty_nwinsize, n, rows, cols); }             // the window of the client: 0 = ok
+static inline void pty_slave_enter (int n)                      { ulix_svc3 (NR_setterm, PTY_FIRST_VT + n, 0, 0); }                      // the calling process now has the slave of pair n as its terminal
+static inline void pty_slave_name (int n, char *buf, int size)  { snprintf (buf, size, "/dev/pts/%d", n); }                              // (only a name for messages)
+#endif
 @
 
 \subsection{A test program: \texttt{winsize}}
@@ -821,11 +941,182 @@ What the simple versions leave out, on purpose:
 \item \emph{No \texttt{select} or \texttt{poll}.} A server that waits for several things (client, terminal, second client) makes rounds with short waits, and
   \texttt{tcp\_recv} returns early when the terminal has output. A general \texttt{poll} on sockets belongs to the Linux interface that musl needs (\texttt{socket},
   \texttt{bind}, \texttt{poll}), which is being done separately; the calls of this chapter are not meant to replace it.
-\item \emph{One pseudo terminal, one session at a time}, and the terminal is always the fifth. Several sessions would need numbered pseudo terminals and a place for each
-  ring buffer.
+\item \emph{The servers take terminal 5 and one session at a time.} Only the pool of the pairs (section above) allows several sessions; making telnet and ssh use it would mean that
+  a \texttt{login} is started on the pair, which nothing needs yet.
 \item \emph{A signal does not interrupt a system call}, so a server looks at its flag at least once a second (\texttt{service stop} takes up to a second). See the section on
   \texttt{tcp\_accept}.
 \item \emph{A port is closed when its server ends.} A client that comes in the gap is refused (reset); there is no queue that waits for the next server.
 \item \emph{Not tested on the Raspberry Pi.} Everything in this chapter was tested under qemu (\texttt{virtio-net}); the GENET driver and the board's timing have not seen it. The
   board test of issue \#130 (``the telnet session on the Pi'') and \#129 (``SSH from a real client'') cover it and must be repeated with this version.
 \end{itemize}
+
+\subsection{A test program: \texttt{ptypool}}
+\label{src:libc/ptypool.c}
+
+\texttt{ptypool} is what a terminal window does, without the window: it takes pairs from the pool, starts a shell on the slave of each, types into them and reads what they print. It is a program of
+\texttt{/musl} that uses \texttt{libc/ulixpty.h}, and it runs as an ordinary user (the shell session of the tests is not root's): the master side needs no privilege. It checks that
+
+\begin{itemize}
+\item the pool has eight pairs (the ninth is refused, a hang-up gives one back);
+\item two shells at the same time do not mix: a line typed into pair 0 is answered by shell 0 only;
+\item every pair has its own window size, that [[TIOCGWINSZ]] shows in the program on it, and a change gives \texttt{SIGWINCH} to the program on \emph{that} pair only;
+\item \texttt{pty\_nhangup} ends the shell and gives the pair back, and another process cannot read a pair that it does not hold;
+\item a holder that is killed ends its shell and gives its pair back, too.
+\end{itemize}
+
+<<libc/ptypool.c>>=
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <errno.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include "ulixpty.h"
+
+static int fails = 0;
+#define CHECK(c, msg) do { if (c) printf ("  pty ok:   %s\n", msg); \
+                           else { printf ("  pty FAIL: %s\n", msg); fails++; } } while (0)
+
+static char out[2][4096];  static int outlen[2];               // what each of the first two pairs has printed since we last cleared it
+
+static void collect (int pair, int ms) {                        // read what pair "pair" prints, for up to ms milliseconds
+  struct pty_msg m;
+  m.buf = (unsigned char *) out[pair] + outlen[pair];  m.len = sizeof out[pair] - 1 - outlen[pair];  m.timeout_ms = ms;
+  int n = pty_nread (pair, &m);
+  if (n > 0) outlen[pair] += n;
+  out[pair][outlen[pair]] = 0;
+}
+
+static int wait_for (int pair, const char *text) {              // until the text has been printed (at most 20 seconds), then forget everything that has been
+  for (int i = 0; i < 200 && !strstr (out[pair], text); i++) collect (pair, 100);
+  int found = strstr (out[pair], text) != 0;
+  if (!found) printf ("  (pair %d printed instead: [%s])\n", pair, out[pair]);
+  outlen[pair] = 0;  out[pair][0] = 0;
+  return found;
+}
+
+static void type (int pair, const char *s) {
+  struct pty_msg m;
+  m.buf = (unsigned char *) s;  m.len = strlen (s);  m.timeout_ms = 0;
+  pty_nwrite (pair, &m);
+}
+
+static int start_shell (int pair) {                             // the slave: a shell that has the pair as its terminal
+  int pid = fork ();
+  if (pid == 0) {
+    pty_slave_enter (pair);
+    execl ("/bin/sh", "sh", (char *) 0);
+    _exit (127);
+  }
+  return pid;
+}
+
+// Started by the test on the slave of a pair, in place of a shell: it says that it runs (one byte into the pipe) and sleeps. When it is killed the kernel closes its end of the
+// pipe, and the test sees the end of the file: that is how it knows that the program has gone, without relying on what a zombie looks like.
+static int sleeper (int fd) {
+  write (fd, "x", 1);
+  for (;;) sleep (1);
+}
+
+static int has_ended (int fd, int seconds) {                    // has the other end of the pipe been closed (read says 0)? Look for some seconds
+  struct pollfd p = { fd, POLLIN, 0 };
+  char c;
+  for (int i = 0; i < seconds * 10; i++) {
+    if (poll (&p, 1, 100) > 0 && read (fd, &c, 1) == 0) return 1;
+  }
+  return 0;
+}
+
+int main (int argc, char **argv) {
+  char name[32];
+  if (argc == 3 && strcmp (argv[1], "--sleep") == 0) return sleeper (atoi (argv[2]));
+  int a = pty_alloc (), b = pty_alloc ();
+  CHECK (a >= 0 && b >= 0 && a != b && a < PTY_POOL && b < PTY_POOL, "two pairs are taken ");
+  pty_slave_name (a, name, sizeof name);
+  printf ("ptypool: the slave of pair %d is %s (terminal %d)\n", a, name, PTY_FIRST_VT + a);
+
+  int more[PTY_POOL], nmore = 0;
+  for (int i = 0; i < PTY_POOL; i++) { int n = pty_alloc ();  if (n < 0) break;  more[nmore++] = n; }
+  CHECK (nmore == PTY_POOL - 2 && pty_alloc () == -1, "the pool has eight pairs: the ninth is refused");
+  for (int i = 0; i < nmore; i++) pty_nhangup (more[i]);
+  struct pty_msg none = { (unsigned char *) out[0], 1, 0 };
+  CHECK (pty_nread (more[0], &none) == -1 && pty_nwrite (more[0], &none) == -1, "a pair that was given back is not ours any more");
+
+  pty_nwinsize (a, 30, 100);  pty_nwinsize (b, 40, 120);       // (before the shells start: the first look at the size must already be right)
+  int pa = start_shell (a), pb = start_shell (b);
+  CHECK (pa > 0 && pb > 0, "a shell is started on the slave of each pair");
+  CHECK (wait_for (a, "$ ") && wait_for (b, "$ "), "both shells print a prompt on their own pair");
+
+  type (a, "cd /etc\r");  type (b, "cd /tmp\r");              // the prompt of the shell shows the directory: a different answer from each
+  for (int i = 0; i < 60; i++) { collect (0, 100);  collect (1, 100);  if (strstr (out[0], ":/etc$ ") && strstr (out[1], ":/tmp$ ")) break; }
+  CHECK (strstr (out[0], ":/etc$ ") && !strstr (out[0], ":/tmp$ ") && strstr (out[1], ":/tmp$ ") && !strstr (out[1], ":/etc$ "),
+         "two shells at once: each answers only the line typed into its own pair (its prompt shows its own directory)");
+  outlen[0] = outlen[1] = 0;  out[0][0] = out[1][0] = 0;
+
+  type (a, "/musl/winsize\r");  type (b, "/musl/winsize\r");
+  CHECK (wait_for (a, "winsize: 30 x 100"), "TIOCGWINSZ on pair a shows the size that was set for it (30 x 100)");
+  CHECK (wait_for (b, "winsize: 40 x 120"), "TIOCGWINSZ on pair b shows its own size (40 x 120)");
+
+  type (a, "/musl/winsize -w\r");
+  CHECK (wait_for (a, "winsize: 30 x 100"), "winsize -w waits for SIGWINCH on pair a");
+  pty_nwinsize (a, 33, 77);
+  CHECK (wait_for (a, "winsize: 33 x 77"), "a new size for pair a gives SIGWINCH to the program on it");
+  collect (1, 500);
+  CHECK (outlen[1] == 0 || !strstr (out[1], "winsize"), "the program on pair b did not hear it");
+  outlen[1] = 0;
+  type (a, "\r");                                              // winsize -w ends at Enter
+  wait_for (a, "$ ");
+
+  pty_nhangup (a);
+  int status = 0, ended = 0;
+  for (int i = 0; i < 100 && !ended; i++) {                     // (a child that the kernel's kill has removed answers ECHILD: it has gone as well)
+    int k = waitpid (pa, &status, WNOHANG);
+    if (k == pa || (k < 0 && errno == ECHILD)) ended = 1; else usleep (100000);
+  }
+  CHECK (ended, "pty_nhangup: the shell of the pair has ended");
+  CHECK (pty_nread (a, &none) == -1, "and the pair is given back");
+  int again = pty_alloc ();
+  CHECK (again == a, "the next pty_alloc gets that pair again");
+  pty_nhangup (again);
+
+  // another process that did not take the pair cannot use it
+  int pid = fork ();
+  if (pid == 0) { _exit (pty_nread (b, &none) == -1 && pty_nwrite (b, &none) == -1 ? 0 : 1); }
+  waitpid (pid, &status, 0);
+  CHECK (WIFEXITED (status) && WEXITSTATUS (status) == 0, "a process that is not the holder cannot read or write the pair");
+
+  // a holder that is killed: its shell ends and its pairs are free
+  int fd[2];
+  pipe (fd);
+  int holder = fork ();
+  if (holder == 0) {
+    close (fd[0]);
+    int n = pty_alloc ();
+    if (fork () == 0) {                                        // on the slave: the sleeper, in place of a shell
+      pty_slave_enter (n);
+      char arg[16];  snprintf (arg, sizeof arg, "%d", fd[1]);
+      execl ("/musl/ptypool", "ptypool", "--sleep", arg, (char *) 0);
+      _exit (127);
+    }
+    close (fd[1]);
+    for (;;) sleep (1);
+  }
+  close (fd[1]);                                               // (the parent keeps only the reading end: the sleeper holds the last writing end)
+  char c;
+  CHECK (read (fd[0], &c, 1) == 1, "the program on the slave of another holder runs");
+  kill (holder, SIGKILL);
+  waitpid (holder, &status, 0);
+  CHECK (has_ended (fd[0], 10), "the holder was killed: the kernel hung up, the program on its pair has ended");
+  int ok = 1, got[PTY_POOL];
+  pty_nhangup (b);
+  for (int i = 0; i < PTY_POOL; i++) { got[i] = pty_alloc ();  if (got[i] < 0) ok = 0; }
+  CHECK (ok, "all eight pairs can be taken again: the killed holder's pair was given back");
+  for (int i = 0; i < PTY_POOL; i++) if (got[i] >= 0) pty_nhangup (got[i]);
+  kill (pb, SIGKILL);
+
+  printf ("ptypool: %d check(s) failed\n", fails);
+  return fails != 0;
+}
+@

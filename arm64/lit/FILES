@@ -127,6 +127,8 @@ sockets.c
 libc/sockettest.c
 libc/localetest.c
 libc/winsize.c
+libc/ulixpty.h
+libc/ptypool.c
 libc/fbdemo.c
 libc/fbbench.c
 dbg_http.c
@@ -150,6 +152,7 @@ hdmicalc.h
 hdmiaudio.c
 libc/play.c
 libc/mixcore.h
+libc/termcore.h
 libc/mixer.h
 libc/mixd.c
 libc/mixctl.c

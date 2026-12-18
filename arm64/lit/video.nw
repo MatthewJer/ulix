@@ -502,23 +502,381 @@ int main (int argc, char **argv) {
   return ok ? 0 : 1;
 }
 @
+\section{The terminal emulator as a library: \texttt{termcore.h}}
+\label{src:libc/termcore.h}
+
+A terminal emulator is two things that used to be one function: the \emph{state machine} that turns the bytes of a program into a grid of cells (a character and two colours each), and the
+\emph{drawing} that makes the grid visible. Only the second part needs to know about the screen. The first needs nothing at all, and it is what a second user of the same
+emulator wants as well: the later terminal \emph{window} (a program of the desktop that gets its bytes from a pseudo terminal and draws into the buffer of its window) must understand the same escape
+sequences as the console, or the same program would look different in the two places. So the state machine is a header of its own, [[libc/termcore.h]], in the same way as the mixing arithmetic of
+the sound mixer is [[mixcore.h]]: [[fbcon.c]] includes it (the kernel), the terminal window will include it (a program of \texttt{/musl}), and a test on the host
+([[tools/termcore_test.c]], \texttt{make termcore-test}) feeds it the sequences of [[ls]], [[nano]] and [[ncurses]] and looks at the grid.
+
+\paragraph{The interface.} Bytes go in with [[tc_putch]], the grid is [[t->cell]]: the cell at column $x$ and line $y$ is \texttt{cell[y * cols + x]}, bits 0 to 15 the code point (Unicode below 0x2600), bits 16 to 19 the
+foreground and bits 20 to 23 the background colour (0 to 15). What comes out is told by callbacks, all with the pointer [[user]] that the owner has stored in the structure:
+
+\begin{itemize}
+\item [[cell_changed (user, x, y, v)]]: this cell has a new value (the grid already has it). The screen draws the cell.
+\item [[scrolled (user, top, bot, n, up)]]: the lines [[top]] to [[bot]] moved by [[n]] lines, up or down; the grid has moved already, and the lines that became free are reported afterwards with [[cell_changed]]. A screen
+  moves its \emph{pixels} with one copy, which is much faster than drawing every cell again (a screen scrolls all the time). An owner that sets this to zero is told about every cell that
+  moved, one by one.
+\item [[repaint (user)]]: everything changed (the program has gone back from the second screen). Zero: all cells are reported one by one.
+\item [[reply (user, bytes, n)]]: the program has asked a question (where is the cursor? what are you?) and these are the bytes that the terminal sends back as if somebody had typed them. Zero: questions are not answered.
+  The console of the kernel has no way to put keys into the keyboard buffer of a terminal \emph{from the screen}, and none of our programs asks, so it answers nothing, as before.
+\item [[bell (user)]]: the program has sent BEL. Zero: nothing.
+\end{itemize}
+
+Whatever else an owner wants to know it can read from the structure: the cursor ([[cx]], [[cy]], [[cursor_on]]), and [[app_cursor]], the state of the switch ``cursor keys send ESC O A'' that the keyboard needs.
+
+\paragraph{What the state machine knows} is what the programs of Ulix need, and it has not changed by the move: Escape sequences as the next section lists them, UTF-8, the 16 colours (the 256-colour and the
+true colour sequences are mapped to the nearest of the 16), the scroll region, the second screen (nano and vi use it), the line drawing character set. The two additions are the answers: [[ESC [ 6 n]] (``where is the cursor?'',
+answered with [[ESC [ line ; column R]]) and [[ESC [ c]] (``what terminal are you?'', answered like a VT100 with advanced video option, [[ESC [ ? 1 ; 2 c]]), because a program in a window that has a keyboard can be answered.
+\emph{Limits:} the grid is allocated by the owner (a screen of $c \times r$ cells, plus the same for the second screen); [[tc_init]] takes the pointers and the size, so a window that is made bigger simply calls it again.
+
+<<libc/termcore.h>>=
+#ifndef TERMCORE_H
+#define TERMCORE_H
+// The state machine of a terminal (chapter "Screen: the HDMI Console"): bytes in, a grid of cells out. No system calls and no includes, so that the kernel (fbcon.c),
+// a terminal window (a program) and a test on the host (tools/termcore_test.c) can all use it.
+
+typedef unsigned int tc_u32;
+
+typedef struct termcore {
+  int cols, rows;
+  tc_u32 *cell;                          // bits 0..15: code point, 16..19: foreground, 20..23: background. cols * rows cells, line after line
+  tc_u32 *saved_cell;                    // the main screen while a program uses the second one (ESC [ ? 1049 h): also cols * rows cells
+  int cx, cy, wrapnext;                  // cursor, and "the last column is written, the next letter wraps"
+  int top, bot;                          // the scroll region (lines, both included)
+  int fg, bg, bold, reverse;             // the current colours (0..15) and attributes
+  int sx, sy;                            // the saved cursor (ESC 7 / ESC 8)
+  int cursor_on, graphics, alt_screen;   // cursor visible? DEC line drawing set (ESC ( 0) selected? second screen in use?
+  int app_cursor;                        // ESC [ ? 1 h: the cursor keys send ESC O A instead of ESC [ A
+  int saved_valid, saved_cx, saved_cy;
+  int state, param[8], nparam, private_mode, utf_left;     // the parser
+  unsigned utf_val;
+  void *user;                            // given to every callback
+  void (*cell_changed) (void *user, int x, int y, tc_u32 v);
+  void (*scrolled) (void *user, int top, int bot, int n, int up);
+  void (*repaint) (void *user);
+  void (*reply) (void *user, const char *bytes, int n);
+  void (*bell) (void *user);
+} termcore;
+@
+The colours as the first part of the cell, and a few helpers that do not need the grid. [[tc_move]] is [[memmove]] for the cells: the kernel has none, and the host does not need to be told what we do. It moves 8 bytes at a time when
+it can (a screen is megabytes), and starts at the other end when the areas overlap the other way round.
+
+<<libc/termcore.h>>=
+static void tc_move (void *to, const void *from, unsigned long n) {
+  unsigned char *d = to;  const unsigned char *s = from;
+  if (d < s) {
+    for (; n >= 8 && (((unsigned long) d | (unsigned long) s) & 7) == 0; d += 8, s += 8, n -= 8) *(unsigned long long *) d = *(const unsigned long long *) s;
+    for (; n > 0; n--) *d++ = *s++;
+  } else {
+    d += n;  s += n;
+    for (; n >= 8 && (((unsigned long) d | (unsigned long) s) & 7) == 0; n -= 8) { d -= 8;  s -= 8;  *(unsigned long long *) d = *(const unsigned long long *) s; }
+    for (; n > 0; n--) *--d = *--s;
+  }
+}
+
+static tc_u32 tc_blank (const termcore *t) { return ' ' | (t->fg << 16) | (t->bg << 20); }      // an empty cell has the current background colour (as xterm: "back colour erase")
+
+static void tc_put_cell (termcore *t, int x, int y, tc_u32 v) {
+  t->cell[y * t->cols + x] = v;
+  if (t->cell_changed) t->cell_changed (t->user, x, y, v);
+}
+
+static void tc_report_all (termcore *t, int y0, int y1) {        // tell the owner about the cells of the lines y0..y1 (for the owner that has no scrolled or repaint)
+  if (!t->cell_changed) return;
+  for (int y = y0; y <= y1; y++) for (int x = 0; x < t->cols; x++) t->cell_changed (t->user, x, y, t->cell[y * t->cols + x]);
+}
+
+static void tc_repaint (termcore *t) {
+  if (t->repaint) t->repaint (t->user); else tc_report_all (t, 0, t->rows - 1);
+}
+
+static void tc_reply (termcore *t, const char *s, int n) { if (t->reply) t->reply (t->user, s, n); }
+@
+\subsection{Scrolling and erasing}
+Scrolling by one line moves the cells (one [[tc_move]]) and tells the owner, which moves its pixels in the same way; the line that became free is cleared.
+
+<<libc/termcore.h>>=
+static void tc_clear_cells (termcore *t, int y, int x0, int x1) {      // cells x0..x1-1 of line y become empty
+  tc_u32 b = tc_blank (t);
+  for (int x = x0; x < x1; x++) tc_put_cell (t, x, y, b);
+}
+
+static void tc_scroll_up (termcore *t, int n) {                         // the lines top..bot move up by n, n empty lines appear at the bottom
+  int lines = t->bot - t->top + 1;
+  if (n > lines) n = lines;
+  if (n <= 0) return;
+  if (n < lines) {
+    tc_move (t->cell + t->top * t->cols, t->cell + (t->top + n) * t->cols, (unsigned long) (lines - n) * t->cols * sizeof (tc_u32));
+    if (t->scrolled) t->scrolled (t->user, t->top, t->bot, n, 1);
+    else tc_report_all (t, t->top, t->bot - n);
+  }
+  for (int y = t->bot - n + 1; y <= t->bot; y++) tc_clear_cells (t, y, 0, t->cols);
+}
+
+static void tc_scroll_down (termcore *t, int n) {                       // the other direction: insert n lines at the cursor line (or the top of the region)
+  int lines = t->bot - t->top + 1;
+  if (n > lines) n = lines;
+  if (n <= 0) return;
+  if (n < lines) {
+    tc_move (t->cell + (t->top + n) * t->cols, t->cell + t->top * t->cols, (unsigned long) (lines - n) * t->cols * sizeof (tc_u32));
+    if (t->scrolled) t->scrolled (t->user, t->top, t->bot, n, 0);
+    else tc_report_all (t, t->top + n, t->bot);
+  }
+  for (int y = t->top; y < t->top + n; y++) tc_clear_cells (t, y, 0, t->cols);
+}
+
+static void tc_linefeed (termcore *t) {
+  if (t->cy == t->bot) tc_scroll_up (t, 1);
+  else if (t->cy < t->rows - 1) t->cy++;
+}
+
+static void tc_reverse_linefeed (termcore *t) {
+  if (t->cy == t->top) tc_scroll_down (t, 1);
+  else if (t->cy > 0) t->cy--;
+}
+
+static void tc_clamp (termcore *t) {
+  if (t->cx < 0) t->cx = 0;
+  if (t->cx >= t->cols) t->cx = t->cols - 1;
+  if (t->cy < 0) t->cy = 0;
+  if (t->cy >= t->rows) t->cy = t->rows - 1;
+}
+
+static void tc_screen_clear (termcore *t) { for (int y = 0; y < t->rows; y++) tc_clear_cells (t, y, 0, t->cols); }
+
+static void tc_use_alt_screen (termcore *t, int on) {                   // nano and vi draw on a second screen and leave the shell's text behind
+  unsigned long bytes = (unsigned long) t->rows * t->cols * sizeof (tc_u32);
+  if (on && !t->alt_screen) {
+    tc_move (t->saved_cell, t->cell, bytes);  t->saved_cx = t->cx;  t->saved_cy = t->cy;  t->saved_valid = 1;
+    tc_screen_clear (t);  t->cx = t->cy = 0;
+  } else if (!on && t->alt_screen && t->saved_valid) {
+    tc_move (t->cell, t->saved_cell, bytes);  t->cx = t->saved_cx;  t->cy = t->saved_cy;  t->saved_valid = 0;
+    tc_repaint (t);
+  }
+  t->alt_screen = on;
+}
+@
+\subsection{Escape sequences}
+A program that wants more than letters sends the byte 27 (Escape). What follows tells what to do:
+
+\begin{itemize}
+\item [[ESC [ ... letter]] is a \emph{control sequence}: up to a few numbers, separated by semicolons, and a letter that says what to do (the table in [[tc_csi]]). A question mark after the bracket (``private'') marks switches such as
+  the visible cursor ([[?25]]) and the alternate screen ([[?1049]]);
+\item [[ESC ] ... BEL]] (or ending with ESC \textbackslash{}) is an \emph{operating system command} (set the window title): we skip it;
+\item [[ESC ( B]] and [[ESC ( 0]] choose the character set: the second one is the ``line drawing'' set in which the letters [[q]], [[x]], [[l]] \ldots{} are the pieces of boxes; [[ESC 7]]/[[ESC 8]] save and restore the cursor, [[ESC M]] moves it up and scrolls if need be.
+\end{itemize}
+Bytes above 127 are UTF-8: the first one tells how many follow (110xxxxx: one more, 1110xxxx: two, 11110xxx: three). Everything we do not know is skipped, never printed.
+
+<<libc/termcore.h>>=
+static int tc_par (const termcore *t, int i, int dflt) { return (i < t->nparam && t->param[i] > 0) ? t->param[i] : dflt; }
+
+static int tc_nearest16 (int r, int g, int b) {                       // a colour of the 256-colour or true colour modes -> one of our 16
+  int v = (r > 127 ? 1 : 0) | (g > 127 ? 2 : 0) | (b > 127 ? 4 : 0);
+  static const int ansi[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+  int bright = (r > 200 || g > 200 || b > 200) && v != 0;
+  if (v == 0 && (r > 60 || g > 60 || b > 60)) return 8;
+  return ansi[v] + (v == 7 ? (r > 220 && g > 220 && b > 220 ? 8 : 0) : (bright ? 8 : 0));
+}
+
+static int tc_color256 (int n) {
+  if (n < 16) return n;
+  if (n >= 232) return n < 244 ? 8 : 7;
+  n -= 16;
+  int r = (n / 36) * 51, g = ((n / 6) % 6) * 51, b = (n % 6) * 51;
+  return tc_nearest16 (r, g, b);
+}
+
+static void tc_sgr (termcore *t) {                                     // ESC [ ... m: colours and attributes
+  if (t->nparam == 0) { t->param[0] = 0; t->nparam = 1; }
+  for (int i = 0; i < t->nparam; i++) {
+    int p = t->param[i];
+    if (p == 0) { t->fg = 7; t->bg = 0; t->bold = 0; t->reverse = 0; }
+    else if (p == 1) t->bold = 1;
+    else if (p == 22) t->bold = 0;
+    else if (p == 7) t->reverse = 1;
+    else if (p == 27) t->reverse = 0;
+    else if (p >= 30 && p <= 37) t->fg = p - 30;
+    else if (p == 39) t->fg = 7;
+    else if (p >= 40 && p <= 47) t->bg = p - 40;
+    else if (p == 49) t->bg = 0;
+    else if (p >= 90 && p <= 97) t->fg = p - 90 + 8;
+    else if (p >= 100 && p <= 107) t->bg = p - 100 + 8;
+    else if ((p == 38 || p == 48) && i + 2 < t->nparam && t->param[i + 1] == 5) { int c = tc_color256 (t->param[i + 2]);  if (p == 38) t->fg = c; else t->bg = c;  i += 2; }
+    else if ((p == 38 || p == 48) && i + 4 < t->nparam && t->param[i + 1] == 2) { int c = tc_nearest16 (t->param[i + 2], t->param[i + 3], t->param[i + 4]);  if (p == 38) t->fg = c; else t->bg = c;  i += 4; }
+  }
+}
+
+static int tc_number (char *out, int v) {                              // v as decimal digits, no terminator: the length
+  char tmp[12];  int n = 0, k = 0;
+  if (v <= 0) tmp[n++] = '0';
+  while (v > 0) { tmp[n++] = '0' + v % 10;  v /= 10; }
+  while (n > 0) out[k++] = tmp[--n];
+  return k;
+}
+
+static void tc_csi (termcore *t, int c) {                              // the sequence ESC [ params c is complete
+  int n = tc_par (t, 0, 1);
+  if (t->private_mode) {                                               // ESC [ ? n h (on) and l (off)
+    if (c == 'h' || c == 'l') for (int i = 0; i < t->nparam; i++) {
+      int on = c == 'h';
+      if (t->param[i] == 25) t->cursor_on = on;
+      else if (t->param[i] == 1) t->app_cursor = on;
+      else if (t->param[i] == 1049 || t->param[i] == 1047 || t->param[i] == 47) tc_use_alt_screen (t, on);
+    }
+    return;
+  }
+  switch (c) {
+    case 'A': t->cy -= n; tc_clamp (t); break;                         // cursor up, down, right, left
+    case 'B': case 'e': t->cy += n; tc_clamp (t); break;
+    case 'C': case 'a': t->cx += n; tc_clamp (t); break;
+    case 'D': t->cx -= n; tc_clamp (t); break;
+    case 'E': t->cy += n; t->cx = 0; tc_clamp (t); break;             // next and previous line
+    case 'F': t->cy -= n; t->cx = 0; tc_clamp (t); break;
+    case 'G': case '`': t->cx = tc_par (t, 0, 1) - 1; tc_clamp (t); break;       // column
+    case 'd': t->cy = tc_par (t, 0, 1) - 1; tc_clamp (t); break;      // line
+    case 'H': case 'f': t->cy = tc_par (t, 0, 1) - 1; t->cx = tc_par (t, 1, 1) - 1; tc_clamp (t); break;
+    case 'J': {                                                        // erase in the display: 0 cursor to end, 1 start to cursor, 2 all
+      int m = t->nparam ? t->param[0] : 0;
+      if (m == 0) { tc_clear_cells (t, t->cy, t->cx, t->cols); for (int y = t->cy + 1; y < t->rows; y++) tc_clear_cells (t, y, 0, t->cols); }
+      else if (m == 1) { for (int y = 0; y < t->cy; y++) tc_clear_cells (t, y, 0, t->cols); tc_clear_cells (t, t->cy, 0, t->cx + 1); }
+      else tc_screen_clear (t);
+      break; }
+    case 'K': {                                                        // erase in the line
+      int m = t->nparam ? t->param[0] : 0;
+      if (m == 0) tc_clear_cells (t, t->cy, t->cx, t->cols); else if (m == 1) tc_clear_cells (t, t->cy, 0, t->cx + 1); else tc_clear_cells (t, t->cy, 0, t->cols);
+      break; }
+    case 'L': { int top = t->top; if (t->cy >= t->top && t->cy <= t->bot) { t->top = t->cy; tc_scroll_down (t, n); t->top = top; } break; }    // insert lines
+    case 'M': { int top = t->top; if (t->cy >= t->top && t->cy <= t->bot) { t->top = t->cy; tc_scroll_up (t, n); t->top = top; } break; }      // delete lines
+    case '@': {                                                        // insert n blank cells
+      if (n > t->cols - t->cx) n = t->cols - t->cx;
+      for (int x = t->cols - 1; x >= t->cx + n; x--) tc_put_cell (t, x, t->cy, t->cell[t->cy * t->cols + x - n]);
+      tc_clear_cells (t, t->cy, t->cx, t->cx + n);
+      break; }
+    case 'P': {                                                        // delete n cells
+      if (n > t->cols - t->cx) n = t->cols - t->cx;
+      for (int x = t->cx; x < t->cols - n; x++) tc_put_cell (t, x, t->cy, t->cell[t->cy * t->cols + x + n]);
+      tc_clear_cells (t, t->cy, t->cols - n, t->cols);
+      break; }
+    case 'X': if (n > t->cols - t->cx) n = t->cols - t->cx;  tc_clear_cells (t, t->cy, t->cx, t->cx + n); break;     // erase n cells
+    case 'm': tc_sgr (t); break;
+    case 'r': t->top = tc_par (t, 0, 1) - 1; t->bot = tc_par (t, 1, t->rows) - 1;       // set the scroll region
+      if (t->top < 0 || t->bot >= t->rows || t->top >= t->bot) { t->top = 0; t->bot = t->rows - 1; }
+      t->cx = 0; t->cy = 0; break;
+    case 's': t->sx = t->cx; t->sy = t->cy; break;
+    case 'u': t->cx = t->sx; t->cy = t->sy; tc_clamp (t); break;
+    case 'n':                                                          // device status report: 6 = "where is the cursor?"
+      if (t->nparam > 0 && t->param[0] == 6) {
+        char a[32];  int k = 0;
+        a[k++] = 27;  a[k++] = '[';  k += tc_number (a + k, t->cy + 1);  a[k++] = ';';  k += tc_number (a + k, t->cx + 1);  a[k++] = 'R';
+        tc_reply (t, a, k);
+      }
+      break;
+    case 'c': if (t->nparam == 0 || t->param[0] == 0) tc_reply (t, "\033[?1;2c", 7); break;     // "what are you?": a VT100 with the advanced video option
+    default: break;                                                    // t (window operations), ... : not for us
+  }
+  t->wrapnext = 0;
+}
+
+static void tc_show_char (termcore *t, unsigned ch) {
+  if (t->graphics && ch >= 0x6a && ch <= 0x78) {                      // the line drawing set of the DEC terminals
+    static const unsigned short line[] = { 0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c, 0x2502 };
+    ch = line[ch - 0x6a];
+    if (ch >= 0x23ba && ch <= 0x23bd) ch = '-';                        // (the scan lines have no glyph in the font)
+  }
+  if (t->wrapnext) { t->cx = 0; tc_linefeed (t); t->wrapnext = 0; }
+  int f = t->fg, b = t->bg;
+  if (t->bold && f < 8) f += 8;
+  if (t->reverse) { int x = f; f = b; b = x; }
+  tc_put_cell (t, t->cx, t->cy, (ch & 0xffff) | (f << 16) | (b << 20));
+  if (t->cx < t->cols - 1) t->cx++; else t->wrapnext = 1;
+}
+@
+\subsection{Bytes in}
+[[tc_init]] gives the structure its grid and its size, clears the parser, and fills the grid with blanks \emph{without} telling the owner (the owner has just made the screen empty itself, or is about to draw it all).
+[[tc_putch]] is the whole parser: [[state]] is 0 in plain text, 1 after Escape, 2 inside [[ESC []], 3 inside an operating system command, 4 after [[ESC (]], 5 after an Escape inside a command.
+
+<<libc/termcore.h>>=
+static void tc_init (termcore *t, tc_u32 *cell, tc_u32 *saved_cell, int cols, int rows, void *user) {
+  t->cols = cols;  t->rows = rows;  t->cell = cell;  t->saved_cell = saved_cell;  t->user = user;
+  t->cx = t->cy = 0;  t->wrapnext = 0;  t->top = 0;  t->bot = rows - 1;
+  t->fg = 7;  t->bg = 0;  t->bold = t->reverse = 0;  t->sx = t->sy = 0;
+  t->cursor_on = 1;  t->graphics = 0;  t->alt_screen = 0;  t->app_cursor = 0;
+  t->saved_valid = 0;  t->saved_cx = t->saved_cy = 0;
+  t->state = 0;  t->nparam = 0;  t->private_mode = 0;  t->utf_left = 0;  t->utf_val = 0;
+  for (int i = 0; i < 8; i++) t->param[i] = 0;
+  t->cell_changed = 0;  t->scrolled = 0;  t->repaint = 0;  t->reply = 0;  t->bell = 0;
+  tc_u32 b = tc_blank (t);
+  for (int i = 0; i < rows * cols; i++) cell[i] = b;
+}
+
+static void tc_putch (termcore *t, char ch) {
+  unsigned char c = ch;
+  if (t->state == 3 || t->state == 5) {                               // inside an operating system command: skip to BEL or ESC \.
+    if (c == 7) t->state = 0; else if (c == 27) t->state = 5; else if (t->state == 5 && c == '\\') t->state = 0; else t->state = 3;
+  } else if (t->state == 1) {                                         // after ESC
+    t->state = 0;
+    switch (c) {
+      case '[': t->state = 2; t->nparam = 0; t->private_mode = 0; for (int i = 0; i < 8; i++) t->param[i] = 0; break;
+      case ']': t->state = 3; break;
+      case '(': case ')': case '*': case '+': t->state = 4; t->graphics = 0; break;
+      case '7': t->sx = t->cx; t->sy = t->cy; break;
+      case '8': t->cx = t->sx; t->cy = t->sy; tc_clamp (t); break;
+      case 'M': tc_reverse_linefeed (t); break;
+      case 'D': tc_linefeed (t); break;
+      case 'E': t->cx = 0; tc_linefeed (t); break;
+      case 'c': t->fg = 7; t->bg = 0; t->bold = t->reverse = 0; t->top = 0; t->bot = t->rows - 1; tc_screen_clear (t); t->cx = t->cy = 0; break;
+      default: break;                                                 // ESC = and ESC > (keypad), ...: no effect on the screen
+    }
+    t->wrapnext = 0;
+  } else if (t->state == 4) {                                         // ESC ( c: c = 0 selects the line drawing set, B the normal one
+    t->graphics = (c == '0');
+    t->state = 0;
+  } else if (t->state == 2) {                                         // in a control sequence: digits, semicolons, then a letter
+    if (c >= '0' && c <= '9') { if (t->nparam == 0) t->nparam = 1; if (t->nparam <= 8) t->param[t->nparam - 1] = t->param[t->nparam - 1] * 10 + (c - '0'); }
+    else if (c == ';') { if (t->nparam == 0) t->nparam = 1; if (t->nparam < 8) t->nparam++; }
+    else if (c == '?') t->private_mode = 1;
+    else if (c >= 0x40 && c <= 0x7e) { t->state = 0; tc_csi (t, c); }
+    else if (c == 27) t->state = 1;
+  } else if (c == 27) t->state = 1;
+  else if (c < 0x20) {                                                // control characters
+    switch (c) {
+      case '\n': case 11: case 12: tc_linefeed (t); t->wrapnext = 0; break;     // (the kernel sends CR LF, so a line feed only moves down)
+      case '\r': t->cx = 0; t->wrapnext = 0; break;
+      case '\b': if (t->cx > 0) t->cx--; t->wrapnext = 0; break;
+      case '\t': t->cx = (t->cx + 8) & ~7; if (t->cx >= t->cols) t->cx = t->cols - 1; t->wrapnext = 0; break;
+      case 7: if (t->bell) t->bell (t->user); break;
+      default: break;                                                 // the rest: nothing
+    }
+  } else if (c < 0x80) { t->utf_left = 0; tc_show_char (t, c); }
+  else if (c >= 0xc0) {                                               // first byte of a UTF-8 sequence
+    if (c >= 0xf0) { t->utf_left = 3; t->utf_val = c & 7; } else if (c >= 0xe0) { t->utf_left = 2; t->utf_val = c & 15; } else { t->utf_left = 1; t->utf_val = c & 31; }
+  } else if (t->utf_left > 0) {                                       // a following byte: 10xxxxxx
+    t->utf_val = (t->utf_val << 6) | (c & 63);
+    if (--t->utf_left == 0) tc_show_char (t, t->utf_val > 0xffff ? 0xfffd : t->utf_val);
+  }
+}
+#endif
+@
+
 \section{The terminal on the screen (see \texttt{fbcon.c})}
 \label{src:fbcon.c}
 
-The terminal keeps the text in a grid of \emph{cells}: a character (a Unicode code point below 0x2600) and its colours, as packed into a 32 bit word. That grid is the truth; the pixels are a copy made by [[draw_cell]]. A cell is drawn
-by looking up its glyph in the font (a bitmap of one bit per pixel, row by row) and writing the pixel in the foreground or background colour. That is all of graphics we need. When the screen
-scrolls, we move the pixels (and the cells) instead of drawing all cells again.
+What is left of the old emulator is the drawing. The grid belongs to [[termcore]]; [[fbcon.c]] gives it the three callbacks that draw: a changed cell is drawn by [[draw_cell]], a scroll moves the pixels, a repaint draws all cells.
+A cell is drawn by looking up its glyph in the font (a bitmap of one bit per pixel, row by row) and writing the pixel in the foreground or background colour. That is all of graphics we need. When the screen
+scrolls, we move the pixels instead of drawing all cells again.
 
-The cursor is a block, drawn by drawing its cell with swapped colours; it is taken away before and put back after every character.
+The cursor is a block, drawn by drawing its cell with swapped colours; it is taken away before and put back after every character. It is not part of the grid, so it lives here.
 
 <<fbcon.c>>=
 <<fbcon.c: includes and state>>
 
 <<fbcon.c: drawing>>
 
-<<fbcon.c: screen operations>>
-
-<<fbcon.c: escape sequences>>
+<<fbcon.c: callbacks>>
 
 <<fbcon.c: fbcon_putch>>
 
@@ -531,6 +889,7 @@ The cursor is a block, drawn by drawing its cell with swapped colours; it is tak
 #include "ulix.h"
 #include "plat.h"
 #include "fb.h"
+#include "libc/termcore.h"                                // the cell grid and the escape sequences: shared with the terminal window of the desktop
 
 #define MAXCOLS 480
 #define MAXROWS 150
@@ -539,18 +898,12 @@ int fbcon_active = 0, fbcon_cols = 80, fbcon_rows = 24;
 int fbcon_app_cursor = 0;                                  // a program has switched the cursor keys to the application mode (ESC [ ? 1 h): the keyboard sends ESC O A, not ESC [ A
 static const struct font *font;
 static int cols, rows;                                    // the same as fbcon_cols and fbcon_rows
-static u32 cell[MAXROWS * MAXCOLS];                       // bits 0..15: code point, 16..19: foreground, 20..23: background
-static u32 saved_cell[MAXROWS * MAXCOLS];                 // the main screen while a program uses the alternate screen (nano: ESC [ ? 1049 h)
-static int saved_valid = 0, saved_cx, saved_cy;
-static int cx, cy, wrapnext;                              // cursor, and "the last column is written, the next letter wraps"
-static int top, bot;                                      // the scroll region (lines, both included)
-static int fg = 7, bg = 0, bold = 0, reverse = 0;        // the current colours (0..15)
-static int sx, sy;                                        // saved cursor (ESC 7 / ESC 8)
-static int cursor_on = 1, cursor_drawn = 0, graphics = 0;  // visible? is it on the screen now? DEC graphics set (ESC ( 0) selected?
-static int alt_screen = 0;
-static int painting = 1;                                  // 0 while a program owns the screen (section "The owner of the screen"): the cells keep changing, the pixels do not
+static tc_u32 cell_mem[MAXROWS * MAXCOLS];                // the grid of termcore
+static tc_u32 saved_mem[MAXROWS * MAXCOLS];               // the main screen while a program uses the alternate screen (nano: ESC [ ? 1049 h)
+static termcore tc;
+static int cursor_drawn = 0;                              // is the cursor on the screen now?
+static int painting = 1;                                  // 0 while a program owns the screen (section "The owner of the screen"): the grid keeps changing, the pixels do not
 
-// the 16 colours as xterm shows them: black, red, green, yellow, blue, magenta, cyan, white; then the bright ones
 static int starts (const char *s, const char *prefix) { while (*prefix) if (*s++ != *prefix++) return 0; return 1; }
 
 static void move (void *to, const void *from, u64 n) {            // copy n bytes; the areas may overlap (the kernel has no memmove). 8 bytes at a time: a screen is megabytes
@@ -565,6 +918,7 @@ static void move (void *to, const void *from, u64 n) {            // copy n byte
   }
 }
 
+// the 16 colours as xterm shows them: black, red, green, yellow, blue, magenta, cyan, white; then the bright ones
 static const u32 palette[16] = {
   0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
   0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff };
@@ -603,262 +957,41 @@ static void draw_cell (int x, int y, u32 v, int inverse) {
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
-static void cursor_hide (void) { if (cursor_drawn) { draw_cell (cx, cy, cell[cy * cols + cx], 0); cursor_drawn = 0; } }
-static void cursor_show (void) { if (cursor_on && !cursor_drawn) { draw_cell (cx, cy, cell[cy * cols + cx], 1); cursor_drawn = 1; } }
+static void cursor_hide (void) { if (cursor_drawn) { draw_cell (tc.cx, tc.cy, tc.cell[tc.cy * cols + tc.cx], 0); cursor_drawn = 0; } }
+static void cursor_show (void) { if (tc.cursor_on && !cursor_drawn) { draw_cell (tc.cx, tc.cy, tc.cell[tc.cy * cols + tc.cx], 1); cursor_drawn = 1; } }
+@
 
-static u32 blank (void) { return ' ' | (fg << 16) | (bg << 20); }      // an empty cell has the current background colour (as xterm: "back colour erase")
+\subsection{The callbacks of the emulator}
+A scroll by $n$ lines moves the pixels of the region with one copy (and writes the cache lines back); [[termcore]] has moved the cells and clears the line that became free afterwards, which draws it.
 
-static void put_cell (int x, int y, u32 v) { cell[y * cols + x] = v; draw_cell (x, y, v, 0); }
+<<fbcon.c: callbacks>>=
+static void on_cell (void *user, int x, int y, tc_u32 v) { draw_cell (x, y, v, 0); }
 
-static void repaint (void) {
-  for (int y = 0; y < rows; y++) for (int x = 0; x < cols; x++) draw_cell (x, y, cell[y * cols + x], 0);
+static void on_scroll (void *user, int top, int bot, int n, int up) {
+  if (!painting) return;                                   // the grid has moved already; the screen belongs to a program
+  int lines = bot - top + 1;
+  u8 *base = fb.base + (u64) top * font->h * fb.pitch;
+  if (up) {
+    move (base, base + (u64) n * font->h * fb.pitch, (u64) (lines - n) * font->h * fb.pitch);
+    fb_clean (base, (u64) (lines - n) * font->h * fb.pitch);
+  } else {
+    move (base + (u64) n * font->h * fb.pitch, base, (u64) (lines - n) * font->h * fb.pitch);
+    fb_clean (base, (u64) lines * font->h * fb.pitch);
+  }
+}
+
+static void on_repaint (void *user) {
+  for (int y = 0; y < rows; y++) for (int x = 0; x < cols; x++) draw_cell (x, y, tc.cell[y * cols + x], 0);
   cursor_drawn = 0;
-}
-@
-
-\subsection{Scrolling and erasing}
-Scrolling by one line moves the cells (one [[memmove]]) and the pixels of the region (a second one, then the
-cache lines are written back); the line that became free is cleared.
-
-<<fbcon.c: screen operations>>=
-static void clear_cells (int y, int x0, int x1) {                // cells x0..x1-1 of line y become empty
-  u32 b = blank ();
-  for (int x = x0; x < x1; x++) put_cell (x, y, b);
-}
-
-static void scroll_up (int n) {                                   // the lines top..bot move up by n, n empty lines appear at the bottom
-  int lines = bot - top + 1;
-  if (n > lines) n = lines;
-  if (n <= 0) return;
-  if (n < lines) {
-    move (cell + top * cols, cell + (top + n) * cols, (u64) (lines - n) * cols * sizeof (u32));
-    u8 *dst = fb.base + (u64) top * font->h * fb.pitch;
-    if (painting) {
-      move (dst, dst + (u64) n * font->h * fb.pitch, (u64) (lines - n) * font->h * fb.pitch);
-      fb_clean (dst, (u64) (lines - n) * font->h * fb.pitch);
-    }
-  }
-  for (int y = bot - n + 1; y <= bot; y++) clear_cells (y, 0, cols);
-}
-
-static void scroll_down (int n) {                                 // the other direction: insert n lines at the cursor line (or the top of the region)
-  int lines = bot - top + 1;
-  if (n > lines) n = lines;
-  if (n <= 0) return;
-  if (n < lines) {
-    move (cell + (top + n) * cols, cell + top * cols, (u64) (lines - n) * cols * sizeof (u32));
-    u8 *src = fb.base + (u64) top * font->h * fb.pitch;
-    if (painting) {
-      move (src + (u64) n * font->h * fb.pitch, src, (u64) (lines - n) * font->h * fb.pitch);
-      fb_clean (src, (u64) lines * font->h * fb.pitch);
-    }
-  }
-  for (int y = top; y < top + n; y++) clear_cells (y, 0, cols);
-}
-
-static void linefeed (void) {
-  if (cy == bot) scroll_up (1);
-  else if (cy < rows - 1) cy++;
-}
-
-static void reverse_linefeed (void) {
-  if (cy == top) scroll_down (1);
-  else if (cy > 0) cy--;
-}
-
-static void clamp (void) {
-  if (cx < 0) cx = 0;
-  if (cx >= cols) cx = cols - 1;
-  if (cy < 0) cy = 0;
-  if (cy >= rows) cy = rows - 1;
-}
-
-static void screen_clear (void) { for (int y = 0; y < rows; y++) clear_cells (y, 0, cols); }
-
-static void use_alt_screen (int on) {                             // nano and vi draw on a second screen and leave the shell's text behind
-  if (on && !alt_screen) {
-    move (saved_cell, cell, (u64) rows * cols * sizeof (u32));  saved_cx = cx;  saved_cy = cy;  saved_valid = 1;
-    screen_clear ();  cx = cy = 0;
-  } else if (!on && alt_screen && saved_valid) {
-    move (cell, saved_cell, (u64) rows * cols * sizeof (u32));  cx = saved_cx;  cy = saved_cy;  saved_valid = 0;
-    cursor_drawn = 0;  repaint ();
-  }
-  alt_screen = on;
-}
-@
-
-\subsection{Escape sequences}
-A program that wants more than letters sends the byte 27 (Escape). What follows tells what to do:
-
-\begin{itemize}
-\item [[ESC [ ... letter]] is a \emph{control sequence}: up to a few numbers, separated by semicolons, and a letter that says what to do (the table in [[csi]]). A question mark after the bracket (``private'') marks switches such as
-  the visible cursor ([[?25]]) and the alternate screen ([[?1049]]);
-\item [[ESC ] ... BEL]] (or ending with ESC \textbackslash{}) is an \emph{operating system command} (set the window title): we skip it;
-\item [[ESC ( B]] and [[ESC ( 0]] choose the character set: the second one is the ``line drawing'' set in which the letters [[q]], [[x]], [[l]] \ldots{} are the pieces of boxes; [[ESC 7]]/[[ESC 8]] save and restore the cursor, [[ESC M]] moves it up and scrolls if need be.
-\end{itemize}
-Bytes above 127 are UTF-8: the first one tells how many follow (110xxxxx: one more, 1110xxxx: two, 11110xxx: three). Everything we do not know is skipped, never printed.
-
-<<fbcon.c: escape sequences>>=
-static int param[8], nparam, private_mode;
-
-static int par (int i, int dflt) { return (i < nparam && param[i] > 0) ? param[i] : dflt; }
-
-static int nearest16 (int r, int g, int b) {                       // a colour of the 256-colour or true colour modes -> one of our 16
-  int v = (r > 127 ? 1 : 0) | (g > 127 ? 2 : 0) | (b > 127 ? 4 : 0);
-  static const int ansi[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-  int bright = (r > 200 || g > 200 || b > 200) && v != 0;
-  if (v == 0 && (r > 60 || g > 60 || b > 60)) return 8;
-  return ansi[v] + (v == 7 ? (r > 220 && g > 220 && b > 220 ? 8 : 0) : (bright ? 8 : 0));
-}
-
-static int color256 (int n) {
-  if (n < 16) return n;
-  if (n >= 232) return n < 244 ? 8 : 7;
-  n -= 16;
-  int r = (n / 36) * 51, g = ((n / 6) % 6) * 51, b = (n % 6) * 51;
-  return nearest16 (r, g, b);
-}
-
-static void sgr (void) {                                           // ESC [ ... m: colours and attributes
-  if (nparam == 0) { param[0] = 0; nparam = 1; }
-  for (int i = 0; i < nparam; i++) {
-    int p = param[i];
-    if (p == 0) { fg = 7; bg = 0; bold = 0; reverse = 0; }
-    else if (p == 1) bold = 1;
-    else if (p == 22) bold = 0;
-    else if (p == 7) reverse = 1;
-    else if (p == 27) reverse = 0;
-    else if (p >= 30 && p <= 37) fg = p - 30;
-    else if (p == 39) fg = 7;
-    else if (p >= 40 && p <= 47) bg = p - 40;
-    else if (p == 49) bg = 0;
-    else if (p >= 90 && p <= 97) fg = p - 90 + 8;
-    else if (p >= 100 && p <= 107) bg = p - 100 + 8;
-    else if ((p == 38 || p == 48) && i + 2 < nparam && param[i + 1] == 5) { int c = color256 (param[i + 2]);  if (p == 38) fg = c; else bg = c;  i += 2; }
-    else if ((p == 38 || p == 48) && i + 4 < nparam && param[i + 1] == 2) { int c = nearest16 (param[i + 2], param[i + 3], param[i + 4]);  if (p == 38) fg = c; else bg = c;  i += 4; }
-  }
-}
-
-static void csi (int c) {                                          // the sequence ESC [ params c is complete
-  int n = par (0, 1);
-  if (private_mode) {                                              // ESC [ ? n h (on) and l (off)
-    if (c == 'h' || c == 'l') for (int i = 0; i < nparam; i++) {
-      int on = c == 'h';
-      if (param[i] == 25) cursor_on = on;
-      else if (param[i] == 1) fbcon_app_cursor = on;
-      else if (param[i] == 1049 || param[i] == 1047 || param[i] == 47) use_alt_screen (on);
-    }
-    return;
-  }
-  switch (c) {
-    case 'A': cy -= n; clamp (); break;                            // cursor up, down, right, left
-    case 'B': case 'e': cy += n; clamp (); break;
-    case 'C': case 'a': cx += n; clamp (); break;
-    case 'D': cx -= n; clamp (); break;
-    case 'E': cy += n; cx = 0; clamp (); break;                    // next and previous line
-    case 'F': cy -= n; cx = 0; clamp (); break;
-    case 'G': case '`': cx = par (0, 1) - 1; clamp (); break;       // column
-    case 'd': cy = par (0, 1) - 1; clamp (); break;                // line
-    case 'H': case 'f': cy = par (0, 1) - 1; cx = par (1, 1) - 1; clamp (); break;
-    case 'J': {                                                    // erase in the display: 0 cursor to end, 1 start to cursor, 2 all
-      int m = nparam ? param[0] : 0;
-      if (m == 0) { clear_cells (cy, cx, cols); for (int y = cy + 1; y < rows; y++) clear_cells (y, 0, cols); }
-      else if (m == 1) { for (int y = 0; y < cy; y++) clear_cells (y, 0, cols); clear_cells (cy, 0, cx + 1); }
-      else screen_clear ();
-      break; }
-    case 'K': {                                                    // erase in the line
-      int m = nparam ? param[0] : 0;
-      if (m == 0) clear_cells (cy, cx, cols); else if (m == 1) clear_cells (cy, 0, cx + 1); else clear_cells (cy, 0, cols);
-      break; }
-    case 'L': { int t = top; if (cy >= top && cy <= bot) { top = cy; scroll_down (n); top = t; } break; }    // insert lines
-    case 'M': { int t = top; if (cy >= top && cy <= bot) { top = cy; scroll_up (n); top = t; } break; }      // delete lines
-    case '@': {                                                    // insert n blank cells
-      if (n > cols - cx) n = cols - cx;
-      for (int x = cols - 1; x >= cx + n; x--) put_cell (x, cy, cell[cy * cols + x - n]);
-      clear_cells (cy, cx, cx + n);
-      break; }
-    case 'P': {                                                    // delete n cells
-      if (n > cols - cx) n = cols - cx;
-      for (int x = cx; x < cols - n; x++) put_cell (x, cy, cell[cy * cols + x + n]);
-      clear_cells (cy, cols - n, cols);
-      break; }
-    case 'X': if (n > cols - cx) n = cols - cx;  clear_cells (cy, cx, cx + n); break;     // erase n cells
-    case 'm': sgr (); break;
-    case 'r': top = par (0, 1) - 1; bot = par (1, rows) - 1;       // set the scroll region
-      if (top < 0 || bot >= rows || top >= bot) { top = 0; bot = rows - 1; }
-      cx = 0; cy = 0; break;
-    case 's': sx = cx; sy = cy; break;
-    case 'u': cx = sx; cy = sy; clamp (); break;
-    default: break;                                                // t (window operations), c, n, ... : not for us
-  }
-  wrapnext = 0;
-}
-
-static int state = 0;                                              // 0 text, 1 after ESC, 2 in ESC [, 3 in ESC ] (OSC), 4 after ESC ( or ESC ), 5 after ESC in OSC
-static int utf_left = 0;  static unsigned utf_val = 0;
-
-static void show_char (unsigned ch) {
-  if (graphics && ch >= 0x6a && ch <= 0x78) {                      // the line drawing set of the DEC terminals
-    static const unsigned short line[] = { 0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c, 0x2502 };
-    ch = line[ch - 0x6a];
-    if (ch >= 0x23ba && ch <= 0x23bd) ch = '-';                    // (the scan lines have no glyph in the font)
-  }
-  if (wrapnext) { cx = 0; linefeed (); wrapnext = 0; }
-  int f = fg, b = bg;
-  if (bold && f < 8) f += 8;
-  if (reverse) { int t = f; f = b; b = t; }
-  put_cell (cx, cy, (ch & 0xffff) | (f << 16) | (b << 20));
-  if (cx < cols - 1) cx++; else wrapnext = 1;
 }
 @
 
 <<fbcon.c: fbcon_putch>>=
 void fbcon_putch (char ch) {
-  unsigned char c = ch;
   if (!fbcon_active) return;
   cursor_hide ();
-  if (state == 3 || state == 5) {                                  // inside an operating system command: skip to BEL or ESC \
-    if (c == 7) state = 0; else if (c == 27) state = 5; else if (state == 5 && c == '\\') state = 0; else state = 3;
-  } else if (state == 1) {                                         // after ESC
-    state = 0;
-    switch (c) {
-      case '[': state = 2; nparam = 0; private_mode = 0; for (int i = 0; i < 8; i++) param[i] = 0; break;
-      case ']': state = 3; break;
-      case '(': case ')': case '*': case '+': state = 4; graphics = 0; break;
-      case '7': sx = cx; sy = cy; break;
-      case '8': cx = sx; cy = sy; clamp (); break;
-      case 'M': reverse_linefeed (); break;
-      case 'D': linefeed (); break;
-      case 'E': cx = 0; linefeed (); break;
-      case 'c': fg = 7; bg = 0; bold = reverse = 0; top = 0; bot = rows - 1; screen_clear (); cx = cy = 0; break;
-      default: break;                                              // ESC = and ESC > (keypad), ...: no effect on the screen
-    }
-    wrapnext = 0;
-  } else if (state == 4) {                                         // ESC ( c: c = 0 selects the line drawing set, B the normal one
-    graphics = (c == '0');
-    state = 0;
-  } else if (state == 2) {                                         // in a control sequence: digits, semicolons, then a letter
-    if (c >= '0' && c <= '9') { if (nparam == 0) nparam = 1; if (nparam <= 8) param[nparam - 1] = param[nparam - 1] * 10 + (c - '0'); }
-    else if (c == ';') { if (nparam == 0) nparam = 1; if (nparam < 8) nparam++; }
-    else if (c == '?') private_mode = 1;
-    else if (c >= 0x40 && c <= 0x7e) { state = 0; csi (c); }
-    else if (c == 27) state = 1;
-  } else if (c == 27) state = 1;
-  else if (c < 0x20) {                                             // control characters
-    switch (c) {
-      case '\n': case 11: case 12: linefeed (); wrapnext = 0; break;        // (the kernel sends CR LF, so a line feed only moves down)
-      case '\r': cx = 0; wrapnext = 0; break;
-      case '\b': if (cx > 0) cx--; wrapnext = 0; break;
-      case '\t': cx = (cx + 8) & ~7; if (cx >= cols) cx = cols - 1; wrapnext = 0; break;
-      default: break;                                              // BEL and the rest: nothing
-    }
-  } else if (c < 0x80) { utf_left = 0; show_char (c); }
-  else if (c >= 0xc0) {                                            // first byte of a UTF-8 sequence
-    if (c >= 0xf0) { utf_left = 3; utf_val = c & 7; } else if (c >= 0xe0) { utf_left = 2; utf_val = c & 15; } else { utf_left = 1; utf_val = c & 31; }
-  } else if (utf_left > 0) {                                       // a following byte: 10xxxxxx
-    utf_val = (utf_val << 6) | (c & 63);
-    if (--utf_left == 0) show_char (utf_val > 0xffff ? 0xfffd : utf_val);
-  }
+  tc_putch (&tc, ch);
+  fbcon_app_cursor = tc.app_cursor;
   cursor_show ();
 }
 @
@@ -897,10 +1030,8 @@ int fbcon_init (void) {
   if (cols > MAXCOLS) cols = MAXCOLS;
   if (rows > MAXROWS) rows = MAXROWS;
   fbcon_cols = cols;  fbcon_rows = rows;
-  top = 0;  bot = rows - 1;  cx = cy = 0;
-  fg = 7; bg = 0;
-  u32 b = blank ();
-  for (int i = 0; i < rows * cols; i++) cell[i] = b;
+  tc_init (&tc, cell_mem, saved_mem, cols, rows, 0);                // the grid is empty, the cursor at the top left
+  tc.cell_changed = on_cell;  tc.scrolled = on_scroll;  tc.repaint = on_repaint;
   for (u64 *q = (u64 *) fb.base; q < (u64 *) (fb.base + fb.size); q++) *q = 0;
   fb_clean (fb.base, fb.size);       // (also the margin right and below the last cell)
   fbcon_active = 1;

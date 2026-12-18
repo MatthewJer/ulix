@@ -162,12 +162,17 @@ extern int linux_signal_send (int pid, int signo);      // libc.nw: the signals 
 static void job_signal (int vt, int whole_session, int signo) {   // signo to the job of terminal vt (the whole session: the shell, too)
   int login = 3;
   while (login < MAX_THREADS && !(is_job (login, vt) && strncmp (thread_table[login].cmdline, "login", 5) == 0)) login++;
-  if (login == MAX_THREADS) login = 2;                  // no login (kernel tests): everything on the terminal is the job
+  int own_shell = 0;                                    // a terminal of the pool of pseudo terminals (pty.c) has no login: its first process is the shell of the session
+  if (login == MAX_THREADS) {
+    login = 2;                                          // no login (kernel tests): everything on the terminal is the job
+    if (vt >= 10)                                       // (10 is PTY_FIRST_VT)
+      for (int p = 3; p < MAX_THREADS; p++) if (is_job (p, vt)) { login = p;  own_shell = 1;  break; }
+  }
   int fg = login;                                       // follow the waiting: login -> shell -> program
   while (thread_table[fg].state == TSTATE_WAITFOR && is_job (thread_table[fg].waitfor, vt))
     fg = thread_table[fg].waitfor;
   for (int pass = 0; pass < 2; pass++)                  // pass 0: all others, pass 1: the running process
-    for (int i = login + 1; i < MAX_THREADS; i++) {
+    for (int i = (own_shell && whole_session) ? login : login + 1; i < MAX_THREADS; i++) {   // (a hang-up ends the shell of a pair, too: nobody starts it again)
       int in_session = false;                           // login, shell: the processes before fg
       for (int p = login; p != fg && !whole_session; p = thread_table[p].waitfor) if (p == i) in_session = true;
       if (is_job (i, vt) && !in_session && (i == current_task) == pass) {
@@ -181,9 +186,9 @@ static void kill_job (int vt, int whole_session) {
   job_signal (vt, whole_session, SIGKILL);
 }
 
-extern void arch_vt_pty_resize (void);                           // arch_vt.c: paint the screen of the session again, for the new size
+extern void arch_vt_pty_resize (int vt);                         // arch_vt.c: paint the screen of the session again, for the new size
 void console_winch (int vt) {                                    // pty.c: the client of a remote session has changed its window
-  if (!tio_raw_out[vt]) arch_vt_pty_resize ();                   // (a program in raw mode, nano, draws its own screen: it gets SIGWINCH and redraws)
+  if (!tio_raw_out[vt]) arch_vt_pty_resize (vt);                   // (a program in raw mode, nano, draws its own screen: it gets SIGWINCH and redraws)
   job_signal (vt, 0, SIGWINCH);
 }
 
@@ -358,8 +363,9 @@ The complete file is put together from these parts:
 
 extern void putch (char c);
 void vt_scroll_mem (word *address);                // the book defines it without a prototype
-extern int  pty_vt;                             // pty.c: the terminal that a remote session shows (-1: none)
-extern int  pty_rows, pty_cols;                 // pty.c: the size of the client's window (0: it has not said)
+extern int  pty_held (int vt);                  // pty.c: does a session (telnet, ssh, a terminal window) hold this terminal?
+extern int  pty_rows_of (int vt), pty_cols_of (int vt);    // pty.c: the size of the client's window (0: it has not said)
+extern void pty_select (int vt);                // pty.c: the terminal that pty_putch sends to
 extern void pty_putch (char c);
 
 static void (*out) (char) = putch;                 // where the host_... functions send their characters: the UART, or (for a moment) the remote session
@@ -413,12 +419,14 @@ static char sl_text[80];
 static int  sl_red = 0, sl_dirty = 1;
 
 extern int fbcon_active, fbcon_rows, fbcon_cols;   // video.nw: the HDMI screen is bigger than 80 by 25
+static int pty_cur = 0;                            // the terminal of the session that is being painted (while out is pty_putch)
+
 static int host_rows (void) {                      // lines of the terminal that shows the model (with the status line)
-  if (out != putch) return pty_rows ? pty_rows : 25;    // the remote session: the window of the client
+  if (out != putch) return pty_rows_of (pty_cur) ? pty_rows_of (pty_cur) : 25;    // the remote session: the window of the client
   return fbcon_active ? fbcon_rows : 25;
 }
 static int host_cols (void) {
-  if (out != putch) return pty_cols ? pty_cols : 80;
+  if (out != putch) return pty_cols_of (pty_cur) ? pty_cols_of (pty_cur) : 80;
   return fbcon_active ? fbcon_cols : 80;
 }
 
@@ -480,24 +488,30 @@ that a function of the session is running, [[out]] is [[pty_putch]] instead of [
 session (does its screen show the model exactly?) instead of that of the console.
 
 <<arch_vt.c: pty>>=
-static int psynced = 0;                            // like synced, but for the remote session
+static int psynced[TERMINALS];                     // like synced, but for the remote session of each terminal
 static int saved_synced;
 
-static void pty_begin (void) { saved_synced = synced;  synced = psynced;  out = pty_putch; }
-static void pty_end (void)   { psynced = synced;  synced = saved_synced;  out = putch; }
+static void pty_begin (int t) { saved_synced = synced;  pty_cur = t;  pty_select (t);  synced = psynced[t];  out = pty_putch; }
+static void pty_end (void)     { psynced[pty_cur] = synced;  synced = saved_synced;  out = putch; }
 
-void arch_vt_pty_attach (void) {                // a session begins: it gets the whole screen of its terminal
-  psynced = 0;
-  pty_begin ();
-  host_repaint (pty_vt);
+void arch_vt_pty_attach (int t) {              // a session begins: it gets the whole screen of its terminal
+  psynced[t] = 0;
+  pty_begin (t);
+  host_repaint (t);
   pty_end ();
 }
 
-void arch_vt_pty_resize (void) {                // the client has changed its window: the status line moves, the scroll region changes
-  psynced = 0;                                  // (not synced: host_repaint clears the window and sets the scroll region again)
-  pty_begin ();
-  host_repaint (pty_vt);
+void arch_vt_pty_resize (int t) {              // the client has changed its window: the status line moves, the scroll region changes
+  psynced[t] = 0;                              // (not synced: host_repaint clears the window and sets the scroll region again)
+  pty_begin (t);
+  host_repaint (t);
   pty_end ();
+}
+
+void arch_vt_clear (int t) {                    // a pair of the pool of pseudo terminals starts with an empty screen
+  if (!vt_ready) vt_setup ();
+  memsetw ((word *)vt[t].mem, BLANK, VT_SIZE / 2);
+  vt[t].x = vt[t].y = 0;
 }
 
 @
@@ -532,7 +546,8 @@ void kputch (byte c) {
     if (wrapped) putch ('\n');                     // (putch sends CR LF)
     if ((c == '\n' || wrapped) && sl_dirty && synced) host_status_draw ();
   }
-  if (t == pty_vt) {                            // a remote session shows this terminal, too
+  if (pty_held (t)) {                           // a remote session shows this terminal, too
+    pty_select (t);
     pty_putch ((char)c);
     if (wrapped) pty_putch ('\n');
   }
@@ -548,7 +563,7 @@ the screen from before the program, which is what the shell finds again when the
 void vt_raw_out (byte c) {
   int t = scheduler_is_active ? thread_table[current_task].terminal : cur_vt;
   if (t == cur_vt) putch ((char)c);
-  if (t == pty_vt) pty_putch ((char)c);
+  if (pty_held (t)) { pty_select (t);  pty_putch ((char)c); }
 }
 
 @
@@ -566,7 +581,7 @@ void vt_clrscr (void) {
   memsetw ((word *)vt[t].mem, BLANK, VT_SIZE / 2);
   vt[t].x = vt[t].y = 0;
   if (t == cur_vt) { synced = 0;  host_repaint (t); }     // not synced: clear the whole window (it may be bigger than the model)
-  if (t == pty_vt) { pty_begin ();  synced = 0;  host_repaint (t);  pty_end (); }
+  if (pty_held (t)) { pty_begin (t);  synced = 0;  host_repaint (t);  pty_end (); }
 }
 
 void vt_get_xy (char *x, char *y) {
@@ -584,7 +599,7 @@ void vt_set_xy (char x, char y) {
   vt[t].x = x;
   vt[t].y = y;
   if (t == cur_vt) { if (synced) host_move (x, y); else host_repaint (t); }
-  if (t == pty_vt) { pty_begin ();  if (synced) host_move (x, y); else host_repaint (t);  pty_end (); }
+  if (pty_held (t)) { pty_begin (t);  if (synced) host_move (x, y); else host_repaint (t);  pty_end (); }
 }
 
 void read_write_screen (char *buf, boolean read_flag) {
@@ -596,7 +611,7 @@ void read_write_screen (char *buf, boolean read_flag) {
   } else {
     memcpy (video_address, buf, VT_SIZE);          // write the screen
     if (t == cur_vt) host_repaint (t);
-    if (t == pty_vt) { pty_begin ();  host_repaint (t);  pty_end (); }
+    if (pty_held (t)) { pty_begin (t);  host_repaint (t);  pty_end (); }
   }
 }
 
@@ -613,8 +628,8 @@ void arch_vt_switch (int n) {
 
 void arch_tty_winsize (unsigned short *rows, unsigned short *cols) {     // TIOCGWINSZ: what the terminal of the calling process can show
   int t = scheduler_is_active ? thread_table[current_task].terminal : cur_vt;
-  if (t == pty_vt && pty_rows)     { *rows = pty_rows;  *cols = pty_cols; }        // a remote session: the window of the client (ssh and telnet tell it)
-  else if (fbcon_active && t != pty_vt) { *rows = fbcon_rows;  *cols = fbcon_cols; }    // the HDMI screen: as big as the resolution allows (video.nw)
+  if (pty_held (t) && pty_rows_of (t)) { *rows = pty_rows_of (t);  *cols = pty_cols_of (t); }        // a remote session: the window of the client (ssh and telnet tell it)
+  else if (fbcon_active && !pty_held (t)) { *rows = fbcon_rows;  *cols = fbcon_cols; }    // the HDMI screen: as big as the resolution allows (video.nw)
   else                             { *rows = 24;  *cols = 80; }                    // the serial line, and a client that has not said: 25 lines with the status line
 }
 
