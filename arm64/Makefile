@@ -12,7 +12,7 @@ OBJCOPY = $(CROSS)objcopy
 CFLAGS = -I$(GENDIR) -mno-outline-atomics -O0 -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
 
 # the programs linked with musl besides /muslhello64: they live in the directory /musl of the disk (see lit/libc.nw)
-MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid
+MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest
 
 # the Python interpreter (third_party/cpython, chapter "Python" of lit/libc.nw, issue #59): make PYTHON=0 leaves it out. It is part of the
 # system when the submodule is checked out (git submodule update --init third_party/cpython) and a Python 3.12 is on the host.
@@ -87,7 +87,7 @@ check-submodules:
 all: check-submodules
 .PHONY: check-submodules
 
-OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o ramfb.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o bwfm.o fakechip.o wifi_selftest.o wifinet.o wififake.o wifisys.o \
+OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o ramfb.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o bwfm.o fakechip.o wifi_selftest.o wifinet.o wififake.o wifisys.o ushm.o \
        bookfs_test.o thread_test.o proc_test.o kmain.o
 
 all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-shell.bin $(DISK) $(GENDIR)/disk_expected.h
@@ -314,6 +314,7 @@ $(GENDIR)/font.c: tools/bdf2c.py $(FONTS)
 fbfont.o: $(GENDIR)/font.c fb.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 input.o usbhid.o pipes.o: input.h
+usbhid.o: keymap.h
 
 %.o: %.S $(GENDIR)/ulix-decl.h
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -580,3 +581,10 @@ clean:
 # Long runs: make stress-test STRESS_SECONDS=900 STRESS_CONFIGS="1:0:128 2:1:64 4:1:128 4:0:64" STRESS_ROUNDS=4 (SMP:FAST:MByte, FAST=1 uses hvf)
 stress-test: ulix-shell.bin $(DISK) $(DISK2) $(DISK3)
 	python3 tools/stress_test.py ulix-shell.bin $(DISK) $(DISK2) $(DISK3)
+
+# Kernel parts of the window server (chapter "Kernel Support for a Window Server"): the keymap on the host, then named shared memory, 64 sockets, the owner of
+# the keyboard (qemu virt) and the owner of the screen (qemu raspi4b, screen dumps)
+gui-kernel-test: ulix-shell.bin kernel8-shell.img rpi4-qemu.dtb sd.img $(DISK)
+	mkdir -p $(GENDIR)
+	cc -Wall -Werror -o $(GENDIR)/keymap_test tools/keymap_test.c && $(GENDIR)/keymap_test
+	python3 tools/gui_kernel_test.py ulix-shell.bin $(DISK) kernel8-shell.img sd.img

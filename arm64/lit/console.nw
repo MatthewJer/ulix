@@ -714,12 +714,14 @@ extern void arch_console_run_pending_shell (void);
 extern void key_timeouts (void);              // arch_console.c: wake processes whose waiting for a key has timed out
 extern void futex_timeouts (void);            // linux_abi.c
 extern void audio_tick (void);                // audio.c (chapter "Sound")
+extern void owner_tick (void);                // input.c: is the owner of the screen and the keyboard still there? (chapter "Kernel Support for a Window Server")
 
 unsigned arch_input_ms (void) { return (unsigned) system_ticks * 10; }   // time stamp of the input events (input.c)
 
 void arch_clock_tick (void) {                 // called from the timer interrupt, 100 times a second
   system_ticks++;
   key_timeouts ();
+  owner_tick ();                              // input.c: the console is on the screen again when the owner is gone (no USB needed: also on a board without a keyboard)
   console_in_usb_tick = 1;
   usb_tick ();                                // usb.nw: look for the reports of a USB keyboard and mouse
   console_in_usb_tick = 0;

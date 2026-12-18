@@ -146,6 +146,8 @@ The complete file is put together from these parts:
 
 <<linux_abi.c: message channels>>
 
+<<linux_abi.c: shared memory>>
+
 <<linux_abi.c: linux_syscall>>
 @
 
@@ -290,6 +292,8 @@ extern void syscall_handler (context_t *r);
 #define L_uchan_recv    648
 #define L_uchan_close   649
 #define L_uchan_unlink  650
+#define L_ushm_open     651      // named shared memory (chapter "Kernel Support for a Window Server")
+#define L_ushm_unlink   652
 #define L_socket        198
 #define L_socketpair    199
 #define L_listen        201
@@ -525,7 +529,7 @@ static void unmap_range (u64 va, u64 len) {
 \begin{itemize}
 \item \emph{A mapping that is shared} (\texttt{MAP\_SHARED}) marks its page table entries with \texttt{PTE\_SHARED}. \texttt{fork} (the copy of the tables, chapter \ref{ch:processes}) gives
   the child the same \emph{writable} frames for those entries, without copy-on-write, so that parent and child see each other's writes. That is all that
-  \texttt{multiprocessing} needs, because the children of a pool are forked from the process that made the mapping. Unrelated processes do not share anything.
+  \texttt{multiprocessing} needs, because the children of a pool are forked from the process that made the mapping. Unrelated processes do not share anything \emph{unless} the mapping is a region of named shared memory (chapter \ref{ch:guikernel}).
 \item \emph{A file mapping} reads the file into fresh pages when the mapping is made (copy in), as \texttt{MAP\_PRIVATE} does on every system. For a shared mapping that may be written,
   the kernel remembers the file (a table of 16 entries: address range, a duplicate of the file descriptor, offset, size); \texttt{msync} and \texttt{munmap} write the
   pages back, nothing else does, and a program that ends without \texttt{munmap} loses its changes. So a file is not a way for two programs to talk to each other here.
@@ -556,6 +560,11 @@ static long linux_mprotect (u64 addr, u64 len, int prot);
 
 extern int is_fbdev (int gfd);
 extern u64 fb_map_pa (u64 off, u64 len);                    // fb.c
+extern long ushm_open (const char *name, long size, int flags), ushm_unlink (const char *name), ushm_resize (int gfd, long size), ushm_size (int gfd);   // ushm.c
+extern int  is_ushm (int gfd), ushm_close (int gfd);
+extern unsigned ushm_pages (int gfd);
+extern u64  ushm_frame (int gfd, unsigned page);
+extern void get_frame (u64 pa);
 
 static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off) {
   u64 l0 = arch_as_l0 (current_as), flagbits = prot_flags (prot);
@@ -574,6 +583,11 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     if (!(flags & MAP_SHARED_) || (prot & PROT_EXEC) || !(fbpa = fb_map_pa (off, len))) return -LE_EINVAL;
     gfd = -1;
   }
+  int shm = 0, shm_gfd = -1;
+  if (gfd >= 0 && is_ushm (gfd)) {                                // named shared memory: the frames of the region (chapter "Kernel Support for a Window Server")
+    if (!(flags & MAP_SHARED_) || (off >> 12) + (len >> 12) > ushm_pages (gfd)) return -LE_EINVAL;
+    shm = 1;  shm_gfd = gfd;  gfd = -1;
+  }
   u64 base;
   if (flags & MAP_FIXED) {
     if ((addr & 4095) || addr < MMAP_LO || addr + len > MMAP_HI) return -LE_EINVAL;
@@ -588,6 +602,12 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     if (fbpa) {                                                   // not cached: what the program writes is on the screen
       pageflags = (pageflags & ~PTE_ATTR (7)) | PTE_ATTR (2);
       if (map_page_in (l0, va, fbpa + (va - base), pageflags) != 0) { unmap_range (base, va - base);  return -LE_ENOMEM; }
+      continue;
+    }
+    if (shm) {                                                    // the same frames in every process that maps the region: one reference more for each page
+      u64 sp = ushm_frame (shm_gfd, (off >> 12) + ((va - base) >> 12));
+      get_frame (sp);
+      if (map_page_in (l0, va, sp, pageflags) != 0) { free_frame (sp);  unmap_range (base, va - base);  return -LE_ENOMEM; }
       continue;
     }
     u64 pa = alloc_frame_try ();                                  // zeroed; swaps a page out if the RAM is full
@@ -1454,7 +1474,16 @@ static long linux_openat (context_t *r, int dirfd, const char *path, int flags) 
 extern int is_fbdev (int gfd);
 extern int fb_ioctl (unsigned long req, void *arg);            // fb.c: the size of the answer, or 0
 
+extern int owner_take (int pid);                               // input.c: the owner of the screen and the keyboard
+extern int usb_layout (void);                                  // usbhid.c
+
 static long linux_ioctl (int fd, unsigned long req, unsigned short *ws) {
+  if (req == 0x4680 && (is_fbdev (pfd2gfd (fd)) || is_input (pfd2gfd (fd)))) return owner_take (thread_table[current_task].pid);       // FBIOULIX_TAKE: this process owns the screen and the keyboard
+  if (req == 0x4681 && is_input (pfd2gfd (fd))) {                // INPUT_GETLAYOUT: 0 German, 1 US
+    if (!user_ok ((u64) ws, 4, 1)) return -LE_EFAULT;
+    *(int *) ws = usb_layout ();
+    return 0;
+  }
   if ((req == 0x4600 || req == 0x4602) && is_fbdev (pfd2gfd (fd))) {        // FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO
     if (!user_ok ((u64) ws, req == 0x4600 ? 160 : 80, 1)) return -LE_EFAULT;
     return fb_ioctl (req, ws) ? 0 : -LE_ENOTTY;
@@ -1675,6 +1704,7 @@ static long linux_fstat (int fd, struct kstat *k) {
   kstat_clear (k);
   if (gfd < 0 || (gfd >> 8) == FS_DEV || (gfd >> 8) == 5) { k->st_mode = S_IFCHR | 0620; return 0; }    // the terminal (negative numbers) and the devices
   if ((gfd >> 8) == FS_PIPE_NR)        { k->st_mode = S_IFIFO | 0600; return 0; }
+  if (is_ushm (gfd))                   { k->st_mode = S_IFREG | 0600; k->st_nlink = 1; k->st_size = ushm_size (gfd); k->st_blocks = (k->st_size + 511) / 512; return 0; }
   if ((gfd >> 8) == FS_FAT) {                                  // a file of a USB stick
     struct stat st = { 0 };
     if (fatfs_fstat (gfd & 0xff, &st) != 0) return -LE_EBADF;
@@ -1862,6 +1892,7 @@ static long linux_prlimit64 (int pid, int res, const struct rlim *new, struct rl
 extern int u_lseek (int gfd, int offset, int whence), u_write (int gfd, void *buf, int n);
 static long linux_ftruncate (int fd, long length) {
   int gfd = pfd2gfd (fd);
+  if (fd >= 0 && gfd >= 0 && is_ushm (gfd)) return ushm_resize (gfd, length);               // a region of named shared memory: bigger, never smaller
   if (fd >= 0 && gfd >= 0 && (gfd >> 8) == FS_FAT) return fatfs_ftruncate (gfd & 0xff, length) < 0 ? -LE_EACCES : 0;
   if (fd < 0 || gfd < 0 || (gfd >> 8) != FS_MINIX) return -LE_EBADF;
   struct int_minix2_inode *in = mx_status[gfd & 0xff].int_inode;
@@ -2618,6 +2649,8 @@ static void linux_syscall_inner (context_t *r) {
     case L_uchan_recv:   ret = linux_uchan_recv (a0, (char *) a1, a2, a3, a4); break;
     case L_uchan_close:  ret = linux_uchan_close (a0); break;
     case L_uchan_unlink: ret = linux_uchan_unlink ((const char *) a0); break;
+    case L_ushm_open:   ret = linux_ushm_open ((const char *) a0, a1, a2); break;
+    case L_ushm_unlink: ret = linux_ushm_unlink ((const char *) a0); break;
     case L_socket:      ret = linux_socket (a0, a1, a2); break;
     case L_socketpair:  ret = linux_socketpair (r, a0, a1, a2, (int *) a3); break;
     case L_connect:     ret = linux_connect_or_bind (a0, (const void *) a1, a2, 1); break;

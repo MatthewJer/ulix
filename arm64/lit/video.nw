@@ -268,7 +268,7 @@ The mapping itself is in [[linux_mmap]] (chapter on musl). Three things differ f
   console should not draw on the same pixels at the same time;
 \item the offset and length must lie inside the buffer, the mapping must be [[MAP_SHARED]] and cannot be executable.
 \end{itemize}
-There is one screen and no owner: every process may open it, and the console keeps writing its text over what a program drew.
+There is one screen. Every process may open it, but only one can \emph{own} it (section~\ref{sec:guikernel:owner}); without an owner the console keeps writing its text over what a program drew.
 
 <<fb.c: the device /dev/fb0>>=
 int fb_present (void) { return fb.base != 0; }
@@ -523,6 +523,8 @@ The cursor is a block, drawn by drawing its cell with swapped colours; it is tak
 <<fbcon.c: fbcon_putch>>
 
 <<fbcon.c: fbcon_init>>
+
+<<fbcon.c: owner>>
 @
 
 <<fbcon.c: includes and state>>=
@@ -546,6 +548,7 @@ static int fg = 7, bg = 0, bold = 0, reverse = 0;        // the current colours 
 static int sx, sy;                                        // saved cursor (ESC 7 / ESC 8)
 static int cursor_on = 1, cursor_drawn = 0, graphics = 0;  // visible? is it on the screen now? DEC graphics set (ESC ( 0) selected?
 static int alt_screen = 0;
+static int painting = 1;                                  // 0 while a program owns the screen (section "The owner of the screen"): the cells keep changing, the pixels do not
 
 // the 16 colours as xterm shows them: black, red, green, yellow, blue, magenta, cyan, white; then the bright ones
 static int starts (const char *s, const char *prefix) { while (*prefix) if (*s++ != *prefix++) return 0; return 1; }
@@ -585,6 +588,7 @@ static const unsigned char *glyph (unsigned c) {
 }
 
 static void draw_cell (int x, int y, u32 v, int inverse) {
+  if (!painting) return;                                   // the grid is the truth; the screen belongs to a program
   int f = (v >> 16) & 15, b = (v >> 20) & 15;
   if (inverse) { int t = f; f = b; b = t; }
   u32 fgc = palette[f], bgc = palette[b];
@@ -629,8 +633,10 @@ static void scroll_up (int n) {                                   // the lines t
   if (n < lines) {
     move (cell + top * cols, cell + (top + n) * cols, (u64) (lines - n) * cols * sizeof (u32));
     u8 *dst = fb.base + (u64) top * font->h * fb.pitch;
-    move (dst, dst + (u64) n * font->h * fb.pitch, (u64) (lines - n) * font->h * fb.pitch);
-    fb_clean (dst, (u64) (lines - n) * font->h * fb.pitch);
+    if (painting) {
+      move (dst, dst + (u64) n * font->h * fb.pitch, (u64) (lines - n) * font->h * fb.pitch);
+      fb_clean (dst, (u64) (lines - n) * font->h * fb.pitch);
+    }
   }
   for (int y = bot - n + 1; y <= bot; y++) clear_cells (y, 0, cols);
 }
@@ -642,8 +648,10 @@ static void scroll_down (int n) {                                 // the other d
   if (n < lines) {
     move (cell + (top + n) * cols, cell + top * cols, (u64) (lines - n) * cols * sizeof (u32));
     u8 *src = fb.base + (u64) top * font->h * fb.pitch;
-    move (src + (u64) n * font->h * fb.pitch, src, (u64) (lines - n) * font->h * fb.pitch);
-    fb_clean (src, (u64) lines * font->h * fb.pitch);
+    if (painting) {
+      move (src + (u64) n * font->h * fb.pitch, src, (u64) (lines - n) * font->h * fb.pitch);
+      fb_clean (src, (u64) lines * font->h * fb.pitch);
+    }
   }
   for (int y = top; y < top + n; y++) clear_cells (y, 0, cols);
 }

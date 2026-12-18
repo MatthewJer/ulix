@@ -1407,6 +1407,7 @@ Alt and F1 to F10 switch the virtual terminal (like Ctrl-T and a digit on the se
 #include "usb.h"
 #define KERNEL
 #include "input.h"
+#include "keymap.h"                                            // the layouts (chapter "Kernel Support for a Window Server"): shared with the programs
 
 extern void arch_console_input (unsigned char c);             // arch_console.c: a character arrives, from the UART or from here
 extern void arch_vt_switch (int n);
@@ -1415,6 +1416,9 @@ extern const char *plat_cmdline (void);
 
 static int layout_de = 1;                                      // keymap=us on the command line switches to the US layout
 static int layout_checked = 0;
+extern int input_grabbed (void), fb_owner_pid (void);           // input.c: a program owns the screen and the keyboard
+extern int u_kill (int pid, int signo);
+#define SIGKILL 9
 static int caps = 0, numlock = 1;
 
 int usb_keyboard_leds (void) { return numlock | caps << 1; }      // what the LEDs should show (xhci.c: usb_update_leds sends it)
@@ -1427,45 +1431,12 @@ static void out_cp (unsigned cp) {                             // a character (U
 
 static void out_str (const char *s) { while (*s) arch_console_input (*s++); }
 
-// usage numbers 0x04 .. 0x38: a to z, 1 to 9 and 0, Enter, Esc, Backspace, Tab, Space, - = [ ] \ # ; ' ` , . /
-static const char us_plain[] = "abcdefghijklmnopqrstuvwxyz1234567890\r\033\177\t -=[]\\#;'`,./";
-static const char us_shift[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\033\177\t _+{}|~:\"~<>?";
-
-static unsigned us_key (int u, int shift) { return (shift ? us_shift : us_plain)[u - 4]; }
-
-static unsigned de_key (int u, int shift, int altgr) {         // the German layout: y and z swapped, the digits and the symbols are elsewhere
-  if (u == 0x1c) u = 0x1d; else if (u == 0x1d) u = 0x1c;       // Y <-> Z
-  if (u >= 0x1e && u <= 0x27) {
-    static const char sh[] = "!\"\0$%&/()=";                   // 3 is the paragraph sign, below
-    int i = u - 0x1e;
-    if (altgr) { static const unsigned ag[] = { 0, 0, 0xb2, 0xb3, 0, 0, '{', '[', ']', '}' }; return ag[i]; }
-    if (shift) return i == 2 ? 0xa7 : sh[i];
-  }
-  switch (u) {
-    case 0x14: if (altgr) return '@'; break;                   // Q
-    case 0x08: if (altgr) return 0x20ac; break;                // E
-    case 0x2d: return altgr ? '\\' : shift ? '?' : 0xdf;       // sz
-    case 0x2e: return shift ? '`' : '\'';                      // the acute key (no dead keys)
-    case 0x2f: return shift ? 0xdc : 0xfc;                     // u umlaut
-    case 0x30: return altgr ? '~' : shift ? '*' : '+';
-    case 0x31: case 0x32: return shift ? '\'' : '#';
-    case 0x33: return shift ? 0xd6 : 0xf6;                     // o umlaut
-    case 0x34: return shift ? 0xc4 : 0xe4;                     // a umlaut
-    case 0x35: return shift ? 0xb0 : '^';
-    case 0x36: return shift ? ';' : ',';
-    case 0x37: return shift ? ':' : '.';
-    case 0x38: return shift ? '_' : '-';
-    case 0x64: return altgr ? '|' : shift ? '>' : '<';         // the key left of Y on an ISO keyboard
-    default: break;
-  }
-  return us_key (u, shift);
-}
-
 static void key_down (int u, int mods) {
-  int shift = (mods & 0x22) != 0, ctrl = (mods & 0x11) != 0, lalt = (mods & 0x04) != 0, ralt = (mods & 0x40) != 0;
-  int altgr = layout_de && ralt, alt = lalt || (ralt && !layout_de);
+  int ctrl = (mods & 0x11) != 0, lalt = (mods & 0x04) != 0, ralt = (mods & 0x40) != 0;
+  int alt = lalt || (ralt && !layout_de);                      // (on the German layout the right Alt is AltGr: keymap.h)
   if (u == 0x39) { caps ^= 1; return; }                        // Caps Lock
   if (u == 0x53) { numlock ^= 1; return; }                     // Num Lock
+  if (input_grabbed ()) return;                                // a program owns the keyboard: the terminal gets nothing (it reads /dev/input)
   if (alt && u >= 0x3a && u <= 0x43) { arch_vt_switch (u - 0x3a); return; }     // Alt F1 .. F10
   const char *app = fbcon_app_cursor ? "\033O" : "\033[";
   char seq[8];
@@ -1496,21 +1467,12 @@ static void key_down (int u, int mods) {
     default: break;
   }
   if (special) { out_str (special); return; }
-  unsigned c = 0;
-  if (u >= 0x04 && u <= 0x38) {
-    int letter = u <= 0x1d;
-    c = layout_de ? de_key (u, shift ^ (caps && letter), altgr) : us_key (u, shift ^ (caps && letter));
-  } else if (u == 0x64 && layout_de) c = de_key (u, shift, altgr);
-  else if (u >= 0x54 && u <= 0x63) {                           // the keypad
-    static const char pad[] = "/*-+\r1234567890.";
-    if (u >= 0x59 && u <= 0x62 && !numlock) {                  // without Num Lock the keys move the cursor
-      static const char *mv[] = { 0, "\033[F", "\033[B", "\033[6~", "\033[D", 0, "\033[C", "\033[H", "\033[A", "\033[5~", "\033[2~" };
-      if (mv[u - 0x59]) { out_str (mv[u - 0x59]); }
-      return;
-    }
-    if (u == 0x63 && !numlock) { out_str ("\033[3~"); return; }
-    c = pad[u - 0x54];
+  if (u >= 0x59 && u <= 0x63 && !numlock) {                    // the keypad without Num Lock: the keys move the cursor
+    static const char *mv[] = { "\033[F", "\033[B", "\033[6~", "\033[D", 0, "\033[C", "\033[H", "\033[A", "\033[5~", "\033[2~", "\033[3~" };
+    if (mv[u - 0x59]) out_str (mv[u - 0x59]);
+    return;
   }
+  unsigned c = keymap_char (layout_de ? KEYMAP_DE : KEYMAP_US, u, mods, caps, numlock);
   if (!c) return;
   if (ctrl && c >= '@' && c <= '~') c &= 0x1f;                 // Ctrl-A .. Ctrl-Z, Ctrl-[ ...
   else if (ctrl && c == ' ') c = 0;
@@ -1532,14 +1494,19 @@ static void key_events (const u8 *r) {                         // what changed s
   for (int i = 2; i < 8; i++) if (r[i] >= 4 && !report_has (prev, r[i])) input_put (INPUT_KEY, r[i], 1, 0);
 }
 
+static void check_layout (void) {
+  if (layout_checked) return;                                  // (the command line is known only after the device tree is read: look when the first key comes)
+  const char *p = plat_cmdline ();
+  for (; *p; p++) if ((p == plat_cmdline () || p[-1] == ' ') && p[0] == 'k' && p[1] == 'e' && p[2] == 'y' && p[3] == 'm' && p[4] == 'a' && p[5] == 'p' && p[6] == '=') layout_de = !(p[7] == 'u');
+  layout_checked = 1;
+}
+
+int usb_layout (void) { check_layout ();  return layout_de ? KEYMAP_DE : KEYMAP_US; }     // for the ioctl INPUT_GETLAYOUT of /dev/input
+
 void usb_keyboard_report (const u8 *r, int n) {
   if (n < 8) return;
   if (r[2] == 1) return;                                       // roll-over error: too many keys, the report says nothing
-  if (!layout_checked) {                                       // (the command line is known only after the device tree is read: look when the first key comes)
-    const char *p = plat_cmdline ();
-    for (; *p; p++) if ((p == plat_cmdline () || p[-1] == ' ') && p[0] == 'k' && p[1] == 'e' && p[2] == 'y' && p[3] == 'm' && p[4] == 'a' && p[5] == 'p' && p[6] == '=') layout_de = !(p[7] == 'u');
-    layout_checked = 1;
-  }
+  check_layout ();
   key_events (r);
   int still = 0;
   for (int i = 2; i < 8; i++) {
@@ -1547,7 +1514,11 @@ void usb_keyboard_report (const u8 *r, int n) {
     if (k < 4) continue;                                       // none (0), roll-over error (1)
     int was = 0;
     for (int j = 2; j < 8; j++) if (prev[j] == k) was = 1;
-    if (!was) { key_down (k, r[0]);  rep_key = k;  rep_mods = r[0];  rep_ticks = 0; }
+    if (!was) {
+      if (k == 0x2a && (r[0] & 0x11) && (r[0] & 0x44) && fb_owner_pid () > 0) u_kill (fb_owner_pid (), SIGKILL);     // Ctrl+Alt+Backspace: the way out of a window server that hangs
+      else key_down (k, r[0]);
+      rep_key = k;  rep_mods = r[0];  rep_ticks = 0;
+    }
     if (k == rep_key) still = 1;
   }
   if (!still) rep_key = 0;
@@ -1557,7 +1528,10 @@ void usb_keyboard_report (const u8 *r, int n) {
 void usb_keys_tick (void) {                                    // key repeat: after 500 ms, then every 30 ms
   if (!rep_key) return;
   rep_ticks++;
-  if (rep_ticks >= 50 && (rep_ticks - 50) % 3 == 0) key_down (rep_key, rep_mods);
+  if (rep_ticks >= 50 && (rep_ticks - 50) % 3 == 0) {
+    if (input_grabbed ()) input_put (INPUT_KEY, rep_key, INPUT_REPEAT, 0);     // the owner of the keyboard gets the repeat as an event (the terminal does not need it: key_down types it)
+    key_down (rep_key, rep_mods);
+  }
 }
 @
 

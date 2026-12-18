@@ -12,7 +12,7 @@ types into the terminal as before: the events are a \emph{second} copy, not a re
 An event has 16 bytes. Kernel and programs include the same header, so it uses plain C types only.
 
 \begin{itemize}
-\item [[INPUT_KEY]]: [[code]] is the USB usage number of the key (4 is the key A, 0x29 Escape, 0xE0 to 0xE7 the modifier keys), [[value]] 1 for pressed and 0 for released. It names the key, not a letter: the layout is not applied, and there is no key repeat.
+\item [[INPUT_KEY]]: [[code]] is the USB usage number of the key (4 is the key A, 0x29 Escape, 0xE0 to 0xE7 the modifier keys), [[value]] 1 for pressed, 0 for released and 2 ([[INPUT_REPEAT]]) for a key that is held down and repeats. It names the key, not a letter: the layout is not applied here, [[keymap.h]] does that (chapter \ref{ch:guikernel}). The repeat events (after 500~ms, then 30 a second) are sent only to the \emph{owner} of the screen and the keyboard (section \ref{sec:guikernel:owner}); a program that just reads \texttt{/dev/input} gets none, and the old programs that treat every non-zero value as ``down'' are not confused.
 \item [[INPUT_BUTTON]]: [[code]] 0 left, 1 right, 2 middle; [[value]] 1 down, 0 up.
 \item [[INPUT_MOVE]]: [[value]] to the right, [[value2]] downward (relative).
 \item [[INPUT_WHEEL]]: [[value]] steps of the wheel.
@@ -26,6 +26,8 @@ An event has 16 bytes. Kernel and programs include the same header, so it uses p
 #define INPUT_BUTTON  2
 #define INPUT_MOVE    3
 #define INPUT_WHEEL   4
+
+#define INPUT_REPEAT  2                // the value of an INPUT_KEY event for a key that repeats
 
 struct input_event {
   unsigned int   time;                 // milliseconds since the start
@@ -80,6 +82,8 @@ int input_take (struct input_event *e) {
 }
 
 void input_flush (void) { __atomic_store_n (&tail, __atomic_load_n (&head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE); }
+
+<<input.c: owner>>
 @
 
 \section{The file \texttt{/dev/input}}

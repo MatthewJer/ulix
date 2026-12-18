@@ -220,3 +220,8 @@ libc/gui/lvport.c
 libc/gui/icons.h
 libc/gui/icons.list
 libc/lvtest.c
+ushm.c
+keymap.h
+libc/shmtest.c
+libc/ushm.h
+libc/gktest.c
