@@ -13,7 +13,7 @@ SYSROOT = $(abspath $(B)/sysroot)
 # the flags of the kernel's user space: no PIC, no outlined atomics (they need a run-time check of the CPU features)
 CFLAGS = -O1 -g0 -fno-pic -mno-outline-atomics -std=gnu11 -Wall
 
-PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo play
+PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo play unixtest mixd mixctl mixtest
 ARCHIVE ?= 1
 ifeq ($(ARCHIVE),1)
 PROGS += bsdtar bsdunzip
@@ -49,6 +49,7 @@ $(SYSROOT)/lib/libc.a:
 $(B)/%.o: %.c $(SYSROOT)/lib/libc.a
 	mkdir -p $(B)
 	$(CC) $(CFLAGS) -nostdinc -isystem $(SYSROOT)/include -isystem $(shell $(CC) -print-file-name=include) -c -o $@ $<
+$(B)/play.o $(B)/mixd.o $(B)/mixctl.o $(B)/mixtest.o: mixer.h mixcore.h
 
 # C++ (issue #43, section "C++ without a C++ library" of lit/libc.nw): no exceptions and no RTTI, because there is no C++ ABI library yet. The
 # program is linked with the compiler's crtbegin.o/crtend.o, which register the call-frame tables (.eh_frame) with the unwinder of libgcc.

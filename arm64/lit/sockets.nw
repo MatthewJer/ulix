@@ -16,7 +16,10 @@ without waiting, a socket can be non-blocking (\texttt{SOCK\_NONBLOCK}, \texttt{
 \texttt{setsockopt} and \texttt{getsockopt} exist (\texttt{SO\_ERROR}, \texttt{SO\_TYPE} and \texttt{SO\_RCVTIMEO} are real, the other options are accepted and ignored).
 Section \ref{sec:sockets:more} says how the later additions work.
 
-\paragraph{What is not there.} \texttt{AF\_UNIX} other than \texttt{socketpair}, TCP over IPv6 (\texttt{EAFNOSUPPORT}), raw sockets,
+\paragraph{\texttt{AF\_UNIX}.} A stream socket of the family \texttt{AF\_UNIX} is either one of a \texttt{socketpair} or a \emph{named} socket: a server binds a name, listens and
+accepts, a client connects to the name (section \ref{sec:sockets:unix}). It was added for the mixer daemon (chapter \ref{ch:mixer}).
+
+\paragraph{What is not there.} Datagram sockets of \texttt{AF\_UNIX}, file names that show up in the file system, descriptors passed between processes, TCP over IPv6 (\texttt{EAFNOSUPPORT}), raw sockets,
 out-of-band data, ancillary data, \texttt{SO\_SNDTIMEO}. A \texttt{bind} of a stream socket is remembered (the local port of the
 later connection, or of \texttt{listen}) and nothing else.
 
@@ -72,9 +75,12 @@ extern void arch_resign (void), arch_poll_pause (void);
 #define MSG_PEEK_ 2
 #define MSG_DONTWAIT_ 0x40
 #define LBUF 4096                                  // the receive buffer of one end of a socketpair
+#define UNIX_PATH 108                              // the longest name of an AF_UNIX socket, as in struct sockaddr_un
+#define UNIX_BACKLOG 4                             // connections that wait for accept () on one listening AF_UNIX socket
 
 // errors: the numbers of Linux (the functions that linux_abi.c calls directly return them as minus numbers; sock_read and sock_write turn
 // EAGAIN into the book's 35, because they are called by the book's descriptor functions and linux_error () of linux_abi.c turns 35 back into 11)
+#define E_NOENT 2
 #define E_INTR 4
 #define E_AGAIN 11
 #define E_INVAL 22
@@ -116,6 +122,9 @@ struct sock {
   int listening;                                     // stream: listen () was called, accept () takes the connections of local_port
   int local, peer, peer_gone, eof;                   // socketpair: this is one end, the slot of the other end, the other end is closed, it said SHUT_WR
   long sndtimeo;                                     // SO_SNDTIMEO in milliseconds, 0 = wait for ever
+  int is_unix;                                       // AF_UNIX (a socketpair, or a named socket: path, backlog)
+  char path[UNIX_PATH];                              // AF_UNIX: the name given to bind (), empty if there is none
+  int backlog[UNIX_BACKLOG], nback;                  // AF_UNIX, listening: the slots of the server ends of connections that accept () has not taken yet
   u8 lbuf[LBUF];  unsigned long lwritten, lread;      // socketpair: bytes the other end has written / this end has read (the difference is in the buffer)
 };
 
@@ -159,11 +168,12 @@ static udp6_handler udp6_handlers[MAX_SOCKS] = { udp6_in0, udp6_in1, udp6_in2, u
 int sock_new (int family, int type, int nonblock) {
   if (type != SOCK_STREAM_ && type != SOCK_DGRAM_) { set_errno (E_PROTONOSUPPORT);  return -1; }
   if (family == 10 && type == SOCK_STREAM_) { set_errno (E_AFNOSUPPORT);  return -1; }
+  if (family == 1 && type != SOCK_STREAM_) { set_errno (E_PROTONOSUPPORT);  return -1; }       // (AF_UNIX: streams only)
   for (int i = 0; i < MAX_SOCKS; i++)
     if (!socks[i].used) {
       u8 *p = (u8 *) &socks[i];
       for (unsigned k = 0; k < sizeof socks[i]; k++) p[k] = 0;
-      socks[i].used = 1;  socks[i].refs = 1;  socks[i].type = type;  socks[i].nonblock = nonblock;  socks[i].v6 = family == 10;
+      socks[i].used = 1;  socks[i].refs = 1;  socks[i].type = type;  socks[i].nonblock = nonblock;  socks[i].v6 = family == 10;  socks[i].is_unix = family == 1;
       return (FS_SOCK << 8) | i;
     }
   set_errno (E_MFILE);
@@ -177,8 +187,13 @@ static void stop_listening (struct sock *s) {
   tcp_unlisten (s->local_port);
 }
 
+static void sock_release (struct sock *s);
+static void unix_stop_listening (struct sock *s) {                   // connections that nobody has accepted are closed: their clients see the end of the stream
+  while (s->nback > 0) sock_release (&socks[s->backlog[--s->nback]]);
+}
+
 static void sock_release (struct sock *s) {
-  if (s->listening) stop_listening (s);
+  if (s->listening) { if (s->is_unix) unix_stop_listening (s);  else stop_listening (s); }
   if (s->local && !s->peer_gone) socks[s->peer].peer_gone = 1;      // the other end now sees the end of the stream (and EPIPE when it writes)
   if (s->type == SOCK_STREAM_ && s->c) { if (tcp_id (s->c) == s->id) tcp_close (s->c);  s->c = 0; }
   if (s->type == SOCK_DGRAM_ && s->local_port) { if (s->v6) udp6_unbind (s->local_port);  else udp_unbind (s->local_port); }
@@ -264,7 +279,7 @@ static int bind_udp (struct sock *s, u16 port) {
 int sock_bind (int gfd, const struct saddr *a) {
   struct sock *s = sock_of (gfd);
   if (!s) return -E_NOTSOCK;
-  if (a->v6 != s->v6) return -E_AFNOSUPPORT;                              // (the address of the call has the family of the socket)
+  if (s->is_unix || a->v6 != s->v6) return -E_AFNOSUPPORT;                // (the address of the call has the family of the socket)
   if (s->type == SOCK_STREAM_) { s->local_port = a->port ? a->port : next_port++;  return 0; }   // remembered until listen () or connect (); port 0 asks for a free port
   return bind_udp (s, a->port);
 }
@@ -284,7 +299,7 @@ static int stream_connect_wait (struct sock *s) {
 int sock_connect (int gfd, const struct saddr *a) {
   struct sock *s = sock_of (gfd);
   if (!s) return -E_NOTSOCK;
-  if (a->v6 != s->v6) return -E_AFNOSUPPORT;
+  if (s->is_unix || a->v6 != s->v6) return -E_AFNOSUPPORT;
   u32 ip = a->ip;  u16 port = a->port;
   if (s->type == SOCK_DGRAM_) {
     if (!s->local_port) { int e = bind_udp (s, 0);  if (e) return e; }
@@ -518,6 +533,83 @@ int sock_shutdown (int gfd, int how) {
 }
 
 @
+\subsection{Named \texttt{AF\_UNIX} sockets}
+\label{sec:sockets:unix}
+
+A \texttt{socketpair} connects two sockets of one program (and of the processes that inherit them). A server that unrelated programs talk to needs a \emph{name}: the
+mixer daemon of chapter \ref{ch:mixer} is the first one. The name of an \texttt{AF\_UNIX} socket is a path (\texttt{/var/run/mixd.sock}), but in this system it is
+\emph{not a file}: it exists in the table of sockets only, for as long as the socket that was bound to it is open. That is a deliberate shortcut. The Minix file system of the
+book has no file type for a socket, and a name that lives in the file system outlives its server (the well-known problem of stale socket files: the next \texttt{bind} fails
+until somebody removes the file). Here the name goes away with the socket, also when the server is killed (the kernel closes the sockets of a killed process). The price is that \texttt{ls}
+does not show the name, and that there are no access rights on it. A name is looked up as a whole string; there are no directories in it and the abstract names of Linux (starting with a zero byte) are refused.
+
+The connection reuses the pair of the previous subsection. \texttt{connect} makes the server's end \emph{at once} (a new socket, linked to the client's socket as a pair) and puts it into the
+\emph{backlog} of the listening socket, four slots; \texttt{accept} takes the oldest one and gives it to the process as a new descriptor. The client can write immediately, the data waits in the
+buffer of the server's end. If the backlog is full, \texttt{connect} waits (or answers \texttt{EAGAIN} on a non-blocking socket). A listening socket that is closed closes the connections
+that nobody has accepted, so their clients see the end of the stream.
+
+<<sockets.c>>=
+static struct sock *unix_find (const char *path) {
+  for (int i = 0; i < MAX_SOCKS; i++) {
+    if (!socks[i].used || !socks[i].is_unix || !socks[i].path[0]) continue;
+    int k = 0;
+    while (socks[i].path[k] && socks[i].path[k] == path[k]) k++;
+    if (socks[i].path[k] == path[k]) return &socks[i];                    // both end here: the same name
+  }
+  return 0;
+}
+
+int sock_bind_unix (int gfd, const char *path) {                         // path: a string that fits UNIX_PATH
+  struct sock *s = sock_of (gfd);
+  if (!s) return -E_NOTSOCK;
+  if (!s->is_unix) return -E_AFNOSUPPORT;
+  if (s->path[0] || s->local || !path[0]) return -E_INVAL;                // (bound already, or one end of a pair, or no name)
+  if (unix_find (path)) return -E_ADDRINUSE;
+  int k = 0;
+  while (path[k] && k < UNIX_PATH - 1) { s->path[k] = path[k];  k++; }
+  s->path[k] = 0;
+  return 0;
+}
+
+int sock_connect_unix (int gfd, const char *path) {
+  struct sock *c = sock_of (gfd);
+  if (!c) return -E_NOTSOCK;
+  if (!c->is_unix) return -E_AFNOSUPPORT;
+  if (c->local || c->listening) return -E_ISCONN;
+  for (;;) {
+    struct sock *l = unix_find (path);
+    if (!l) return -E_NOENT;                                              // no such name
+    if (!l->listening) return -E_CONNREFUSED;                             // bound, but nobody has said listen
+    if (l->nback < UNIX_BACKLOG) {
+      int g = sock_new (1, SOCK_STREAM_, 0);                              // the server's end
+      if (g < 0) return -E_MFILE;
+      struct sock *n = sock_of (g);
+      n->local = c->local = 1;
+      n->peer = gfd & 0xff;  c->peer = g & 0xff;
+      l->backlog[l->nback++] = g & 0xff;
+      return 0;
+    }
+    if (c->nonblock) return -E_AGAIN;
+    if (local_wait ()) return -E_INTR;
+  }
+}
+
+static int unix_accept (struct sock *s, int *new_gfd, u32 *ip, u16 *port, int nonblock_new) {
+  while (s->nback == 0) {
+    if (s->nonblock) return -E_AGAIN;
+    if (local_wait ()) return -E_INTR;
+  }
+  int slot = s->backlog[0];
+  for (int i = 1; i < s->nback; i++) s->backlog[i - 1] = s->backlog[i];  // the others move up: first come, first served
+  s->nback--;
+  socks[slot].nonblock = nonblock_new;
+  *new_gfd = (FS_SOCK << 8) | slot;  *ip = 0;  *port = 0;
+  return 0;
+}
+
+int sock_is_unix (int gfd) { struct sock *s = sock_of (gfd); return s && s->is_unix; }
+
+@
 \subsection{A server: \texttt{listen} and \texttt{accept}}
 
 A server socket is a stream socket that was bound to a port and then told \texttt{listen}: the TCP code of the kernel is asked to accept connections to that port
@@ -534,6 +626,11 @@ extern int dbg_on;                                                              
 int sock_listen (int gfd, int backlog) {
   struct sock *s = sock_of (gfd);
   if (!s) return -E_NOTSOCK;
+  if (s->is_unix) {                                                          // a name was bound, and the socket is not one end of a pair
+    if (!s->path[0] || s->local || s->listening) return -E_INVAL;
+    s->listening = 1;
+    return 0;
+  }
   if (s->type != SOCK_STREAM_ || s->c || !s->local_port) return -E_INVAL;     // (a socket that was not bound has no port to listen on)
   if (tcp_listen (s->local_port) != 0) return -E_NOBUFS;
   s->listening = 1;
@@ -546,6 +643,7 @@ int sock_accept (int gfd, int *new_gfd, u32 *ip, u16 *port, int nonblock_new) {
   struct sock *s = sock_of (gfd);
   if (!s) return -E_NOTSOCK;
   if (!s->listening) return -E_INVAL;
+  if (s->is_unix) return unix_accept (s, new_gfd, ip, port, nonblock_new);
   unsigned long long start = net_now_ms ();
   for (;;) {
     tcp_conn *c = tcp_accept (s->local_port);
@@ -602,7 +700,7 @@ int sock_ready (int gfd) {
   struct sock *s = sock_of (gfd);
   if (!s) return 32;                                                   // POLLNVAL
   if (s->type == SOCK_DGRAM_) return (s->qcount ? 1 : 0) | 4;
-  if (s->listening) return tcp_pending (s->local_port) ? 1 : 0;           // a connection is waiting
+  if (s->listening) return (s->is_unix ? s->nback : tcp_pending (s->local_port)) ? 1 : 0;           // a connection is waiting
   if (s->local) return (LCOUNT (s) || s->eof ? 1 : 0) | (s->peer_gone ? 1 | 4 | 16 : (LCOUNT (&socks[s->peer]) < LBUF ? 4 : 0));
   connect_check (s);
   if (s->error) return 4 | 8 | 16;                                     // a connect () has failed and nobody has asked yet: POLLOUT | POLLERR | POLLHUP, like Linux
@@ -798,6 +896,104 @@ int main (int argc, char **argv) {
   int ac = accept (twin, 0, 0);
   CHECK (ac == -1 && errno == EAGAIN, "a socket that is still open through dup () keeps listening (accept: EAGAIN, not EINVAL)");
   close (twin);
+  return fails;
+}
+@
+
+\subsection{The test program \texttt{unixtest}: named \texttt{AF\_UNIX} sockets}
+\label{src:libc/unixtest.c}
+
+No host is needed for this test: the program is server and client in one (a \texttt{fork} makes the second process). It checks the errors of a bad name, the
+exchange of data in both directions, two connections that wait in the backlog, the end of the stream when one side closes or the listening socket goes away, and
+that a name can be bound again once its socket is closed.
+
+<<libc/unixtest.c>>=
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <poll.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+
+static int fails = 0;
+#define CHECK(c, msg) do { if (c) printf ("  user ok:   %s\n", msg); \
+                           else { printf ("  user FAIL: %s\n", msg); fails++; } } while (0)
+
+#define NAME "/var/run/unixtest.sock"
+
+static struct sockaddr_un name_of (const char *path) {
+  struct sockaddr_un a;
+  memset (&a, 0, sizeof a);
+  a.sun_family = AF_UNIX;
+  strcpy (a.sun_path, path);
+  return a;
+}
+
+static int readable (int fd, int ms) { struct pollfd p = { fd, POLLIN, 0 };  return poll (&p, 1, ms) == 1 && (p.revents & POLLIN); }
+
+static int client (void) {                                  // connects, says "ping", wants "pong"
+  struct sockaddr_un a = name_of (NAME);
+  char buf[8];
+  int c = socket (AF_UNIX, SOCK_STREAM, 0);
+  if (connect (c, (struct sockaddr *) &a, sizeof a) != 0) return 1;
+  if (write (c, "ping", 4) != 4 || read (c, buf, 4) != 4 || memcmp (buf, "pong", 4)) return 2;
+  return 0;
+}
+
+int main (void) {
+  struct sockaddr_un a = name_of (NAME), other = name_of ("/var/run/nobody.sock");
+  char buf[16];
+  mkdir ("/var", 0755);  mkdir ("/var/run", 0755);                          // (exist already on a booted system)
+
+  int srv = socket (AF_UNIX, SOCK_STREAM, 0);
+  CHECK (srv >= 0, "socket (AF_UNIX, SOCK_STREAM)");
+  errno = 0;
+  CHECK (connect (srv, (struct sockaddr *) &other, sizeof other) == -1 && errno == ENOENT, "connect to a name that nobody has bound: ENOENT");
+  CHECK (bind (srv, (struct sockaddr *) &a, sizeof a) == 0, "bind to a name");
+  int twin = socket (AF_UNIX, SOCK_STREAM, 0);
+  errno = 0;
+  CHECK (bind (twin, (struct sockaddr *) &a, sizeof a) == -1 && errno == EADDRINUSE, "the same name a second time: EADDRINUSE");
+  errno = 0;
+  CHECK (connect (twin, (struct sockaddr *) &a, sizeof a) == -1 && errno == ECONNREFUSED, "connect to a name that is bound but does not listen: ECONNREFUSED");
+  CHECK (listen (srv, 4) == 0, "listen");
+  CHECK (!readable (srv, 0), "poll: no connection waits yet");
+
+  int pid = fork ();
+  if (pid == 0) _exit (client ());
+  int c = accept (srv, 0, 0);
+  CHECK (c >= 0, "accept: the connection of the child");
+  CHECK (readable (c, 5000) && read (c, buf, 4) == 4 && !memcmp (buf, "ping", 4), "the server reads what the client wrote");
+  CHECK (write (c, "pong", 4) == 4, "and answers");
+  int status = -1;
+  waitpid (pid, &status, 0);
+  CHECK (status == 0, "the client got the answer and ended");
+  CHECK (read (c, buf, sizeof buf) == 0, "the client has closed: the server reads the end of the stream");
+  errno = 0;
+  CHECK (write (c, "x", 1) == -1 && errno == EPIPE, "...and a write to it fails with EPIPE");
+  close (c);
+
+  // two connections wait in the backlog; accept takes them in the order of their connect
+  struct sockaddr_un where;  socklen_t wl = sizeof where;
+  int c1 = socket (AF_UNIX, SOCK_STREAM, 0), c2 = socket (AF_UNIX, SOCK_STREAM, 0);
+  CHECK (connect (c1, (struct sockaddr *) &a, sizeof a) == 0 && connect (c2, (struct sockaddr *) &a, sizeof a) == 0, "two clients connect without anybody accepting");
+  CHECK (write (c1, "one", 3) == 3 && write (c2, "two", 3) == 3, "...and write at once (the data waits in the buffer)");
+  CHECK (readable (srv, 0), "poll: the listening socket is readable");
+  int s1 = accept (srv, (struct sockaddr *) &where, &wl), s2 = accept (srv, 0, 0);
+  CHECK (s1 >= 0 && s2 >= 0 && wl == 2 && where.sun_family == AF_UNIX, "accept twice (the address says AF_UNIX)");
+  CHECK (read (s1, buf, sizeof buf) == 3 && !memcmp (buf, "one", 3) && read (s2, buf, sizeof buf) == 3 && !memcmp (buf, "two", 3), "the first connection is the first one that was accepted");
+  close (s1);  close (s2);
+
+  // a connection that nobody has accepted ends when the listening socket is closed; the name is free again
+  int c3 = socket (AF_UNIX, SOCK_STREAM, 0);
+  CHECK (connect (c3, (struct sockaddr *) &a, sizeof a) == 0, "a third client connects");
+  close (srv);
+  CHECK (read (c3, buf, sizeof buf) == 0, "the listening socket was closed: the waiting client reads the end of the stream");
+  int again = socket (AF_UNIX, SOCK_STREAM, 0);
+  CHECK (bind (again, (struct sockaddr *) &a, sizeof a) == 0 && listen (again, 1) == 0, "the name can be bound again after the close");
+  close (again);  close (c1);  close (c2);  close (c3);  close (twin);
   return fails;
 }
 @
