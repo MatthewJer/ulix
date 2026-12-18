@@ -844,6 +844,18 @@ static void net_main (void) {
 }
 #endif
 
+#ifdef WIFI_MODE
+// Wi-Fi test (ulix-wifi.elf): the driver against the fake chip (lit/wifi.nw, "The test of the driver"); no disk, no processes.
+extern int wifi_selftest (void);
+static void wifi_main (void) {
+  frames_init ();
+  user_mm_init ();
+  int fails = wifi_selftest ();
+  printf (fails ? "RESULT: %d check(s) FAILED\n" : "RESULT: all checks passed\n", fails);
+  for (;;) __asm__ volatile ("wfe");
+}
+#endif
+
 extern void smp_boot_init (void);
 extern void platform_map (void);
 
@@ -871,6 +883,9 @@ void kmain (void) {
 #endif
 #ifdef NET_MODE
   net_main ();
+#endif
+#ifdef WIFI_MODE
+  wifi_main ();
 #endif
   __asm__ volatile ("svc #0");                    // kernel-mode svc: handler just reports it
 

@@ -76,7 +76,7 @@ check-submodules:
 all: check-submodules
 .PHONY: check-submodules
 
-OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdcard.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o \
+OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdcard.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o bwfm.o fakechip.o wifi_selftest.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o \
        bookfs_test.o thread_test.o proc_test.o kmain.o
 
 all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-shell.bin $(DISK) $(GENDIR)/disk_expected.h
@@ -166,6 +166,13 @@ kmain-net.o: kmain.c ulix.h
 
 ulix-net.elf: $(filter-out kmain.o,$(OBJS)) kmain-net.o ulix.ld
 	$(LD) -T ulix.ld -o $@ $(filter-out kmain.o,$(OBJS)) kmain-net.o
+
+# ulix-wifi.elf: the kernel for the Wi-Fi driver test (no disk, no processes, the fake chip; see wifi_selftest.c); "make wifi-test" runs it
+kmain-wifi.o: kmain.c ulix.h
+	$(CC) $(CFLAGS) -DWIFI_MODE -c -o $@ $<
+
+ulix-wifi.elf: $(filter-out kmain.o,$(OBJS)) kmain-wifi.o ulix.ld
+	$(LD) -T ulix.ld -o $@ $(filter-out kmain.o,$(OBJS)) kmain-wifi.o
 
 # qemu boots flat images in the format of the Linux arm64 boot protocol (and then passes the device tree in x0), not ELF files
 %.bin: %.elf
@@ -260,7 +267,7 @@ proc_test.o: proc_test.c $(GENFILES) $(GENDIR)/ulix-api.h
 glue.o: glue.c $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -Dhash=glue_unused_hash -c -o $@ $<
 
-irq.o mmu.o virtio.o sdcard.o dt.o gic.o smp.o kmain.o kmain-console.o kmain-shell.o kmain-net.o: plat.h gic.h smp.h ulix.h arch_pte.h
+irq.o mmu.o virtio.o sdcard.o dt.o gic.o smp.o kmain.o kmain-console.o kmain-shell.o kmain-net.o kmain-wifi.o: plat.h gic.h smp.h ulix.h arch_pte.h
 virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o rcconf.o sntp.o: net.h plat.h ulix.h cache.h delay.h
 random.o: plat.h ulix.h cache.h
 mbox.o fb.o fbcon.o: plat.h ulix.h cache.h fb.h
@@ -271,6 +278,7 @@ usbd.o: usbd.c usb.h $(GENFILES) $(GENDIR)/ulix-api.h
 fat.o: fat.c fat.h
 audio.o pwmaudio.o: audio.h audioring.h plat.h gic.h cache.h delay.h ulix.h
 wifi.o: wifi.h ulix.h
+bwfm.o fakechip.o wifi_selftest.o: wifi.h bwfmbus.h bwfmproto.h fakechip.h net.h ulix.h
 hdmiaudio.o: audio.h hdmicalc.h plat.h gic.h cache.h delay.h fb.h ulix.h
 pipes.o linux_abi.o: audio.h
 fatvfs.o: fatvfs.c fat.h usb.h $(GENFILES) $(GENDIR)/ulix-api.h
@@ -500,6 +508,12 @@ mixer-test: ulix-shell.bin $(DISK)
 # The network: the net test kernel talks to a Python program on the host through qemu's user-mode network
 net-test: ulix-net.bin
 	python3 tools/net_test.py ulix-net.bin
+
+# the Wi-Fi driver: the host test of the protocol functions, then the driver against the fake chip in qemu
+wifi-test: ulix-wifi.bin
+	mkdir -p $(GENDIR)
+	cc -Wall -Werror -I. -o $(GENDIR)/wifi_test tools/wifi_test.c && $(GENDIR)/wifi_test
+	python3 tools/wifi_test.py ulix-wifi.bin
 
 # Interactive console test: types into the UART of a second kernel image and checks the answers
 console-test: ulix-console.bin $(DISK)

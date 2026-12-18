@@ -153,3 +153,9 @@ libc/mixtest.c
 etc/rc.d/mixd
 wifi.h
 wifi.c
+bwfmbus.h
+bwfmproto.h
+bwfm.c
+fakechip.h
+fakechip.c
+wifi_selftest.c

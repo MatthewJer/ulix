@@ -30,6 +30,7 @@ sd-boot/
 firmware/
 etc/ssh/
 ulix-net.elf
+ulix-wifi.elf
 
 # sources written from lit/*.nw by tools/tangle.sh (edit the chapters, not these files)
 start.S
@@ -190,3 +191,9 @@ libc/mixtest.c
 etc/rc.d/mixd
 wifi.c
 wifi.h
+bwfmbus.h
+bwfmproto.h
+bwfm.c
+fakechip.h
+fakechip.c
+wifi_selftest.c
