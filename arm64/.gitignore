@@ -230,3 +230,10 @@ libc/ushm.h
 libc/gktest.c
 ramfb.c
 libc/fbbench.c
+libc/winproto.h
+libc/winsrv.c
+libc/win.h
+libc/win.c
+libc/lvwin.h
+libc/lvwin.c
+libc/wintest.c

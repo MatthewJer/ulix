@@ -12,7 +12,7 @@ OBJCOPY = $(CROSS)objcopy
 CFLAGS = -I$(GENDIR) -mno-outline-atomics -O0 -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
 
 # the programs linked with musl besides /muslhello64: they live in the directory /musl of the disk (see lit/libc.nw)
-MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool
+MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv
 
 # the Python interpreter (third_party/cpython, chapter "Python" of lit/libc.nw, issue #59): make PYTHON=0 leaves it out. It is part of the
 # system when the submodule is checked out (git submodule update --init third_party/cpython) and a Python 3.12 is on the host.
@@ -47,7 +47,7 @@ endif
 # under /usr/share. make GUI=0 leaves it out; the default is GUI=1 when the submodule lvgl is checked out, GUI=0 when it is not (so a clone without it still builds)
 GUI ?= $(if $(wildcard ../third_party/lvgl/lvgl.h),1,0)
 ifeq ($(GUI),1)
-MUSL_NAMES += lvtest
+MUSL_NAMES += lvtest wintest
 GUI_DISK_FILES = --mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/fonts --mkdir=/usr/share/licenses \
                  /usr/share/fonts/OpenSans-Regular.ttf=../third_party/opensans/OpenSans-Regular.ttf /usr/share/fonts/OpenSans-Bold.ttf=../third_party/opensans/OpenSans-Bold.ttf \
                  /usr/share/licenses/OpenSans-OFL.txt=../third_party/opensans/OFL.txt /usr/share/licenses/lvgl-LICENCE.txt=../third_party/lvgl/LICENCE.txt \
@@ -547,6 +547,11 @@ mixer-test: ulix-shell.bin $(DISK)
 # The frame buffer of qemu's virt machine, ramfb (chapter "Screen"): console on the screen, /dev/fb0, fbdemo, fbbench, a USB keyboard; screen dumps of qemu
 ramfb-test: ulix-shell.bin $(DISK)
 	QEMU_PORT=$${QEMU_PORT:-47620} python3 tools/ramfb_test.py ulix-shell.bin $(DISK)
+
+# The window server and its example client (chapter "The Window Server" of lit/winsrv.nw): winsrv and wintest started in qemu, mouse and keyboard through the monitor, screen dumps
+.PHONY: gui-test
+gui-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-47800} python3 tools/gui_test.py ulix-shell.bin $(DISK)
 
 # the pool of pseudo terminals (chapter "Servers as programs"): two shells at once on pairs, sizes, SIGWINCH, hang-up (qemu virt, an ordinary user)
 pty-test: ulix-shell.bin $(DISK)

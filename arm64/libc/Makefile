@@ -13,7 +13,7 @@ SYSROOT = $(abspath $(B)/sysroot)
 # the flags of the kernel's user space: no PIC, no outlined atomics (they need a run-time check of the CPU features)
 CFLAGS = -O1 -g0 -fno-pic -mno-outline-atomics -std=gnu11 -Wall
 
-PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool
+PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv
 ARCHIVE ?= 1
 ifeq ($(ARCHIVE),1)
 PROGS += bsdtar bsdunzip
@@ -33,7 +33,7 @@ LVGL = $(abspath ../../third_party/lvgl)
 BOOTSTRAP_ICONS = $(abspath ../../third_party/bootstrap-icons)
 GUI ?= $(if $(wildcard $(LVGL)/lvgl.h),1,0)
 ifeq ($(GUI),1)
-PROGS += lvtest
+PROGS += lvtest wintest
 endif
 
 # CPython (third_party/cpython, issue #59): make PYTHON=1 also builds build/python.elf. It is configured out of the tree for
@@ -63,6 +63,12 @@ $(B)/play.o $(B)/mixd.o $(B)/mixctl.o $(B)/mixtest.o: mixer.h mixcore.h
 $(B)/ptypool.o: ulixpty.h
 $(B)/wifisetup.o $(B)/wifid.o: ulixwifi.h wificonf.h ../wifiabi.h
 $(B)/shmtest.o $(B)/gktest.o: ushm.h ../input.h ../keymap.h
+# the window server (chapter "The Window Server", lit/winsrv.nw): the title font is made from the BDF file of Terminus at build time
+$(B)/winfont.h: ../tools/winfont.py ../../third_party/terminus/ter-u16n.bdf
+	mkdir -p $(B)
+	python3 ../tools/winfont.py ../../third_party/terminus/ter-u16n.bdf > $@
+$(B)/winsrv.o: winsrv.c winproto.h gui/guievent.h ushm.h ../input.h ../keymap.h $(B)/winfont.h
+$(B)/win.o: win.c win.h winproto.h gui/guievent.h ushm.h
 
 # C++ (issue #43, section "C++ without a C++ library" of lit/libc.nw): no exceptions and no RTTI, because there is no C++ ABI library yet. The
 # program is linked with the compiler's crtbegin.o/crtend.o, which register the call-frame tables (.eh_frame) with the unwinder of libgcc.
@@ -280,6 +286,21 @@ $(B)/lvtest.o: lvtest.c gui/lvport.h gui/guievent.h gui/icons.h gui/lv_conf.h $(
 $(B)/lvtest.elf: $(B)/lvtest.o $(B)/gui/lvport.o $(B)/gui/icons.o $(SYSROOT)/lib/liblvgl.a musl.ld ../tools/mark_musl.py
 	$(CC) -static -nostdlib -nostartfiles -mno-outline-atomics -z max-page-size=4096 -z noexecstack -T musl.ld -o $@ \
 	  $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(B)/lvtest.o $(B)/gui/lvport.o $(B)/gui/icons.o $(SYSROOT)/lib/liblvgl.a $(SYSROOT)/lib/libc.a -lgcc $(SYSROOT)/lib/crtn.o
+	python3 ../tools/mark_musl.py $@
+
+# The clients of the window server that use LVGL (libc/lvwin.c: a window with an LVGL display). Every program of WINCLIENTS is libc/<name>.c and links the
+# window library, the LVGL glue of the window system, the port layer, the icons and LVGL itself. Add the name here (and to PROGS above and MUSL_NAMES in ../Makefile).
+WINCLIENTS = wintest
+LVWIN_OBJS = $(B)/win.o $(B)/lvwin.o $(B)/gui/lvport.o $(B)/gui/icons.o
+$(B)/lvwin.o: lvwin.c lvwin.h win.h winproto.h gui/lvport.h gui/guievent.h gui/lv_conf.h $(SYSROOT)/lib/libc.a
+	mkdir -p $(B)
+	$(CC) $(GUI_CFLAGS) -Wall -c -o $@ $<
+$(addprefix $(B)/,$(addsuffix .o,$(WINCLIENTS))): $(B)/%.o: %.c lvwin.h win.h winproto.h gui/lvport.h gui/guievent.h gui/icons.h gui/lv_conf.h $(SYSROOT)/lib/libc.a
+	mkdir -p $(B)
+	$(CC) $(GUI_CFLAGS) -Wall -c -o $@ $<
+$(addprefix $(B)/,$(addsuffix .elf,$(WINCLIENTS))): $(B)/%.elf: $(B)/%.o $(LVWIN_OBJS) $(SYSROOT)/lib/liblvgl.a musl.ld ../tools/mark_musl.py
+	$(CC) -static -nostdlib -nostartfiles -mno-outline-atomics -z max-page-size=4096 -z noexecstack -T musl.ld -o $@ \
+	  $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $< $(LVWIN_OBJS) $(SYSROOT)/lib/liblvgl.a $(SYSROOT)/lib/libc.a -lgcc $(SYSROOT)/lib/crtn.o
 	python3 ../tools/mark_musl.py $@
 
 # the same test on the host (the library does not depend on the system): make gui-host writes build/host/lvtest.ppm, a picture to look at

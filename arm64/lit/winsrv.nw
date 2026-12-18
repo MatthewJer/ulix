@@ -1,0 +1,1679 @@
+\chapter{The Window Server}
+\label{ch:winsrv}
+
+Until now one program at a time could use the screen. The chapters before this one gave us the pieces of a window system: a screen that a program can own
+(\texttt{FBIOULIX\_TAKE}, chapter \ref{ch:guikernel}), named shared memory ([[ushm_open]]), a keyboard that reports keys and repeats them, a mouse, sockets with a name,
+and a toolkit (LVGL, chapter \ref{ch:gui}) that draws widgets into a buffer in memory. This chapter puts them together (section 85 of [[ARM64-PORT.md]] is the design):
+
+\begin{itemize}
+\item \textbf{[[winsrv]]} is the \emph{window server}, a daemon like [[mixd]] (chapter \ref{ch:mixer}). It is the only program that touches the screen. It listens on
+[[/var/run/winsrv.sock]], draws the frames of the windows and the mouse cursor, and decides which window gets a key or a mouse click. It does \emph{not} draw the contents of
+a window and it does not contain a toolkit.
+\item \textbf{[[winproto.h]]} is the protocol: a few message types, a fixed header, and structures for the payloads. Server and clients include the same file.
+\item \textbf{[[libwin]]} ([[win.c]]) is the small library of a client: connect, create a window, get the pixels, say what changed, wait for events. \textbf{[[lvwin]]} joins it with
+LVGL, so that a program with a button and a label is about thirty lines.
+\item \textbf{[[wintest]]} is such a program, and \texttt{tools/gui\_test.py} (\texttt{make gui-test}) starts the server and clients in qemu and looks at the screen.
+\end{itemize}
+
+\section{What the server does, and what it does not}
+\label{sec:winsrv:design}
+
+A window system has to answer three questions: \emph{who draws what}, \emph{who sees which key or click}, and \emph{how does the picture get on the screen}.
+
+\textbf{Who draws.} Every window has a buffer of pixels (XRGB8888, as the screen) that its program fills. The buffer lives in a [[ushm]] region that \emph{the server} creates when the
+client asks for a window; the client opens it by its name and maps it, so both see the same memory. When a client has finished drawing, it sends a short \textsc{damage} message
+(``the rectangle $x,y,w,h$ of my buffer has new pixels''), and the server copies it to the screen. The server draws only what belongs to the window system itself: the frame
+(title bar with the title, three buttons, a border), the cursor, and the background.
+
+\textbf{Who sees the input.} The server reads [[/dev/input]]. A key goes to the \emph{focused} window, a mouse event to the window under the cursor (or, while a button is held, to the
+window where the press began, so that a drag that leaves the window still ends there). A click on a window gives it the focus and raises it. A few keys belong to the server:
+\texttt{Alt+Tab} switches windows and \texttt{Alt+F4} asks the focused window to close.
+
+\textbf{How the picture gets on the screen.} The screen is memory that the CPU maps \emph{uncached}: writes are cheap if they come in large runs, but reading is slow (section 87).
+So the server keeps a complete picture of the screen in an ordinary \emph{back buffer}. A damaged rectangle is first composed there, windows from bottom to top, so a window
+never shows through one that is above it. Then the same rectangle is copied to the screen line by line with 16-byte stores ([[stp]]), exactly as [[fbbench]] does. The server never
+reads the screen. The rectangles of one pass of the main loop are merged: two that touch become their union, and when there are more than sixteen they become one.
+A new picture is made at most every 16~ms.
+
+\textbf{What is left out} (on purpose: this is a teaching system and the first version must be readable): no transparency, no shadows, no animation, no themes, no hardware cursor.
+The frames are flat rectangles. A window that is being resized shows a white outline and takes its new size when the button is released, because every new size means a new buffer and
+a new drawing by the client.
+
+\section{The protocol (\texttt{winproto.h})}
+\label{sec:winsrv:proto}
+
+Every message, in both directions, starts with the same 16 bytes: the type, the length of the payload that follows, the number of the window it is about, and a serial number
+that a reply repeats (so that a client can tell which request it answers). All numbers are little-endian, as every machine of Ulix. The payload is at most 160 bytes. A message is
+\emph{complete or the connection is dropped}: the receiver never interprets a part of a message, and a client that sends a nonsense length is disconnected.
+
+\begin{description}
+\item[Requests] ([[WP_HELLO]] and so on): [[HELLO]] (the first message: the version, the process number and a name), [[CREATE]] (kind, position, size of the client area, title; the server answers
+[[CREATED]] with the name of the buffer), [[DAMAGE]], [[SET_TITLE]], [[SET_ICON]] (the name of an icon, for the panel), [[RESIZE]], [[MOVE]], [[SET_STATE]] (normal, minimised, maximised), [[CLOSE]].
+\item[Events] ([[WP_E_...]]): [[WELCOME]] (screen size, the work area, the layout of the keyboard), [[CREATED]] and [[CONFIGURE]] (the same structure: the buffer is new or changed, the state is
+now this), [[FOCUS]], [[INPUT]] (a key, a pointer event or the wheel, in the structure [[guievent]] that the port layer of LVGL takes as it is, with the USB usage and the modifiers added),
+[[ENTER]] and [[LEAVE]] (the pointer comes or goes), [[CLOSE_REQ]] (the user wants the window closed: the client decides), [[WORKAREA]].
+\item[Shell requests] for the panel: [[LIST]] (the answer is one [[WIN_ADDED]] per window and [[LIST_END]]), [[SUBSCRIBE]] (from now on [[WIN_ADDED]], [[WIN_CHANGED]] and [[WIN_REMOVED]] arrive,
+with title, icon and state), [[ACTIVATE]], [[MINIMISE]] and [[ASK_CLOSE]] about the window named in the header. Any client may send them (there are no rights in version 1).
+\end{description}
+
+\textbf{The four kinds of window.} [[WP_K_NORMAL]]: the server draws a frame, places the window (cascading) and gives it focus. [[WP_K_POPUP]]: no frame, at the position the client gives,
+above everything (menus); when the user presses a button outside every popup the server sends [[CLOSE_REQ]] to all popups. [[WP_K_DOCK]]: no frame, at the given position (default: the
+bottom of the screen, as wide as asked), above the normal windows; it reserves part of the screen: the \emph{work area} is the screen without the docks, and a maximised window fills it.
+[[WP_K_DESKTOP]]: no frame, covers the whole screen below everything (wallpaper and icons); clicking it takes the focus away from the normal windows.
+
+\textbf{Buffers and the new size.} A buffer has a \emph{generation} number, which is part of its name ([[/winsrv/<window>.<generation>]]). When the size of a window changes, the server makes
+a new buffer with the next number and sends [[CONFIGURE]]. The client maps it, draws the whole window again, and sends [[DAMAGE]] with the new generation. Only then does the server show the new
+buffer (until then it keeps showing the old one, cut or padded with grey) and let go of the old one. A [[DAMAGE]] with a generation that is neither the shown nor the waiting one is ignored.
+The name of a region is removed (\texttt{ushm\_unlink}) at that moment, because the client has opened it by then; the memory stays as long as someone maps it.
+
+\textbf{Keys.} The server turns the USB usage into a character with [[keymap.h]], the same function the console uses. A key event carries the character in [[ev.key]] (a code point or one of
+the [[GKEY_...]] codes of [[guievent.h]] for Enter, the arrows and so on), the USB usage and the modifier bits of the USB report (bit $n$ is the key [[0xE0+n]]; Shift is [[0x22]], Ctrl is [[0x11]],
+Alt is [[0x44]]). A key without a character (Shift itself, F5, Page Up) has [[ev.key]] 0; [[lvwin]] skips those. Key repeat comes from the kernel (section 86) and has [[repeat]] set. The key
+\emph{Super} (the Windows key) does not go to the focused window but to the first dock, so that the panel can open the start menu.
+
+\textbf{Pointer events} have the position in \emph{window} coordinates (relative to the first pixel of the client area, so a click on the frame has none) and the buttons that are down.
+The server sends at most one move event per pass of its loop, so a fast mouse does not fill the socket.
+
+<<libc/winproto.h>>=
+/* The protocol of the window server winsrv (chapter "The Window Server" of lit/winsrv.nw). Server and clients include this file.
+   Every message is a header of 16 bytes and a payload of at most WP_MAXPAYLOAD bytes; all numbers are little-endian (that is how Ulix machines are). */
+#ifndef WINPROTO_H
+#define WINPROTO_H
+#include <stdint.h>
+#include "gui/guievent.h"
+
+#define WP_SOCKET     "/var/run/winsrv.sock"
+#define WP_VERSION    1
+#define WP_AUTO       (-32768)          /* "the server chooses": a position in CREATE */
+#define WP_TITLE      64                /* bytes of a title, with the end of the string */
+#define WP_MAXPAYLOAD 160
+
+enum wp_kind  { WP_K_NORMAL = 0, WP_K_POPUP = 1, WP_K_DOCK = 2, WP_K_DESKTOP = 3 };
+enum wp_state { WP_S_NORMAL = 0, WP_S_MINIMISED = 1, WP_S_MAXIMISED = 2 };
+
+enum wp_type {
+    /* client -> server */
+    WP_HELLO = 1,       /* wp_hello: the first message of every client */
+    WP_CREATE = 2,      /* wp_create -> WP_E_CREATED (same serial) or WP_E_ERROR */
+    WP_DAMAGE = 3,      /* wp_damage: this rectangle of the buffer has new pixels */
+    WP_SET_TITLE = 4,   /* char title[WP_TITLE] */
+    WP_SET_ICON = 5,    /* char icon[24]: the name of an icon of the icon set, for the panel */
+    WP_RESIZE = 6,      /* wp_size: a new size of the client area (normal windows) -> WP_E_CONFIGURE */
+    WP_MOVE = 7,        /* wp_point: a new position of the whole window (popups, docks) */
+    WP_SET_STATE = 8,   /* uint32_t wp_state */
+    WP_CLOSE = 9,       /* the window is not needed any more (no payload) */
+    WP_LIST = 10,       /* shell: one WP_E_WIN_ADDED for every normal window, then WP_E_LIST_END */
+    WP_SUBSCRIBE = 11,  /* shell: from now on WP_E_WIN_ADDED/CHANGED/REMOVED */
+    WP_ACTIVATE = 12,   /* shell: raise and focus the window of the header (a minimised one comes back) */
+    WP_MINIMISE = 13,   /* shell: minimise the window of the header */
+    WP_ASK_CLOSE = 14,  /* shell: send WP_E_CLOSE_REQ to the window of the header */
+    /* server -> client */
+    WP_E_WELCOME = 0x101,   /* wp_welcome */
+    WP_E_CREATED = 0x102,   /* wp_configure: the window exists, this is its buffer */
+    WP_E_CONFIGURE = 0x103, /* wp_configure: a new buffer (gen changed) or a new state */
+    WP_E_FOCUS = 0x104,     /* uint32_t: 1 the window has the keyboard, 0 it lost it */
+    WP_E_INPUT = 0x105,     /* wp_input */
+    WP_E_CLOSE_REQ = 0x106, /* the user wants this window closed: send WP_CLOSE (or do not) */
+    WP_E_ENTER = 0x107,     /* the pointer is over the client area */
+    WP_E_LEAVE = 0x108,
+    WP_E_WORKAREA = 0x109,  /* wp_rect: the screen without the docks */
+    WP_E_WIN_ADDED = 0x110, /* wp_wininfo (only normal windows) */
+    WP_E_WIN_CHANGED = 0x111,
+    WP_E_WIN_REMOVED = 0x112,
+    WP_E_LIST_END = 0x113,
+    WP_E_ERROR = 0x1ff      /* uint32_t: a request was refused (1 bad request, 2 no memory, 3 too many windows) */
+};
+
+struct wp_header { uint16_t type, length; uint32_t window, serial, reserved; };      /* length: bytes of the payload */
+
+struct wp_hello   { uint32_t version, pid; char name[24]; };
+struct wp_welcome { uint32_t version, width, height; int32_t work_x, work_y; uint32_t work_w, work_h, layout; };   /* layout: KEYMAP_DE 0, KEYMAP_US 1 */
+struct wp_create  { uint32_t kind; int32_t x, y; uint32_t width, height; char title[WP_TITLE]; };   /* x, y: the whole window; width, height: the client area */
+struct wp_buffer  { uint32_t width, height, pitch, gen; char shm[32]; };                 /* pitch in bytes; shm: the name for ushm_open */
+struct wp_configure { struct wp_buffer buf; uint32_t state, kind; };
+struct wp_damage  { int32_t x, y, w, h; uint32_t gen; };                                 /* in buffer pixels; gen: the generation of the buffer drawn into */
+struct wp_size    { uint32_t width, height; };
+struct wp_point   { int32_t x, y; };
+struct wp_rect    { int32_t x, y; uint32_t w, h; };
+struct wp_input   { struct guievent ev; uint32_t usage, mods, repeat, reserved; };       /* ev.type tells key, pointer or wheel */
+struct wp_wininfo { uint32_t id, state, focused, pid; char title[WP_TITLE]; char icon[24]; char app[24]; };
+
+struct wp_msg {                     /* a message as a client keeps it */
+    struct wp_header h;
+    union {
+        unsigned char bytes[WP_MAXPAYLOAD];
+        struct wp_hello hello;  struct wp_welcome welcome;  struct wp_create create;  struct wp_configure configure;
+        struct wp_damage damage;  struct wp_size size;  struct wp_point point;  struct wp_rect rect;  struct wp_input input;
+        struct wp_wininfo info;  uint32_t value;
+    } p;
+};
+#endif
+@
+
+\section{The server (\texttt{winsrv.c})}
+\label{sec:winsrv:server}
+
+\subsection{Setting up}
+
+The server needs the screen (opened, asked for its size and colour layout, taken with [[FBIOULIX_TAKE]], mapped), the keyboard and mouse ([[/dev/input]], read without waiting), and the listening socket.
+Everything is checked before the first pixel: the take fails with \texttt{EBUSY} when another program owns the screen, which is also how a second [[winsrv]] notices the first.
+When the server ends, for whatever reason, the kernel gives the screen and the keyboard back to the text console (chapter \ref{ch:guikernel}); the server only has to close the socket.
+
+<<winsrv.c: includes and constants>>=
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include "../input.h"
+#include "../keymap.h"
+#include "ushm.h"
+#include "winproto.h"
+#include "build/winfont.h"
+
+#define FBIOGET_VSCREENINFO 0x4600
+#define FBIOGET_FSCREENINFO 0x4602
+#define FBIOULIX_TAKE       0x4680
+struct color { uint32_t offset, length, msb_right; };
+struct var_info { uint32_t xres, yres, xres_virtual, yres_virtual, xoffset, yoffset, bits_per_pixel, grayscale;
+                  struct color red, green, blue, transp;  uint32_t rest[20]; };
+struct fix_info { char id[16];  unsigned long smem_start;  uint32_t smem_len, type, type_aux, visual;
+                  uint16_t xpanstep, ypanstep, ywrapstep;  uint32_t line_length;  uint8_t rest[28]; };
+
+/* The look of a window: a border of 4 pixels (also the place where it is grabbed to resize it), a title bar of 26 pixels with three buttons of 28 */
+#define BORDER   4
+#define TITLE_H  26
+#define BTN_W    28
+#define MIN_W    160              /* the smallest outer size of a window */
+#define MIN_H    80
+#define CORNER   14               /* a corner of the frame is grabbed in this many pixels from the corner */
+#define FRAME_MS 16               /* a new picture at most every 16 ms */
+#define DOUBLE_MS 400
+#define COL_WALLPAPER 0x2b4c6f
+#define COL_ACTIVE    0x2d6cdf    /* the frame of the window that has the keyboard */
+#define COL_INACTIVE  0x6b7280
+#define COL_TEXT      0xffffff
+#define COL_EMPTY     0xe6e6e6    /* a window that has not drawn anything yet */
+#define COL_RUBBER    0xffffff
+#define MAXWIN    32
+#define MAXCLIENT 16
+#define MAXDMG    16
+@
+
+\subsection{Rectangles and damage}
+
+A rectangle is two corners, the second one \emph{excluded}. Everything that is drawn is clipped to the rectangle that is being composed ([[clip]]), which also makes sure we never write
+outside the back buffer. [[damage]] keeps the list of rectangles that have to be copied to the screen. A new rectangle is joined with every rectangle that touches it, and the result is
+looked at again, because the union can now touch another one.
+
+<<winsrv.c: rectangles and damage>>=
+struct rect { int x0, y0, x1, y1; };                 /* x1 and y1 are the first pixels outside */
+
+static int sw, sh;                                   /* the screen, in pixels */
+static uint32_t spitch;                              /* bytes in a line of the screen */
+static uint8_t *screen;                              /* /dev/fb0, mapped (not cached) */
+static uint32_t *back;                               /* the cached picture of the whole screen, sw * sh pixels */
+static int verbose;
+
+static uint32_t now_ms (void) {
+  struct timespec t;
+  clock_gettime (CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000u + t.tv_nsec / 1000000u;
+}
+
+static int rect_clip (struct rect *r, const struct rect *c) {      /* r becomes the part inside c; 0 if nothing is left */
+  if (r->x0 < c->x0) r->x0 = c->x0;
+  if (r->y0 < c->y0) r->y0 = c->y0;
+  if (r->x1 > c->x1) r->x1 = c->x1;
+  if (r->y1 > c->y1) r->y1 = c->y1;
+  return r->x0 < r->x1 && r->y0 < r->y1;
+}
+static int rect_touch (const struct rect *a, const struct rect *b) {
+  return a->x0 <= b->x1 && b->x0 <= a->x1 && a->y0 <= b->y1 && b->y0 <= a->y1;
+}
+static void rect_union (struct rect *a, const struct rect *b) {
+  if (b->x0 < a->x0) a->x0 = b->x0;
+  if (b->y0 < a->y0) a->y0 = b->y0;
+  if (b->x1 > a->x1) a->x1 = b->x1;
+  if (b->y1 > a->y1) a->y1 = b->y1;
+}
+
+static struct rect dmg[MAXDMG];                      /* what has to go to the screen at the next picture */
+static int ndmg;
+
+static void damage (struct rect r) {
+  struct rect all = { 0, 0, sw, sh };
+  if (!rect_clip (&r, &all)) return;
+  int i = 0;
+  while (i < ndmg) {
+    if (rect_touch (&dmg[i], &r)) { rect_union (&r, &dmg[i]);  dmg[i] = dmg[--ndmg];  i = 0; }       /* joined: look at all of them again */
+    else i++;
+  }
+  if (ndmg == MAXDMG) {                                /* too many: one rectangle around all */
+    for (i = 0; i < ndmg; i++) rect_union (&r, &dmg[i]);
+    ndmg = 0;
+  }
+  dmg[ndmg++] = r;
+}
+@
+
+\subsection{Windows}
+
+A window has a position and a client size. The \emph{outer} size adds the frame, but only for normal windows; popups, docks and the desktop are all client area. [[stack]] lists the
+windows from the bottom to the top; the kinds are layers (the desktop at the bottom, then normal windows, docks, popups), and inside a layer the order is the order of raising.
+A window has up to two buffers: [[cur]] is the one that is shown, [[nxt]] is a new one that the client has not yet drawn into (section \ref{sec:winsrv:proto}).
+
+<<winsrv.c: windows>>=
+struct client;
+struct buffer { uint32_t *px;  size_t bytes;  int w, h;  uint32_t gen;  char name[32];  int linked; };    /* linked: the name still exists */
+struct window {
+  int used;  uint32_t id;  struct client *cl;
+  int kind, state, before_min;                       /* before_min: what a minimised window becomes again */
+  int x, y, w, h;                                    /* the position of the whole window, the size of the client area */
+  int rx, ry, rw, rh;                                /* where a maximised window was before */
+  char title[WP_TITLE], icon[24];
+  struct buffer cur, nxt;  uint32_t gen;
+  uint32_t close_asked;                              /* when CLOSE_REQ was sent (0: not) */
+};
+static struct window wins[MAXWIN], *stack[MAXWIN], *focus;
+static int nstack;
+static uint32_t next_id = 1;
+static struct rect work;                             /* the screen without docks */
+
+static int framed (const struct window *w) { return w->kind == WP_K_NORMAL; }
+static int outer_w (const struct window *w) { return framed (w) ? w->w + 2 * BORDER : w->w; }
+static int outer_h (const struct window *w) { return framed (w) ? w->h + TITLE_H + BORDER : w->h; }
+static int client_x (const struct window *w) { return w->x + (framed (w) ? BORDER : 0); }
+static int client_y (const struct window *w) { return w->y + (framed (w) ? TITLE_H : 0); }
+static struct rect outer_rect (const struct window *w) { return (struct rect) { w->x, w->y, w->x + outer_w (w), w->y + outer_h (w) }; }
+static struct rect title_rect (const struct window *w) { return (struct rect) { w->x, w->y, w->x + outer_w (w), w->y + TITLE_H }; }
+static int visible (const struct window *w) { return w->state != WP_S_MINIMISED; }
+
+static int layer (const struct window *w) {
+  return w->kind == WP_K_DESKTOP ? 0 : w->kind == WP_K_NORMAL ? 1 : w->kind == WP_K_DOCK ? 2 : 3;
+}
+static void stack_remove (struct window *w) {
+  for (int i = 0; i < nstack; i++)
+    if (stack[i] == w) { memmove (&stack[i], &stack[i + 1], (nstack - i - 1) * sizeof stack[0]);  nstack--;  return; }
+}
+static void stack_insert (struct window *w) {         /* on top of its layer */
+  int i = nstack;
+  while (i > 0 && layer (stack[i - 1]) > layer (w)) i--;
+  memmove (&stack[i + 1], &stack[i], (nstack - i) * sizeof stack[0]);
+  stack[i] = w;  nstack++;
+}
+static void raise_window (struct window *w) {
+  for (int i = 0; i < nstack; i++)
+    if (stack[i] == w) { if (i == nstack - 1 || layer (stack[i + 1]) != layer (w)) return;  break; }      /* already on top of its layer */
+  stack_remove (w);  stack_insert (w);
+  damage (outer_rect (w));
+}
+static struct window *window_at (int x, int y) {      /* the topmost visible window that covers the point */
+  for (int i = nstack - 1; i >= 0; i--) {
+    struct window *w = stack[i];
+    struct rect o = outer_rect (w);
+    if (visible (w) && x >= o.x0 && x < o.x1 && y >= o.y0 && y < o.y1) return w;
+  }
+  return 0;
+}
+static struct window *find_window (uint32_t id) {
+  for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].id == id) return &wins[i];
+  return 0;
+}
+@
+
+\subsubsection{Buffers}
+
+The server makes the region ([[ushm_open]] with \texttt{O\_CREAT|O\_EXCL}, the size in bytes rounded to a page), maps it, and closes the descriptor: the mapping keeps the memory.
+A buffer that is dropped is unmapped and its name removed if that has not happened yet.
+
+<<winsrv.c: buffers>>=
+static void buffer_drop (struct buffer *b) {
+  if (b->px) munmap (b->px, b->bytes);
+  if (b->linked) ushm_unlink (b->name);
+  memset (b, 0, sizeof *b);
+}
+static int buffer_make (struct window *w, int cw, int ch) {      /* a new buffer of the next generation goes to w->nxt (a waiting one is thrown away) */
+  struct buffer *b = &w->nxt;
+  buffer_drop (b);
+  size_t bytes = ((size_t) cw * ch * 4 + 4095) / 4096 * 4096;
+  uint32_t gen = ++w->gen;
+  snprintf (b->name, sizeof b->name, "/winsrv/%u.%u", w->id, gen);
+  int fd = ushm_open (b->name, bytes, O_CREAT | O_EXCL);
+  if (fd < 0) { memset (b, 0, sizeof *b);  return -1; }
+  void *p = mmap (0, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close (fd);
+  if (p == MAP_FAILED) { ushm_unlink (b->name);  memset (b, 0, sizeof *b);  return -1; }
+  b->px = p;  b->bytes = bytes;  b->w = cw;  b->h = ch;  b->gen = gen;  b->linked = 1;
+  return 0;
+}
+@
+
+\subsection{Clients and messages}
+
+A client is a connection with an input buffer (messages arrive in pieces) and an \emph{output} buffer. The server must never wait for a slow client, so its sockets do not block:
+[[send_msg]] puts the message into the output buffer and tries to write it; what the socket does not take stays there and is written when [[poll]] says the socket is writable.
+A client whose output buffer is full (it does not read) is dropped, and so is one that sends nonsense. A dropped client is only \emph{marked}; [[reap]] removes it and its windows at the end of
+the pass, so that no loop over windows is torn apart by a window that disappears in the middle.
+
+<<winsrv.c: clients>>=
+struct client {
+  int used, fd, dead, hello, subscribed, pid;
+  char name[24];
+  unsigned char in[1024];   int inlen;
+  unsigned char out[16384]; int outlen;
+};
+static struct client clients[MAXCLIENT];
+
+static void out_flush (struct client *cl) {
+  while (cl->outlen > 0) {
+    int k = write (cl->fd, cl->out, cl->outlen);
+    if (k < 0) { if (errno != EAGAIN && errno != EINTR) cl->dead = 1;  return; }
+    memmove (cl->out, cl->out + k, cl->outlen - k);
+    cl->outlen -= k;
+  }
+}
+static void send_msg (struct client *cl, int type, uint32_t window, uint32_t serial, const void *payload, int len) {
+  if (!cl || !cl->used || cl->dead) return;
+  if (cl->outlen + 16 + len > (int) sizeof cl->out) { cl->dead = 1;  return; }
+  struct wp_header h = { type, len, window, serial, 0 };
+  memcpy (cl->out + cl->outlen, &h, sizeof h);
+  if (len) memcpy (cl->out + cl->outlen + sizeof h, payload, len);
+  cl->outlen += sizeof h + len;
+  out_flush (cl);
+}
+static void send_to_window (struct window *w, int type, const void *payload, int len) { send_msg (w->cl, type, w->id, 0, payload, len); }
+
+static void fill_info (struct window *w, struct wp_wininfo *i) {
+  memset (i, 0, sizeof *i);
+  i->id = w->id;  i->state = w->state;  i->focused = w == focus;  i->pid = w->cl->pid;
+  memcpy (i->title, w->title, sizeof i->title);  memcpy (i->icon, w->icon, sizeof i->icon);  memcpy (i->app, w->cl->name, sizeof i->app);
+}
+static void notify_info (int type, struct window *w) {       /* the panel (a client that subscribed) hears about a normal window */
+  if (w->kind != WP_K_NORMAL) return;
+  struct wp_wininfo i;
+  fill_info (w, &i);
+  for (int c = 0; c < MAXCLIENT; c++)
+    if (clients[c].used && clients[c].subscribed) send_msg (&clients[c], type, w->id, 0, &i, sizeof i);
+}
+@
+
+\subsubsection{Focus, geometry, state}
+
+The window with the keyboard is [[focus]]. When it changes, the old and the new window are told ([[FOCUS]]), their title bars are drawn again (the colour tells which is active), and the panel
+is told. When a window goes away, the focus moves to the topmost normal window, or to the desktop.
+
+A change of the \emph{size} of the client area is the expensive thing: a new buffer, a [[CONFIGURE]] message, and the client draws again. [[set_geometry]] therefore makes the buffer first
+and changes nothing if that fails. Maximising remembers the old place; restoring puts it back.
+
+<<winsrv.c: focus, geometry and state>>=
+static struct window *focus_pick (void) {            /* who gets the keyboard when nobody has it: the topmost normal window, else the desktop */
+  struct window *desk = 0;
+  for (int i = nstack - 1; i >= 0; i--) {
+    if (stack[i]->kind == WP_K_NORMAL && visible (stack[i])) return stack[i];
+    if (stack[i]->kind == WP_K_DESKTOP) desk = stack[i];
+  }
+  return desk;
+}
+static void focus_set (struct window *w) {
+  if (w == focus) return;
+  struct window *old = focus;
+  uint32_t no = 0, yes = 1;
+  focus = w;
+  if (old) { send_to_window (old, WP_E_FOCUS, &no, 4);   damage (title_rect (old));  notify_info (WP_E_WIN_CHANGED, old); }
+  if (w)   { send_to_window (w, WP_E_FOCUS, &yes, 4);    damage (title_rect (w));    notify_info (WP_E_WIN_CHANGED, w); }
+}
+
+static void send_configure (struct window *w) {      /* the buffer that the client should draw into, and the state */
+  struct wp_configure c;
+  struct buffer *b = w->nxt.px ? &w->nxt : &w->cur;
+  memset (&c, 0, sizeof c);
+  c.buf.width = b->w;  c.buf.height = b->h;  c.buf.pitch = b->w * 4;  c.buf.gen = b->gen;
+  strcpy (c.buf.shm, b->name);
+  c.state = w->state;  c.kind = w->kind;
+  send_to_window (w, WP_E_CONFIGURE, &c, sizeof c);
+}
+
+/* position of the whole window, size of the client area */
+static void set_geometry (struct window *w, int x, int y, int cw, int ch) {
+  if (cw < 1) cw = 1;
+  if (ch < 1) ch = 1;
+  int resized = cw != w->w || ch != w->h;
+  if (resized && buffer_make (w, cw, ch) < 0) return;
+  damage (outer_rect (w));
+  w->x = x;  w->y = y;  w->w = cw;  w->h = ch;
+  damage (outer_rect (w));
+  if (resized) send_configure (w);
+}
+
+static void set_state (struct window *w, int s) {
+  if (!framed (w) || s == w->state) return;
+  int old = w->state;
+  if (old == WP_S_MINIMISED) { w->state = s;  damage (outer_rect (w)); }              /* comes back as what it was */
+  else if (s == WP_S_MINIMISED) {
+    damage (outer_rect (w));  w->before_min = old;  w->state = s;
+    if (focus == w) focus_set (focus_pick ());
+  } else if (s == WP_S_MAXIMISED) {
+    w->rx = w->x;  w->ry = w->y;  w->rw = w->w;  w->rh = w->h;
+    w->state = s;
+    set_geometry (w, work.x0, work.y0, work.x1 - work.x0 - 2 * BORDER, work.y1 - work.y0 - TITLE_H - BORDER);
+  } else {
+    w->state = s;
+    set_geometry (w, w->rx, w->ry, w->rw, w->rh);
+  }
+  send_configure (w);
+  notify_info (WP_E_WIN_CHANGED, w);
+}
+
+static void window_activate (struct window *w) {
+  if (w->state == WP_S_MINIMISED) set_state (w, w->before_min);
+  raise_window (w);
+  focus_set (w);
+}
+
+static void close_request (struct window *w) {
+  uint32_t now = now_ms ();
+  if (w->close_asked && now - w->close_asked > 3000 && now - w->close_asked < 15000 && w->cl->pid > 1) {   /* the first request was not answered (the window is still there): the second one ends the program */
+    kill (w->cl->pid, SIGTERM);
+    return;
+  }
+  w->close_asked = now ? now : 1;
+  send_to_window (w, WP_E_CLOSE_REQ, 0, 0);
+}
+@
+
+\subsubsection{Creating and destroying}
+
+The new window gets its first buffer at once (the client opens it by the name in the answer) and, if it is a normal window, the focus. The work area is recomputed when a dock comes or goes:
+a dock that is wide and low is at the top or the bottom (whichever half of the screen it is in), a dock that is tall and narrow at the left or the right.
+
+<<winsrv.c: creating windows>>=
+static void update_work (void) {
+  struct rect n = { 0, 0, sw, sh };
+  for (int i = 0; i < nstack; i++) {
+    struct window *w = stack[i];
+    if (w->kind != WP_K_DOCK) continue;
+    if (w->h < sh / 2) { if (w->y < sh / 2) { if (w->y + w->h > n.y0) n.y0 = w->y + w->h; }  else if (w->y < n.y1) n.y1 = w->y; }
+    else { if (w->x < sw / 2) { if (w->x + w->w > n.x0) n.x0 = w->x + w->w; }  else if (w->x < n.x1) n.x1 = w->x; }
+  }
+  if (n.x0 == work.x0 && n.y0 == work.y0 && n.x1 == work.x1 && n.y1 == work.y1) return;
+  work = n;
+  struct wp_rect r = { n.x0, n.y0, n.x1 - n.x0, n.y1 - n.y0 };
+  for (int c = 0; c < MAXCLIENT; c++) if (clients[c].used && clients[c].hello) send_msg (&clients[c], WP_E_WORKAREA, 0, 0, &r, sizeof r);
+}
+
+static int mx, my;                                   /* the pointer */
+static struct window *grab, *inside, *move_pending, *drag_win;
+
+static struct window *window_create (struct client *cl, const struct wp_create *rq, uint32_t serial) {
+  struct window *w = 0;
+  for (int i = 0; i < MAXWIN && !w; i++) if (!wins[i].used) w = &wins[i];
+  if (!w) { uint32_t e = 3;  send_msg (cl, WP_E_ERROR, 0, serial, &e, 4);  return 0; }
+  memset (w, 0, sizeof *w);
+  w->used = 1;  w->id = next_id++;  w->cl = cl;  w->kind = rq->kind;
+  memcpy (w->title, rq->title, WP_TITLE);  w->title[WP_TITLE - 1] = 0;
+  int cw = rq->width, ch = rq->height, x = rq->x, y = rq->y;
+  int fw = framed (w) ? 2 * BORDER : 0, fh = framed (w) ? TITLE_H + BORDER : 0;
+  if (cw < 1) cw = 1;
+  if (ch < 1) ch = 1;
+  if (w->kind == WP_K_DESKTOP) { x = y = 0;  cw = sw;  ch = sh; }
+  if (framed (w)) {                                  /* no bigger than the work area, and cascaded when the client has no wish */
+    static int cascade;
+    if (cw + fw > work.x1 - work.x0) cw = work.x1 - work.x0 - fw;
+    if (ch + fh > work.y1 - work.y0) ch = work.y1 - work.y0 - fh;
+    if (x == WP_AUTO) { x = work.x0 + 40 + 28 * (cascade % 8);  y = work.y0 + 30 + 28 * (cascade % 8);  cascade++; }
+  }
+  if (w->kind == WP_K_POPUP && x == WP_AUTO) { x = mx;  y = my; }
+  if (w->kind == WP_K_DOCK && x == WP_AUTO) { x = 0;  y = sh - ch;  if (rq->width == 0) cw = sw; }
+  if (x + cw + fw > sw) x = sw - cw - fw;               /* inside the screen, and the title bar can always be reached */
+  if (y + ch + fh > sh) y = sh - ch - fh;
+  if (x < 0) x = 0;
+  if (y < 0) y = 0;
+  w->x = x;  w->y = y;  w->w = cw;  w->h = ch;
+  if (buffer_make (w, cw, ch) < 0) { uint32_t e = 2;  send_msg (cl, WP_E_ERROR, 0, serial, &e, 4);  w->used = 0;  return 0; }
+  stack_insert (w);
+  struct wp_configure c;
+  memset (&c, 0, sizeof c);
+  c.buf.width = cw;  c.buf.height = ch;  c.buf.pitch = cw * 4;  c.buf.gen = w->nxt.gen;  strcpy (c.buf.shm, w->nxt.name);  c.kind = w->kind;
+  send_msg (cl, WP_E_CREATED, w->id, serial, &c, sizeof c);
+  damage (outer_rect (w));
+  if (w->kind == WP_K_NORMAL) focus_set (w);
+  else if (w->kind == WP_K_DESKTOP && !focus) focus_set (w);
+  update_work ();
+  notify_info (WP_E_WIN_ADDED, w);
+  if (verbose) fprintf (stderr, "winsrv: window %u '%s' (%d x %d at %d,%d) for %s\n", w->id, w->title, cw, ch, x, y, cl->name);
+  return w;
+}
+
+static void window_destroy (struct window *w) {
+  damage (outer_rect (w));
+  notify_info (WP_E_WIN_REMOVED, w);
+  stack_remove (w);
+  if (grab == w) grab = 0;
+  if (inside == w) inside = 0;
+  if (move_pending == w) move_pending = 0;
+  if (drag_win == w) drag_win = 0;
+  if (focus == w) { focus = 0;  focus_set (focus_pick ()); }
+  buffer_drop (&w->cur);  buffer_drop (&w->nxt);
+  w->used = 0;
+  update_work ();
+}
+@
+
+\subsection{Painting}
+
+All painting goes into the back buffer, clipped by [[clip]]. The frame is made of rectangles; the text of the title is the 8$\times$16 font of Terminus (the same as the console, a table made by
+\texttt{tools/winfont.py}: one byte per line of a character, from U+0020 to U+00FF; a title is UTF-8 and only the Latin-1 characters are drawn, so German umlauts work).
+The buttons are drawn from lines: a bar for minimise, a square for maximise (two squares when it is maximised already), a cross for close. They are not icons, so a broken icon file can never make
+a window impossible to close.
+
+<<winsrv.c: painting>>=
+static struct rect clip;                             /* all drawing stays inside */
+
+static void fill (int x, int y, int w, int h, uint32_t c) {
+  struct rect r = { x, y, x + w, y + h };
+  if (!rect_clip (&r, &clip)) return;
+  for (int yy = r.y0; yy < r.y1; yy++) {
+    uint32_t *d = back + (size_t) yy * sw;
+    for (int xx = r.x0; xx < r.x1; xx++) d[xx] = c;
+  }
+}
+static void box (int x, int y, int w, int h, int t, uint32_t c) {         /* an outline, t pixels thick */
+  fill (x, y, w, t, c);  fill (x, y + h - t, w, t, c);  fill (x, y, t, h, c);  fill (x + w - t, y, t, h, c);
+}
+
+static void draw_text (int x, int y, const char *s, uint32_t c, int right) {
+  while (*s) {
+    unsigned cp = (unsigned char) *s++;
+    if (cp >= 0xc0) {                                  /* UTF-8: two bytes make U+0080 to U+07FF, only the Latin-1 part can be drawn */
+      unsigned lead = cp, next = (unsigned char) *s;
+      if ((lead == 0xc2 || lead == 0xc3) && (next & 0xc0) == 0x80) { cp = (lead - 0xc0) * 64 + (next & 0x3f);  s++; }
+      else cp = '?';
+      while (((unsigned char) *s & 0xc0) == 0x80) s++;
+    }
+    if (cp < WF_FIRST || cp > WF_LAST) cp = '?';
+    if (x + WF_W > right) break;
+    const unsigned char *g = wf_bits + (cp - WF_FIRST) * WF_H;
+    for (int row = 0; row < WF_H; row++) {
+      int col = 0;
+      for (int m = 0x80; m; m /= 2, col++) if (g[row] & m) fill (x + col, y + row, 1, 1, c);
+    }
+    x += WF_W;
+  }
+}
+
+static void paint_frame (const struct window *w) {
+  uint32_t c = w == focus ? COL_ACTIVE : COL_INACTIVE;
+  int x = w->x, y = w->y, ow = outer_w (w), oh = outer_h (w);
+  fill (x, y, ow, TITLE_H, c);                                             /* title bar, left, right and bottom border */
+  fill (x, y + TITLE_H, BORDER, oh - TITLE_H, c);
+  fill (x + ow - BORDER, y + TITLE_H, BORDER, oh - TITLE_H, c);
+  fill (x + BORDER, y + oh - BORDER, ow - 2 * BORDER, BORDER, c);
+  int bx = x + ow - BORDER - 3 * BTN_W;                                    /* the buttons: minimise, maximise, close */
+  draw_text (x + 8, y + 5, w->title, COL_TEXT, bx - 4);
+  fill (bx + 9, y + 16, 10, 2, COL_TEXT);
+  if (w->state == WP_S_MAXIMISED) { box (bx + BTN_W + 11, y + 7, 8, 8, 2, COL_TEXT);  box (bx + BTN_W + 8, y + 10, 8, 8, 2, COL_TEXT); }
+  else box (bx + BTN_W + 9, y + 7, 10, 10, 2, COL_TEXT);
+  for (int i = 0; i < 10; i++) {
+    fill (bx + 2 * BTN_W + 9 + i, y + 7 + i, 2, 1, COL_TEXT);
+    fill (bx + 2 * BTN_W + 18 - i, y + 7 + i, 2, 1, COL_TEXT);
+  }
+}
+
+static void paint_client (const struct window *w) {                       /* the pixels of the client, and grey where it has none (yet) */
+  int cx = client_x (w), cy = client_y (w);
+  struct rect r = { cx, cy, cx + w->w, cy + w->h };
+  if (!rect_clip (&r, &clip)) return;
+  const struct buffer *b = &w->cur;
+  for (int y = r.y0; y < r.y1; y++) {
+    int x1 = r.x0;
+    if (b->px && y - cy < b->h) {
+      x1 = cx + b->w < r.x1 ? cx + b->w : r.x1;
+      if (x1 > r.x0) memcpy (back + (size_t) y * sw + r.x0, b->px + (size_t) (y - cy) * b->w + (r.x0 - cx), (x1 - r.x0) * 4);
+      else x1 = r.x0;
+    }
+    if (x1 < r.x1) fill (x1, y, r.x1 - x1, 1, COL_EMPTY);
+  }
+}
+
+#define CUR_W 12
+#define CUR_H 19
+static const char *cursor_shape[CUR_H] = {                                /* X black, . white, the point of the arrow is the top left pixel */
+  "X           ", "XX          ", "X.X         ", "X..X        ", "X...X       ", "X....X      ", "X.....X     ", "X......X    ", "X.......X   ", "X........X  ",
+  "X.....XXXXX ", "X..X..X     ", "X.X X..X    ", "XX  X..X    ", "X    X..X   ", "     X..X   ", "      X..X  ", "      X..X  ", "       XX   " };
+static struct rect rubber;  static int rubber_on;                         /* the outline of a window that is being resized */
+
+static void paint_cursor (void) {
+  for (int j = 0; j < CUR_H; j++)
+    for (int i = 0; i < CUR_W; i++) {
+      char c = cursor_shape[j][i];
+      if (c != ' ') fill (mx + i, my + j, 1, 1, c == 'X' ? 0x000000 : 0xffffff);
+    }
+}
+
+static void compose (const struct rect *r) {                              /* the picture of this rectangle, bottom to top */
+  clip = *r;
+  fill (r->x0, r->y0, r->x1 - r->x0, r->y1 - r->y0, COL_WALLPAPER);
+  for (int i = 0; i < nstack; i++) {
+    struct window *w = stack[i];
+    struct rect o = outer_rect (w);
+    if (!visible (w) || !rect_clip (&o, r)) continue;                     /* (o is a copy: only a question) */
+    if (framed (w)) paint_frame (w);
+    paint_client (w);
+  }
+  if (rubber_on) box (rubber.x0, rubber.y0, rubber.x1 - rubber.x0, rubber.y1 - rubber.y0, 2, COL_RUBBER);
+  paint_cursor ();
+}
+
+/* A run of pixels to the uncached screen: one store instruction per 16 bytes (as in fbbench), so that the write buffers of the CPU can join them. */
+static void copy_line (uint32_t *dst, const uint32_t *src, int n) {
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    uint64_t a, b;
+    __asm__ volatile ("ldp %0, %1, [%2]" : "=r" (a), "=r" (b) : "r" (src + i) : "memory");
+    __asm__ volatile ("stp %1, %2, [%0]" :: "r" (dst + i), "r" (a), "r" (b) : "memory");
+  }
+  for (; i < n; i++) dst[i] = src[i];
+}
+static void present (const struct rect *r) {                              /* back buffer to screen; the columns are widened to a multiple of 4 pixels (they are valid) */
+  int x0 = r->x0 / 4 * 4, x1 = (r->x1 + 3) / 4 * 4;
+  if (x1 > sw) x1 = sw;
+  for (int y = r->y0; y < r->y1; y++) copy_line ((uint32_t *) (screen + (size_t) y * spitch) + x0, back + (size_t) y * sw + x0, x1 - x0);
+}
+static uint32_t last_picture;
+static void picture (void) {                                              /* all the damage: compose and show */
+  for (int i = 0; i < ndmg; i++) { compose (&dmg[i]);  present (&dmg[i]); }
+  ndmg = 0;
+  last_picture = now_ms ();
+}
+@
+
+\subsection{Where is the pointer? (the parts of a frame)}
+
+[[hit_test]] says what is under a point of a window: the client area, the title bar, one of the buttons, or the border. The border and the corners (14 pixels from each corner) give a set of
+\emph{edges}: left, right, top, bottom, or two of them in a corner. Only a window in its normal state can be resized.
+
+<<winsrv.c: hit test>>=
+enum { HIT_CLIENT, HIT_TITLE, HIT_MIN, HIT_MAX, HIT_CLOSE, HIT_BORDER };
+enum { E_L = 1, E_R = 2, E_T = 4, E_B = 8 };
+
+static int hit_test (const struct window *w, int x, int y, int *edges) {
+  int rx = x - w->x, ry = y - w->y, ow = outer_w (w), oh = outer_h (w), m = 0;
+  *edges = 0;
+  if (!framed (w)) return HIT_CLIENT;
+  if (w->state == WP_S_NORMAL) {
+    if (rx < BORDER) m |= E_L;
+    if (rx >= ow - BORDER) m |= E_R;
+    if (ry < 3) m |= E_T;
+    if (ry >= oh - BORDER) m |= E_B;
+    if ((m & (E_L | E_R)) && !(m & (E_T | E_B))) { if (ry < CORNER) m |= E_T;  else if (ry >= oh - CORNER) m |= E_B; }      /* the corners */
+    if ((m & (E_T | E_B)) && !(m & (E_L | E_R))) { if (rx < CORNER) m |= E_L;  else if (rx >= ow - CORNER) m |= E_R; }
+  }
+  if (m) { *edges = m;  return HIT_BORDER; }
+  if (ry < TITLE_H) {
+    int bx = ow - BORDER - 3 * BTN_W;
+    if (rx >= bx + 2 * BTN_W && rx < bx + 3 * BTN_W) return HIT_CLOSE;
+    if (rx >= bx + BTN_W && rx < bx + 2 * BTN_W) return HIT_MAX;
+    if (rx >= bx && rx < bx + BTN_W) return HIT_MIN;
+    return HIT_TITLE;
+  }
+  if (rx >= BORDER && rx < ow - BORDER && ry < oh - BORDER) return HIT_CLIENT;
+  return HIT_BORDER;
+}
+@
+
+\subsection{Keys}
+
+[[key_event]] keeps the state of the modifier keys and of Caps Lock and Num Lock (it counts the same way the kernel does; both start as in [[usbhid.c]]). Two key combinations belong to the server,
+and the server swallows all events of those keys (press, repeat, release). Every other key becomes a [[wp_input]] for the focused window. The character comes from [[keymap_char]]
+with the layout that the console uses; Enter, Backspace, Tab, Escape, Delete and the cursor keys get the [[GKEY_...]] codes that [[lvport]] understands.
+
+<<winsrv.c: keys>>=
+static int layout, mods, caps, numlock = 1;
+static unsigned char swallowed[256];                  /* usage numbers whose press was kept by the server: their release is too */
+
+static unsigned key_code (int usage) {                /* the code of guievent.h for a key; 0: no character */
+  switch (usage) {
+  case 0x28: case 0x58: return GKEY_ENTER;
+  case 0x29: return GKEY_ESCAPE;
+  case 0x2a: return GKEY_BACKSPACE;
+  case 0x2b: return (mods & (KM_LSHIFT | KM_RSHIFT)) ? GKEY_PREV : GKEY_TAB;
+  case 0x4c: return GKEY_DELETE;
+  case 0x4a: return GKEY_HOME;
+  case 0x4d: return GKEY_END;
+  case 0x4f: return GKEY_RIGHT;
+  case 0x50: return GKEY_LEFT;
+  case 0x51: return GKEY_DOWN;
+  case 0x52: return GKEY_UP;
+  }
+  if (usage >= 0x59 && usage <= 0x63 && !numlock) {   /* the keypad without Num Lock moves the cursor */
+    switch (usage) { case 0x5e: return GKEY_RIGHT;  case 0x5c: return GKEY_LEFT;  case 0x5a: return GKEY_DOWN;  case 0x60: return GKEY_UP;
+                     case 0x5f: return GKEY_HOME;  case 0x59: return GKEY_END;  case 0x63: return GKEY_DELETE;  default: return 0; }
+  }
+  return keymap_char (layout, usage, mods, caps, numlock);
+}
+
+static void alt_tab (void) {                          /* the window that has been below all others for longest comes to the top */
+  for (int i = 0; i < nstack; i++)
+    if (stack[i]->kind == WP_K_NORMAL && visible (stack[i])) { window_activate (stack[i]);  return; }
+}
+
+static void key_event (int usage, int value) {
+  if (usage >= 0xe0 && usage <= 0xe7) { int bit = 1; for (int i = 0xe0; i < usage; i++) bit *= 2;  if (value) mods |= bit;  else mods &= ~bit; }
+  if (value == 1 && usage == 0x39) caps ^= 1;
+  if (value == 1 && usage == 0x53) numlock ^= 1;
+  if (usage > 0xff) return;
+  if (!value && swallowed[usage]) { swallowed[usage] = 0;  return; }
+  int alt = (mods & 0x04) || (layout == KEYMAP_US && (mods & 0x40));
+  if (alt && (usage == 0x2b || usage == 0x3d)) {       /* Alt+Tab, Alt+F4 */
+    swallowed[usage] = 1;
+    if (value == 1 && usage == 0x2b) alt_tab ();
+    if (value == 1 && usage == 0x3d && focus && focus->kind == WP_K_NORMAL) close_request (focus);
+    return;
+  }
+  struct window *to = focus;
+  if (usage == 0xe3 || usage == 0xe7) {                /* Super: for the first dock, which is the panel */
+    to = 0;
+    for (int i = 0; i < nstack; i++) if (stack[i]->kind == WP_K_DOCK) { to = stack[i];  break; }
+  }
+  if (!to) return;
+  struct wp_input in;
+  memset (&in, 0, sizeof in);
+  in.ev.type = GEV_KEY;  in.ev.time_ms = now_ms ();  in.ev.pressed = value != 0;
+  in.ev.key = key_code (usage);
+  in.usage = usage;  in.mods = mods;  in.repeat = value == INPUT_REPEAT;
+  send_to_window (to, WP_E_INPUT, &in, sizeof in);
+}
+@
+
+\subsection{The pointer}
+
+The pointer is one place on the screen; the cursor is drawn there. Events change it in three ways. While a \emph{frame} is dragged (move, resize, a title button that is pressed) the client does not hear
+anything. While the pointer is over a client area, or while a button that was pressed in a client is still down (the window is then [[grab]]), the client gets pointer events with window coordinates.
+\emph{Enter} and \emph{leave} are sent when the window under the pointer changes.
+
+A press raises and focuses a normal window first (also when it hits the frame), then the part of the frame decides. Pressing the title bar twice within 400~ms maximises or restores.
+A resize does not change the window while the button is down: the outline moves, and the new size is applied at the release.
+
+<<winsrv.c: the pointer>>=
+static unsigned buttons;                              /* GBTN_ bits of the buttons that are down */
+static enum { DRAG_NONE, DRAG_MOVE, DRAG_RESIZE, DRAG_BUTTON } drag;
+static int drag_hit, drag_edges, drag_x, drag_y, drag_wx, drag_wy;
+static struct window *last_click_win;  static uint32_t last_click_time;
+
+static void send_pointer (struct window *w) {
+  struct wp_input in;
+  memset (&in, 0, sizeof in);
+  in.ev.type = GEV_POINTER;  in.ev.time_ms = now_ms ();
+  in.ev.x = mx - client_x (w);  in.ev.y = my - client_y (w);  in.ev.buttons = buttons;  in.mods = mods;
+  send_to_window (w, WP_E_INPUT, &in, sizeof in);
+}
+static void flush_move (void) {                       /* one move event per pass, however many the mouse made */
+  if (move_pending) { struct window *w = move_pending;  move_pending = 0;  send_pointer (w); }
+}
+
+static int in_client (const struct window *w, int x, int y) {
+  int ex;
+  return x >= w->x && y >= w->y && x < w->x + outer_w (w) && y < w->y + outer_h (w) && hit_test (w, x, y, &ex) == HIT_CLIENT;
+}
+
+static void move_cursor (int nx, int ny) {
+  struct rect old = { mx, my, mx + CUR_W, my + CUR_H };
+  if (nx < 0) nx = 0;
+  if (ny < 0) ny = 0;
+  if (nx > sw - 1) nx = sw - 1;
+  if (ny > sh - 1) ny = sh - 1;
+  mx = nx;  my = ny;
+  damage (old);
+  damage ((struct rect) { mx, my, mx + CUR_W, my + CUR_H });
+}
+
+static void drag_motion (void) {
+  struct window *w = drag_win;
+  if (!w) return;
+  int dx = mx - drag_x, dy = my - drag_y;
+  if (drag == DRAG_MOVE) {
+    int nx = drag_wx + dx, ny = drag_wy + dy;
+    if (ny < 0) ny = 0;                                  /* the title bar stays where it can be grabbed */
+    if (ny > sh - TITLE_H) ny = sh - TITLE_H;
+    if (nx < 60 - outer_w (w)) nx = 60 - outer_w (w);
+    if (nx > sw - 60) nx = sw - 60;
+    damage (outer_rect (w));
+    w->x = nx;  w->y = ny;
+    damage (outer_rect (w));
+  } else if (drag == DRAG_RESIZE) {
+    struct rect n = outer_rect (w);
+    n.x0 = drag_wx;  n.y0 = drag_wy;  n.x1 = drag_wx + outer_w (w);  n.y1 = drag_wy + outer_h (w);
+    if (drag_edges & E_L) n.x0 += dx;
+    if (drag_edges & E_R) n.x1 += dx;
+    if (drag_edges & E_T) n.y0 += dy;
+    if (drag_edges & E_B) n.y1 += dy;
+    if (n.x1 - n.x0 < MIN_W) { if (drag_edges & E_L) n.x0 = n.x1 - MIN_W;  else n.x1 = n.x0 + MIN_W; }
+    if (n.y1 - n.y0 < MIN_H) { if (drag_edges & E_T) n.y0 = n.y1 - MIN_H;  else n.y1 = n.y0 + MIN_H; }
+    damage (rubber);  rubber = n;  damage (rubber);
+  }
+}
+
+static void pointer_moved (void) {                    /* the pointer has a new place */
+  if (drag != DRAG_NONE) { drag_motion ();  return; }
+  struct window *t = grab;
+  if (!t) { struct window *w = window_at (mx, my);  if (w && in_client (w, mx, my)) t = w; }
+  if (t != inside) {
+    if (inside) send_to_window (inside, WP_E_LEAVE, 0, 0);
+    if (t) send_to_window (t, WP_E_ENTER, 0, 0);
+    inside = t;
+  }
+  if (t) move_pending = t;
+}
+
+static void close_popups_unless (struct window *w) {  /* a press outside every popup closes them */
+  if (w && w->kind == WP_K_POPUP) return;
+  for (int i = 0; i < nstack; i++) if (stack[i]->kind == WP_K_POPUP) close_request (stack[i]);
+}
+
+static void button_down (unsigned bit) {
+  if (grab) { send_pointer (grab);  return; }          /* a second button in the window of the first */
+  if (drag != DRAG_NONE) return;
+  struct window *w = window_at (mx, my);
+  close_popups_unless (w);
+  if (!w) { focus_set (0);  return; }
+  if (w->kind == WP_K_NORMAL) { focus_set (w);  raise_window (w); }
+  else if (w->kind == WP_K_DESKTOP) focus_set (w);
+  int edges, hit = hit_test (w, mx, my, &edges);
+  if (hit == HIT_CLIENT) {
+    grab = w;
+    if (inside != w) { if (inside) send_to_window (inside, WP_E_LEAVE, 0, 0);  send_to_window (w, WP_E_ENTER, 0, 0);  inside = w; }
+    send_pointer (w);
+    return;
+  }
+  if (bit != GBTN_LEFT) return;
+  drag_win = w;  drag_x = mx;  drag_y = my;  drag_wx = w->x;  drag_wy = w->y;
+  if (hit == HIT_TITLE) {
+    uint32_t now = now_ms ();
+    if (last_click_win == w && now - last_click_time < DOUBLE_MS) { set_state (w, w->state == WP_S_MAXIMISED ? WP_S_NORMAL : WP_S_MAXIMISED);  last_click_win = 0;  drag_win = 0;  return; }
+    last_click_win = w;  last_click_time = now;
+    if (w->state == WP_S_NORMAL) drag = DRAG_MOVE;
+  } else if (hit == HIT_BORDER && edges) {
+    drag = DRAG_RESIZE;  drag_edges = edges;  rubber = outer_rect (w);  rubber_on = 1;  damage (rubber);
+  } else if (hit == HIT_MIN || hit == HIT_MAX || hit == HIT_CLOSE) {
+    drag = DRAG_BUTTON;  drag_hit = hit;
+  }
+}
+
+static void button_up (unsigned bit) {
+  if (drag != DRAG_NONE && bit == GBTN_LEFT) {
+    struct window *w = drag_win;
+    if (drag == DRAG_BUTTON && w) {                    /* the button counts when the pointer is still on it */
+      int edges;
+      if (hit_test (w, mx, my, &edges) == drag_hit && window_at (mx, my) == w) {
+        if (drag_hit == HIT_MIN) set_state (w, WP_S_MINIMISED);
+        else if (drag_hit == HIT_MAX) set_state (w, w->state == WP_S_MAXIMISED ? WP_S_NORMAL : WP_S_MAXIMISED);
+        else close_request (w);
+      }
+    } else if (drag == DRAG_RESIZE && w) {
+      damage (rubber);  rubber_on = 0;
+      set_geometry (w, rubber.x0, rubber.y0, rubber.x1 - rubber.x0 - 2 * BORDER, rubber.y1 - rubber.y0 - TITLE_H - BORDER);
+    }
+    drag = DRAG_NONE;  drag_win = 0;
+    pointer_moved ();
+    return;
+  }
+  if (grab) {
+    send_pointer (grab);
+    if (!buttons) { grab = 0;  pointer_moved (); }
+  }
+}
+
+static void button_event (int code, int down) {
+  unsigned bit = code == 0 ? GBTN_LEFT : code == 1 ? GBTN_RIGHT : GBTN_MIDDLE;
+  flush_move ();
+  if (down) { buttons |= bit;  button_down (bit); }
+  else      { buttons &= ~bit; button_up (bit); }
+}
+
+static void wheel_event (int steps) {
+  struct window *t = grab;
+  if (!t) { struct window *w = window_at (mx, my);  if (w && in_client (w, mx, my)) t = w; }
+  if (!t) return;
+  struct wp_input in;
+  memset (&in, 0, sizeof in);
+  in.ev.type = GEV_WHEEL;  in.ev.time_ms = now_ms ();  in.ev.x = mx - client_x (t);  in.ev.y = my - client_y (t);  in.ev.wheel = steps;  in.mods = mods;
+  send_to_window (t, WP_E_INPUT, &in, sizeof in);
+}
+
+static void read_input (int fd) {
+  struct input_event ev[32];
+  for (;;) {
+    int n = read (fd, ev, sizeof ev);
+    if (n <= 0) return;                                /* (EAGAIN: nothing more) */
+    for (int i = 0; i < n / (int) sizeof ev[0]; i++) {
+      struct input_event *e = &ev[i];
+      if (e->type == INPUT_KEY) key_event (e->code, e->value);
+      else if (e->type == INPUT_BUTTON) button_event (e->code, e->value);
+      else if (e->type == INPUT_MOVE) { move_cursor (mx + e->value, my + e->value2);  pointer_moved (); }
+      else if (e->type == INPUT_WHEEL) wheel_event (e->value);
+    }
+  }
+}
+@
+
+\subsection{Handling a request}
+
+A message is copied out of the input buffer into a [[wp_msg]] (which also makes sure the structures are aligned), checked for the size that its type needs, and handled. A request about
+a window is accepted only from the client that owns the window, except the shell requests at the end of the list.
+
+<<winsrv.c: requests>>=
+static void damage_window (struct window *w, const struct wp_damage *d) {
+  if (d->gen == w->nxt.gen && w->nxt.px) {             /* the first picture of the new buffer: from now on it is shown, and the old one goes */
+    buffer_drop (&w->cur);
+    w->cur = w->nxt;
+    memset (&w->nxt, 0, sizeof w->nxt);
+    if (w->cur.linked) { ushm_unlink (w->cur.name);  w->cur.linked = 0; }       /* (the client has opened it: the name is not needed) */
+    damage (outer_rect (w));
+  } else if (d->gen != w->cur.gen || !w->cur.px) return;
+  struct rect r = { client_x (w) + d->x, client_y (w) + d->y, client_x (w) + d->x + d->w, client_y (w) + d->y + d->h };
+  struct rect c = { client_x (w), client_y (w), client_x (w) + w->cur.w, client_y (w) + w->cur.h };
+  if (rect_clip (&r, &c) && visible (w)) damage (r);
+}
+
+static void set_text (char *to, int size, const char *from) { strncpy (to, from, size - 1);  to[size - 1] = 0; }
+
+static void handle (struct client *cl, const struct wp_header *h, const unsigned char *payload) {
+  struct wp_msg m;
+  memset (&m, 0, sizeof m);
+  memcpy (&m.h, h, sizeof *h);
+  memcpy (m.p.bytes, payload, h->length);
+  int len = h->length;
+  struct window *w = 0;
+#define NEED(type) if (len < (int) sizeof (type)) { cl->dead = 1;  return; }
+  if (h->type == WP_HELLO) {
+    NEED (struct wp_hello)
+    if (m.p.hello.version != WP_VERSION) { cl->dead = 1;  return; }
+    cl->hello = 1;  cl->pid = m.p.hello.pid;
+    memcpy (cl->name, m.p.hello.name, sizeof cl->name);  cl->name[sizeof cl->name - 1] = 0;
+    struct wp_welcome wl = { WP_VERSION, sw, sh, work.x0, work.y0, work.x1 - work.x0, work.y1 - work.y0, layout };
+    send_msg (cl, WP_E_WELCOME, 0, h->serial, &wl, sizeof wl);
+    return;
+  }
+  if (!cl->hello) { cl->dead = 1;  return; }
+  switch (h->type) {
+  case WP_CREATE: {
+    NEED (struct wp_create)
+    struct wp_create rq = m.p.create;
+    uint32_t e = 1;
+    if (rq.kind > WP_K_DESKTOP || rq.width > 4096 || rq.height > 4096) { send_msg (cl, WP_E_ERROR, 0, h->serial, &e, 4);  break; }
+    window_create (cl, &rq, h->serial);
+    break; }
+  case WP_DAMAGE:
+    NEED (struct wp_damage)
+    if ((w = find_window (h->window)) && w->cl == cl) damage_window (w, &m.p.damage);
+    break;
+  case WP_SET_TITLE:
+    if ((w = find_window (h->window)) && w->cl == cl) {
+      m.p.bytes[WP_TITLE - 1] = 0;
+      set_text (w->title, WP_TITLE, (char *) m.p.bytes);
+      damage (title_rect (w));  notify_info (WP_E_WIN_CHANGED, w);
+    }
+    break;
+  case WP_SET_ICON:
+    if ((w = find_window (h->window)) && w->cl == cl) { m.p.bytes[23] = 0;  set_text (w->icon, sizeof w->icon, (char *) m.p.bytes);  notify_info (WP_E_WIN_CHANGED, w); }
+    break;
+  case WP_RESIZE:
+    NEED (struct wp_size)
+    if ((w = find_window (h->window)) && w->cl == cl && framed (w) && w->state == WP_S_NORMAL && m.p.size.width < 4096 && m.p.size.height < 4096)
+      set_geometry (w, w->x, w->y, m.p.size.width, m.p.size.height);
+    break;
+  case WP_MOVE:
+    NEED (struct wp_point)
+    if ((w = find_window (h->window)) && w->cl == cl) { set_geometry (w, m.p.point.x, m.p.point.y, w->w, w->h);  if (w->kind == WP_K_DOCK) update_work (); }
+    break;
+  case WP_SET_STATE:
+    NEED (uint32_t)
+    if ((w = find_window (h->window)) && w->cl == cl && m.p.value <= WP_S_MAXIMISED) {
+      if (m.p.value == WP_S_NORMAL && w->state == WP_S_MINIMISED) set_state (w, w->before_min);       /* "normal" brings a minimised window back as it was */
+      else set_state (w, m.p.value);
+    }
+    break;
+  case WP_CLOSE:
+    if ((w = find_window (h->window)) && w->cl == cl) window_destroy (w);
+    break;
+  case WP_LIST:
+    for (int i = 0; i < nstack; i++)
+      if (stack[i]->kind == WP_K_NORMAL) { struct wp_wininfo inf;  fill_info (stack[i], &inf);  send_msg (cl, WP_E_WIN_ADDED, stack[i]->id, h->serial, &inf, sizeof inf); }
+    send_msg (cl, WP_E_LIST_END, 0, h->serial, 0, 0);
+    break;
+  case WP_SUBSCRIBE: cl->subscribed = 1;  break;
+  case WP_ACTIVATE:  if ((w = find_window (h->window)) && w->kind == WP_K_NORMAL) window_activate (w);  break;
+  case WP_MINIMISE:  if ((w = find_window (h->window)) && w->kind == WP_K_NORMAL) set_state (w, WP_S_MINIMISED);  break;
+  case WP_ASK_CLOSE: if ((w = find_window (h->window)) && w->kind == WP_K_NORMAL) close_request (w);  break;
+  default: break;                                       /* (a request of a newer version: ignored) */
+  }
+}
+
+static void read_client (struct client *cl) {
+  int k = read (cl->fd, cl->in + cl->inlen, sizeof cl->in - cl->inlen);
+  if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR)) { cl->dead = 1;  return; }
+  if (k < 0) return;
+  cl->inlen += k;
+  while (!cl->dead && cl->inlen >= (int) sizeof (struct wp_header)) {
+    struct wp_header h;
+    memcpy (&h, cl->in, sizeof h);
+    if (h.length > WP_MAXPAYLOAD) { cl->dead = 1;  break; }
+    int total = sizeof h + h.length;
+    if (cl->inlen < total) break;
+    handle (cl, &h, cl->in + sizeof h);
+    memmove (cl->in, cl->in + total, cl->inlen - total);
+    cl->inlen -= total;
+  }
+}
+
+static void new_client (int listener) {
+  int fd = accept (listener, 0, 0);
+  if (fd < 0) return;
+  for (int i = 0; i < MAXCLIENT; i++)
+    if (!clients[i].used) {
+      memset (&clients[i], 0, sizeof clients[i]);
+      clients[i].used = 1;  clients[i].fd = fd;
+      fcntl (fd, F_SETFL, O_NONBLOCK);
+      return;
+    }
+  close (fd);                                          /* no place: the client sees the end of the stream */
+}
+
+static void reap (void) {                              /* clients that are gone or were dropped: their windows go with them */
+  for (int i = 0; i < MAXCLIENT; i++) {
+    struct client *cl = &clients[i];
+    if (!cl->used || !cl->dead) continue;
+    for (int j = 0; j < MAXWIN; j++) if (wins[j].used && wins[j].cl == cl) window_destroy (&wins[j]);
+    close (cl->fd);
+    cl->used = 0;
+    if (verbose) fprintf (stderr, "winsrv: client '%s' is gone\n", cl->name);
+  }
+}
+@
+
+\subsection{The main loop}
+
+One [[poll]] over the listening socket, the input device and the clients; no threads. With damage waiting, the time-out is what is left of the 16~ms since the last picture; without,
+the loop sleeps until something happens. The order in one pass: new connections, input, the clients' requests, the pending pointer event, and then the picture.
+
+<<winsrv.c: main>>=
+static volatile int stop;
+static void on_term (int signo) { stop = 1; }
+
+int main (int argc, char **argv) {
+  for (int i = 1; i < argc; i++) {
+    if (!strcmp (argv[i], "-v")) verbose = 1;                    /* say what happens to the windows */
+    else if (!strcmp (argv[i], "-l") && i + 1 < argc) {          /* messages to a file (a daemon has no terminal that anyone looks at) */
+      int fd = open (argv[++i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) { dup2 (fd, 1);  dup2 (fd, 2);  close (fd);  setvbuf (stdout, 0, _IOLBF, 0); }
+    }
+    else { printf ("usage: winsrv [-v] [-l logfile]\n");  return 2; }
+  }
+  struct sigaction sa;                                   /* SIGTERM ends the loop (no SA_RESTART: poll must return); a client that goes away must not kill us */
+  memset (&sa, 0, sizeof sa);
+  sa.sa_handler = on_term;
+  sigaction (SIGTERM, &sa, 0);
+  sigaction (SIGINT, &sa, 0);
+  signal (SIGPIPE, SIG_IGN);
+
+  int input = open ("/dev/input", O_RDONLY | O_NONBLOCK);
+  int fb = open ("/dev/fb0", O_RDWR);
+  struct var_info var;  struct fix_info fix;
+  if (input < 0 || fb < 0 || ioctl (fb, FBIOGET_VSCREENINFO, &var) || ioctl (fb, FBIOGET_FSCREENINFO, &fix)) { printf ("winsrv: no screen or no input device\n");  return 1; }
+  if (var.bits_per_pixel != 32 || var.red.offset != 16 || var.green.offset != 8 || var.blue.offset != 0) { printf ("winsrv: the screen is not XRGB8888\n");  return 1; }
+  if (ioctl (fb, FBIOULIX_TAKE, 0) != 0) { printf ("winsrv: cannot take the screen (is winsrv running already?)\n");  return 1; }
+  ioctl (input, INPUT_GETLAYOUT, &layout);
+  sw = var.xres;  sh = var.yres;  spitch = fix.line_length;
+  screen = mmap (0, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
+  back = malloc ((size_t) sw * sh * 4);
+  if (screen == MAP_FAILED || !back) { printf ("winsrv: no memory\n");  return 1; }
+
+  mkdir ("/var", 0755);  mkdir ("/var/run", 0755);
+  struct sockaddr_un name;
+  memset (&name, 0, sizeof name);
+  name.sun_family = AF_UNIX;
+  strcpy (name.sun_path, WP_SOCKET);
+  unlink (WP_SOCKET);                                    /* (a name left by a crash) */
+  int listener = socket (AF_UNIX, SOCK_STREAM, 0);
+  if (listener < 0 || bind (listener, (struct sockaddr *) &name, sizeof name) != 0 || listen (listener, 4) != 0) { printf ("winsrv: cannot listen on %s\n", WP_SOCKET);  return 1; }
+
+  work = (struct rect) { 0, 0, sw, sh };
+  mx = sw / 2;  my = sh / 2;
+  damage (work);
+  picture ();
+  printf ("winsrv: %d x %d, keyboard layout %d, clients connect to %s\n", sw, sh, layout, WP_SOCKET);
+  fflush (stdout);
+
+  while (!stop) {
+    struct pollfd p[2 + MAXCLIENT];
+    struct client *of[2 + MAXCLIENT];
+    int n = 0;
+    p[n] = (struct pollfd) { listener, POLLIN, 0 };  of[n++] = 0;
+    p[n] = (struct pollfd) { input, POLLIN, 0 };     of[n++] = 0;
+    for (int i = 0; i < MAXCLIENT; i++)
+      if (clients[i].used) { p[n] = (struct pollfd) { clients[i].fd, POLLIN | (clients[i].outlen ? POLLOUT : 0), 0 };  of[n++] = &clients[i]; }
+    int timeout = -1;
+    if (ndmg) { uint32_t since = now_ms () - last_picture;  timeout = since >= FRAME_MS ? 0 : FRAME_MS - since; }
+    if (poll (p, n, timeout) < 0) continue;              /* (a signal: look at "stop") */
+    for (int i = 0; i < n; i++) {
+      if (of[i]) {
+        if (p[i].revents & POLLOUT) out_flush (of[i]);
+        if (p[i].revents & (POLLIN | POLLHUP | POLLERR)) read_client (of[i]);
+      } else if (i == 0 && (p[i].revents & POLLIN)) new_client (listener);
+      else if (i == 1 && (p[i].revents & POLLIN)) read_input (input);
+    }
+    flush_move ();
+    reap ();
+    if (ndmg && now_ms () - last_picture >= FRAME_MS) picture ();
+  }
+  for (int i = 0; i < MAXWIN; i++) if (wins[i].used) { buffer_drop (&wins[i].cur);  buffer_drop (&wins[i].nxt); }
+  for (int i = 0; i < MAXCLIENT; i++) if (clients[i].used) close (clients[i].fd);
+  close (listener);
+  unlink (WP_SOCKET);
+  printf ("winsrv: stopped\n");
+  return 0;                                              /* the kernel gives the console back */
+}
+@
+
+<<libc/winsrv.c>>=
+<<winsrv.c: includes and constants>>
+<<winsrv.c: rectangles and damage>>
+<<winsrv.c: windows>>
+<<winsrv.c: buffers>>
+<<winsrv.c: clients>>
+<<winsrv.c: focus, geometry and state>>
+<<winsrv.c: creating windows>>
+<<winsrv.c: painting>>
+<<winsrv.c: hit test>>
+<<winsrv.c: keys>>
+<<winsrv.c: the pointer>>
+<<winsrv.c: requests>>
+<<winsrv.c: main>>
+@
+
+\section{The library of a client (\texttt{libwin})}
+\label{sec:winsrv:lib}
+
+A client is one thread and one socket. [[win.c]] keeps a small queue of the messages that have arrived, so that [[win_create]] can wait for its answer without losing an event that arrives first.
+The interface is a handful of functions:
+
+\begin{itemize}
+\item [[win_connect (name)]] connects and says hello; the answer gives the screen size ([[win_screen]]).
+\item [[win_create (kind, x, y, w, h, title)]] asks for a window and waits (at most five seconds); the result has [[pixels]] (XRGB8888), [[pitch]] in bytes, and the size.
+\item [[win_damage (win, x, y, w, h)]] says that this rectangle of the buffer is finished.
+\item [[win_next (&msg, timeout_ms)]] gives the next message (1), or 0 after the time-out, or $-1$ when the server has gone. [[win_fd]] is the socket for a program that has other things to wait for.
+A [[WP_E_CONFIGURE]] with a new buffer has been \emph{applied} when [[win_next]] returns it: [[pixels]] and the size of the [[win]] already name the new buffer.
+\item [[win_set_title]], [[win_set_icon]], [[win_move]], [[win_resize]], [[win_set_state]], [[win_close]], and the shell requests [[win_send]] (a message without payload for another window:
+[[WP_ACTIVATE]], [[WP_MINIMISE]], [[WP_ASK_CLOSE]]), [[win_list]], [[win_subscribe]].
+\end{itemize}
+
+<<libc/win.h>>=
+/* The library of a client of the window server (chapter "The Window Server" of lit/winsrv.nw). */
+#ifndef WIN_H
+#define WIN_H
+#include <stddef.h>
+#include "winproto.h"
+
+struct win {
+    uint32_t id;
+    int kind, state, focused;
+    int width, height, pitch;       /* of the buffer, which is the client area; pitch in bytes */
+    uint32_t gen;                   /* of the buffer: the number that DAMAGE must carry (win_damage does it) */
+    uint32_t *pixels;               /* XRGB8888; draw here, then win_damage */
+    size_t mapped;
+    void *user;                     /* for the program */
+};
+
+int  win_connect (const char *name);                        /* 0, or -1 (errno; no server) */
+int  win_fd (void);
+const struct wp_welcome *win_screen (void);                 /* screen size, work area, keyboard layout */
+struct win *win_create (int kind, int x, int y, int w, int h, const char *title);   /* x, y: WP_AUTO lets the server choose; NULL if refused */
+void win_damage (struct win *w, int x, int y, int cw, int ch);
+void win_set_title (struct win *w, const char *title);
+void win_set_icon (struct win *w, const char *icon);
+void win_move (struct win *w, int x, int y);
+void win_resize (struct win *w, int cw, int ch);            /* the answer is a CONFIGURE event */
+void win_set_state (struct win *w, int state);
+void win_close (struct win *w);                             /* the window is destroyed and the struct freed */
+int  win_next (struct wp_msg *m, int timeout_ms);           /* 1: a message, 0: time-out, -1: the server has gone; timeout -1: wait for ever */
+struct win *win_find (uint32_t id);
+int  win_send (int type, uint32_t window);                  /* a request without payload for a window (the shell requests) */
+int  win_list (void);                                       /* WP_LIST: the answers come as WIN_ADDED events, then LIST_END */
+int  win_subscribe (void);
+void win_disconnect (void);
+#endif
+@
+
+<<libc/win.c>>=
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include "ushm.h"
+#include "win.h"
+
+#define QUEUE 24
+static int sock = -1;
+static uint32_t serial;
+static struct wp_welcome screen_info;
+static struct wp_msg queue[QUEUE];
+static int qhead, qcount;
+static unsigned char rbuf[2 * (sizeof (struct wp_msg) + 16)];
+static int rlen;
+#define MAXWINS 16
+static struct win *wins[MAXWINS];
+
+static int write_all (const void *buf, int n) {
+  const char *p = buf;
+  while (n > 0) {
+    int k = write (sock, p, n);
+    if (k < 0 && errno == EINTR) continue;
+    if (k <= 0) return -1;
+    p += k;  n -= k;
+  }
+  return 0;
+}
+static int send_req (int type, uint32_t window, uint32_t sr, const void *payload, int len) {
+  struct wp_header h = { type, len, window, sr, 0 };
+  char buf[sizeof h + WP_MAXPAYLOAD];
+  memcpy (buf, &h, sizeof h);
+  if (len) memcpy (buf + sizeof h, payload, len);
+  return write_all (buf, sizeof h + len);          /* one write: a message is never mixed with another */
+}
+
+/* Cut what has been read into messages. 1: at least one more is in the queue. */
+static int parse (void) {
+  int got = 0;
+  while (rlen >= (int) sizeof (struct wp_header) && qcount < QUEUE) {
+    struct wp_header h;
+    memcpy (&h, rbuf, sizeof h);
+    if (h.length > WP_MAXPAYLOAD) return -1;
+    int total = sizeof h + h.length;
+    if (rlen < total) break;
+    struct wp_msg *m = &queue[(qhead + qcount) % QUEUE];
+    memset (m, 0, sizeof *m);
+    memcpy (m, rbuf, total);
+    qcount++;  got = 1;
+    memmove (rbuf, rbuf + total, rlen - total);
+    rlen -= total;
+  }
+  return got;
+}
+/* Read what is there (waiting at most timeout_ms) and cut it into messages. 1: something arrived, 0: nothing, -1: the server has gone. */
+static int fill (int timeout_ms) {
+  int got = parse ();                                   /* (a message may be waiting in the buffer from the last read) */
+  if (got) return got;
+  if (rlen == sizeof rbuf) return 0;
+  struct pollfd p = { sock, POLLIN, 0 };
+  int r = poll (&p, 1, timeout_ms);
+  if (r < 0) return errno == EINTR ? 0 : -1;
+  if (r == 0) return 0;
+  int k = read (sock, rbuf + rlen, sizeof rbuf - rlen);
+  if (k == 0 || (k < 0 && errno != EINTR && errno != EAGAIN)) return -1;
+  if (k < 0) return 0;
+  rlen += k;
+  return parse ();
+}
+static void pop (struct wp_msg *out, int i) {        /* the i-th message of the queue leaves it */
+  *out = queue[(qhead + i) % QUEUE];
+  for (int j = i; j + 1 < qcount; j++) queue[(qhead + j) % QUEUE] = queue[(qhead + j + 1) % QUEUE];
+  qcount--;
+}
+
+int win_connect (const char *name) {
+  struct sockaddr_un a;
+  memset (&a, 0, sizeof a);
+  a.sun_family = AF_UNIX;
+  strcpy (a.sun_path, WP_SOCKET);
+  sock = socket (AF_UNIX, SOCK_STREAM, 0);
+  if (sock < 0) return -1;
+  if (connect (sock, (struct sockaddr *) &a, sizeof a) != 0) { close (sock);  sock = -1;  return -1; }
+  struct wp_hello hello = { WP_VERSION, getpid (), "" };
+  strncpy (hello.name, name, sizeof hello.name - 1);
+  if (send_req (WP_HELLO, 0, ++serial, &hello, sizeof hello) < 0) return -1;
+  for (int tries = 0; tries < 50; tries++) {          /* the welcome (5 s) */
+    for (int i = 0; i < qcount; i++)
+      if (queue[(qhead + i) % QUEUE].h.type == WP_E_WELCOME) { struct wp_msg m;  pop (&m, i);  screen_info = m.p.welcome;  return 0; }
+    if (fill (100) < 0) return -1;
+  }
+  return -1;
+}
+int win_fd (void) { return sock; }
+const struct wp_welcome *win_screen (void) { return &screen_info; }
+void win_disconnect (void) { if (sock >= 0) close (sock);  sock = -1;  qcount = 0;  rlen = 0; }
+
+struct win *win_find (uint32_t id) {
+  for (int i = 0; i < MAXWINS; i++) if (wins[i] && wins[i]->id == id) return wins[i];
+  return 0;
+}
+
+/* map the buffer of a CREATED or CONFIGURE message; 0 if it cannot be opened (the server has made a newer one) */
+static int map_buffer (struct win *w, const struct wp_buffer *b) {
+  int fd = ushm_open (b->shm, 0, 0);
+  if (fd < 0) return -1;
+  size_t bytes = ((size_t) b->pitch * b->height + 4095) / 4096 * 4096;
+  void *p = mmap (0, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close (fd);
+  if (p == MAP_FAILED) return -1;
+  if (w->pixels) munmap (w->pixels, w->mapped);
+  w->pixels = p;  w->mapped = bytes;  w->width = b->width;  w->height = b->height;  w->pitch = b->pitch;  w->gen = b->gen;
+  return 0;
+}
+
+struct win *win_create (int kind, int x, int y, int cw, int ch, const char *title) {
+  struct wp_create rq;
+  memset (&rq, 0, sizeof rq);
+  rq.kind = kind;  rq.x = x;  rq.y = y;  rq.width = cw;  rq.height = ch;
+  strncpy (rq.title, title, WP_TITLE - 1);
+  uint32_t sr = ++serial;
+  if (send_req (WP_CREATE, 0, sr, &rq, sizeof rq) < 0) return 0;
+  for (int tries = 0; tries < 50; tries++) {
+    for (int i = 0; i < qcount; i++) {
+      struct wp_msg *q = &queue[(qhead + i) % QUEUE];
+      if ((q->h.type != WP_E_CREATED && q->h.type != WP_E_ERROR) || q->h.serial != sr) continue;
+      struct wp_msg m;
+      pop (&m, i);
+      if (m.h.type == WP_E_ERROR) return 0;
+      struct win *w = calloc (1, sizeof *w);
+      if (!w) return 0;
+      w->id = m.h.window;  w->kind = m.p.configure.kind;  w->state = m.p.configure.state;
+      if (map_buffer (w, &m.p.configure.buf) < 0) { win_send (WP_CLOSE, w->id);  free (w);  return 0; }
+      for (int j = 0; j < MAXWINS; j++) if (!wins[j]) { wins[j] = w;  break; }
+      return w;
+    }
+    if (fill (100) < 0) return 0;
+  }
+  return 0;
+}
+
+void win_damage (struct win *w, int x, int y, int cw, int ch) {
+  struct wp_damage d = { x, y, cw, ch, w->gen };
+  send_req (WP_DAMAGE, w->id, 0, &d, sizeof d);
+}
+void win_set_title (struct win *w, const char *t) { char b[WP_TITLE] = ""; strncpy (b, t, WP_TITLE - 1);  send_req (WP_SET_TITLE, w->id, 0, b, WP_TITLE); }
+void win_set_icon (struct win *w, const char *t) { char b[24] = ""; strncpy (b, t, 23);  send_req (WP_SET_ICON, w->id, 0, b, 24); }
+void win_move (struct win *w, int x, int y) { struct wp_point p = { x, y };  send_req (WP_MOVE, w->id, 0, &p, sizeof p); }
+void win_resize (struct win *w, int cw, int ch) { struct wp_size s = { cw, ch };  send_req (WP_RESIZE, w->id, 0, &s, sizeof s); }
+void win_set_state (struct win *w, int state) { uint32_t s = state;  send_req (WP_SET_STATE, w->id, 0, &s, 4); }
+int  win_send (int type, uint32_t window) { return send_req (type, window, 0, 0, 0); }
+int  win_list (void) { return send_req (WP_LIST, 0, ++serial, 0, 0); }
+int  win_subscribe (void) { return send_req (WP_SUBSCRIBE, 0, 0, 0, 0); }
+void win_close (struct win *w) {
+  send_req (WP_CLOSE, w->id, 0, 0, 0);
+  for (int i = 0; i < MAXWINS; i++) if (wins[i] == w) wins[i] = 0;
+  if (w->pixels) munmap (w->pixels, w->mapped);
+  free (w);
+}
+
+int win_next (struct wp_msg *m, int timeout_ms) {
+  for (;;) {
+    if (qcount == 0) {
+      int r = fill (timeout_ms);
+      if (r <= 0) return r;
+      continue;
+    }
+    pop (m, 0);
+    struct win *w = win_find (m->h.window);
+    if (m->h.type == WP_E_FOCUS && w) w->focused = m->p.value != 0;
+    if (m->h.type == WP_E_CONFIGURE && w) {
+      w->state = m->p.configure.state;
+      if (m->p.configure.buf.gen != w->gen && map_buffer (w, &m->p.configure.buf) < 0) continue;     /* a buffer that is gone: a newer CONFIGURE follows */
+    }
+    return 1;
+  }
+}
+@
+
+\section{LVGL in a window (\texttt{lvwin})}
+\label{sec:winsrv:lvwin}
+
+[[lvwin_create (title, w, h)]] makes a window, a display of LVGL that draws into the window's buffer ([[lvport]], chapter \ref{ch:gui}), and the Open Sans font and the theme (once). It returns a
+[[struct lvwin]] with [[screen]], the LVGL object to put widgets on. [[lvwin_loop ()]] is the event loop: it asks LVGL when it wants to be called again ([[lv_timer_handler]]),
+waits for the socket for that long, and passes the events on: input to [[lvport_event]], a new buffer to [[lvport_resize]], a close request to the window's [[on_close]] (the default closes the window).
+The loop ends when the last window is closed, when [[lvwin_quit]] is called, or when the server goes away.
+
+A program with several windows (the panel with its menu) sets the active display with [[lvwin_activate]] before it builds widgets on another window. [[lvwin_on_message]] sees every message first
+(for the shell events of a panel); if it returns non-zero the message is done. Damage goes to the server as the union of one refresh, as [[lvport]] reports it.
+
+<<libc/lvwin.h>>=
+/* LVGL in a window of the window server (chapter "The Window Server" of lit/winsrv.nw): a client in about thirty lines. */
+#ifndef LVWIN_H
+#define LVWIN_H
+#include "win.h"
+#include "gui/lvport.h"
+
+struct lvwin {
+    struct win *win;
+    struct lvport port;
+    lv_obj_t *screen;                                       /* put the widgets on this */
+    int (*on_close)(struct lvwin *lw);                      /* the user asked to close: return non-zero to let it happen (default: yes) */
+    void *user;
+};
+
+struct lvwin *lvwin_create (const char *title, int w, int h);                       /* a normal window; NULL if no server or no memory */
+struct lvwin *lvwin_create_kind (int kind, int x, int y, int w, int h, const char *title);
+void lvwin_activate (struct lvwin *lw);                     /* new widgets belong to this window's display */
+void lvwin_close (struct lvwin *lw);
+void lvwin_quit (void);                                     /* the loop returns */
+int  lvwin_loop (void);                                     /* 0 when it ends normally, -1 when the server has gone */
+void lvwin_on_message (int (*fn)(struct lvwin *lw, const struct wp_msg *m));      /* lw may be NULL (a message about no window of ours) */
+lv_font_t *lvwin_font (int px, int bold);                   /* Open Sans, cached; the UI uses 15 */
+#endif
+@
+
+<<libc/lvwin.c>>=
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lvwin.h"
+
+#define MAXLW 16
+static struct lvwin *lws[MAXLW];
+static int quit, connected;
+static int (*message_hook)(struct lvwin *, const struct wp_msg *);
+static struct lvport_ttf ttf[2];
+static int ttf_tried[2];
+
+lv_font_t *lvwin_font (int px, int bold) {
+  static const char *file[2] = { "/usr/share/fonts/OpenSans-Regular.ttf", "/usr/share/fonts/OpenSans-Bold.ttf" };
+  static lv_font_t *cache[2][4];  static int cached_px[2][4];
+  bold = bold != 0;
+  for (int i = 0; i < 4; i++) if (cache[bold][i] && cached_px[bold][i] == px) return cache[bold][i];
+  if (!ttf_tried[bold]) { ttf_tried[bold] = 1;  if (lvport_ttf_load (&ttf[bold], file[bold]) < 0) ttf[bold].data = 0; }
+  if (!ttf[bold].data) return 0;
+  for (int i = 0; i < 4; i++)
+    if (!cache[bold][i]) { cache[bold][i] = lvport_ttf_font (&ttf[bold], px);  cached_px[bold][i] = px;  return cache[bold][i]; }
+  return 0;
+}
+
+static void damaged (void *arg, const struct gui_rect *r) {
+  struct lvwin *lw = arg;
+  win_damage (lw->win, r->x1, r->y1, r->x2 - r->x1 + 1, r->y2 - r->y1 + 1);
+}
+
+struct lvwin *lvwin_create_kind (int kind, int x, int y, int w, int h, const char *title) {
+  if (!connected) {
+    if (win_connect ("lvwin") < 0) return 0;
+    connected = 1;
+  }
+  struct win *win = win_create (kind, x, y, w, h, title);
+  if (!win) return 0;
+  struct lvwin *lw = calloc (1, sizeof *lw);
+  if (!lw) { win_close (win);  return 0; }
+  lw->win = win;  win->user = lw;
+  if (lvport_init (&lw->port, win->pixels, win->width, win->height, win->pitch, damaged, lw) < 0) { win_close (win);  free (lw);  return 0; }
+  lv_font_t *f = lvwin_font (15, 0);
+  if (f) lvport_theme (&lw->port, f, 0);
+  lw->screen = lv_display_get_screen_active (lw->port.disp);
+  lv_display_set_default (lw->port.disp);
+  for (int i = 0; i < MAXLW; i++) if (!lws[i]) { lws[i] = lw;  break; }
+  return lw;
+}
+struct lvwin *lvwin_create (const char *title, int w, int h) { return lvwin_create_kind (WP_K_NORMAL, WP_AUTO, WP_AUTO, w, h, title); }
+void lvwin_activate (struct lvwin *lw) { lv_display_set_default (lw->port.disp); }
+void lvwin_quit (void) { quit = 1; }
+void lvwin_on_message (int (*fn)(struct lvwin *, const struct wp_msg *)) { message_hook = fn; }
+
+void lvwin_close (struct lvwin *lw) {
+  for (int i = 0; i < MAXLW; i++) if (lws[i] == lw) lws[i] = 0;
+  win_close (lw->win);
+  lv_indev_delete (lw->port.pointer);  lv_indev_delete (lw->port.keypad);
+  lv_display_delete (lw->port.disp);
+  lv_group_delete (lw->port.group);
+  free (lw->port.drawbuf);
+  free (lw);
+  for (int i = 0; i < MAXLW; i++) if (lws[i]) return;
+  quit = 1;                                           /* the last window is gone */
+}
+
+static struct lvwin *of_window (uint32_t id) { struct win *w = win_find (id);  return w ? w->user : 0; }
+
+static void dispatch (const struct wp_msg *m) {
+  struct lvwin *lw = of_window (m->h.window);
+  if (message_hook && message_hook (lw, m)) return;
+  if (!lw) return;
+  switch (m->h.type) {
+  case WP_E_INPUT:
+    if (m->p.input.ev.type == GEV_KEY && m->p.input.ev.key == 0) break;      /* Shift, F5 and the like: nothing for a widget */
+    lvport_event (&lw->port, &m->p.input.ev);
+    break;
+  case WP_E_LEAVE: {                                                          /* a pointer outside of everything: widgets lose the hover */
+    struct guievent e = { GEV_POINTER, 0, -1, -1, 0, 0, 0, 0 };
+    lvport_event (&lw->port, &e);
+    break; }
+  case WP_E_CONFIGURE:
+    if ((int) lw->port.width != lw->win->width || lw->port.height != lw->win->height || lw->port.pixels != (uint8_t *) lw->win->pixels)
+      lvport_resize (&lw->port, lw->win->pixels, lw->win->width, lw->win->height, lw->win->pitch);
+    break;
+  case WP_E_CLOSE_REQ:
+    if (!lw->on_close || lw->on_close (lw)) lvwin_close (lw);
+    break;
+  }
+}
+
+int lvwin_loop (void) {
+  struct wp_msg m;
+  while (!quit) {
+    uint32_t wait = lvport_run ();
+    if (wait > 1000) wait = 1000;
+    int r = win_next (&m, wait);
+    if (r < 0) return -1;
+    while (r > 0 && !quit) { dispatch (&m);  r = win_next (&m, 0); }
+    if (r < 0) return -1;
+  }
+  return 0;
+}
+@
+
+\section{The example client (\texttt{wintest})}
+\label{sec:winsrv:wintest}
+
+[[wintest [-l logfile] [-s] [title]]] opens a window of 400$\times$300 with a heading, a button, a label that counts the clicks, and a text field. Everything that happens is written as a line
+([[wintest: ...]]) to the log file (and to the terminal): created, focus gained or lost, each click, the text of the field when it changes, each new size, a close request. The test reads the file,
+because a program started as a daemon has no terminal that the test can see. With [[-s]] the program also plays the panel: it subscribes to the window list
+([[win_subscribe]], [[win_list]]), logs every [[WIN_ADDED]], [[WIN_CHANGED]] and [[WIN_REMOVED]], and its button asks the server to bring back the last window that it saw minimised
+([[WP_ACTIVATE]]), the way a task button of a panel does. The text field has a placeholder with umlauts, and a typed German umlaut shows in it (the test types one with
+[[sendkey]]).
+
+<<libc/wintest.c>>=
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include "lvwin.h"
+
+static FILE *logfile;
+static const char *title = "Wintest";
+static lv_obj_t *label, *field;
+static int clicks, shell;
+static uint32_t own_id, minimised;                      /* minimised: the last window of another program that the shell events showed minimised */
+
+static void say (const char *fmt, ...) {
+  va_list ap;
+  char line[200];
+  va_start (ap, fmt);
+  vsnprintf (line, sizeof line, fmt, ap);
+  va_end (ap);
+  printf ("wintest[%s]: %s\n", title, line);
+  fflush (stdout);
+  if (logfile) { fprintf (logfile, "wintest[%s]: %s\n", title, line);  fflush (logfile); }
+}
+
+static void on_click (lv_event_t *e) {
+  clicks++;
+  lv_label_set_text_fmt (label, "Clicked %d times", clicks);
+  say ("clicked %d", clicks);
+  if (minimised) { say ("activate %u", minimised);  win_send (WP_ACTIVATE, minimised);  minimised = 0; }
+}
+static void on_text (lv_event_t *e) { say ("text '%s'", lv_textarea_get_text (field)); }
+
+static int on_message (struct lvwin *lw, const struct wp_msg *m) {
+  if (m->h.type == WP_E_FOCUS) say ("focus %u", m->p.value);
+  if (m->h.type == WP_E_CONFIGURE) say ("configure %u x %u state %u", m->p.configure.buf.width, m->p.configure.buf.height, m->p.configure.state);
+  if (m->h.type == WP_E_CLOSE_REQ) say ("close request");
+  if (m->h.type >= WP_E_WIN_ADDED && m->h.type <= WP_E_WIN_REMOVED) {
+    const struct wp_wininfo *i = &m->p.info;
+    say ("shell: %s %u '%s' state %u focused %u", m->h.type == WP_E_WIN_ADDED ? "added" : m->h.type == WP_E_WIN_CHANGED ? "changed" : "removed", i->id, i->title, i->state, i->focused);
+    if (i->id != own_id && m->h.type != WP_E_WIN_REMOVED && i->state == WP_S_MINIMISED) minimised = i->id;
+    if (i->id == minimised && i->state != WP_S_MINIMISED) minimised = 0;
+  }
+  return 0;
+}
+
+int main (int argc, char **argv) {
+  for (int i = 1; i < argc; i++) {
+    if (!strcmp (argv[i], "-l") && i + 1 < argc) logfile = fopen (argv[++i], "w");
+    else if (!strcmp (argv[i], "-s")) shell = 1;
+    else title = argv[i];
+  }
+  struct lvwin *lw = lvwin_create (title, 400, 300);
+  if (!lw) { say ("cannot create a window (is winsrv running?)");  return 1; }
+  lv_obj_t *heading = lv_label_create (lw->screen);
+  lv_label_set_text (heading, title);
+  const lv_font_t *bold = lvwin_font (22, 1);
+  if (bold) lv_obj_set_style_text_font (heading, bold, 0);
+  lv_obj_set_pos (heading, 20, 10);
+
+  lv_obj_t *button = lv_button_create (lw->screen);
+  lv_obj_set_pos (button, 20, 60);
+  lv_obj_set_size (button, 160, 40);
+  lv_obj_add_event_cb (button, on_click, LV_EVENT_CLICKED, 0);
+  lv_obj_t *text = lv_label_create (button);
+  lv_label_set_text (text, "Click me");
+  lv_obj_center (text);
+
+  label = lv_label_create (lw->screen);
+  lv_label_set_text (label, "No clicks yet");
+  lv_obj_set_pos (label, 20, 115);
+
+  field = lv_textarea_create (lw->screen);
+  lv_obj_set_pos (field, 20, 160);
+  lv_obj_set_size (field, 360, 100);
+  lv_textarea_set_placeholder_text (field, "Type here: \xc3\xa4\xc3\xb6\xc3\xbc\xc3\x9f");
+  lv_obj_add_event_cb (field, on_text, LV_EVENT_VALUE_CHANGED, 0);
+
+  lvwin_on_message (on_message);
+  own_id = lw->win->id;
+  if (shell) { win_subscribe ();  win_list (); }
+  say ("created %d x %d", lw->win->width, lw->win->height);
+  int r = lvwin_loop ();
+  say ("closed (%d)", r);
+  return 0;
+}
+@

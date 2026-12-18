@@ -191,3 +191,10 @@ keymap.h
 libc/shmtest.c
 libc/ushm.h
 libc/gktest.c
+libc/winproto.h
+libc/winsrv.c
+libc/win.h
+libc/win.c
+libc/lvwin.h
+libc/lvwin.c
+libc/wintest.c
