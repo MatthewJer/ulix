@@ -1,0 +1,58 @@
+# Licence check: Wi-Fi on the Raspberry Pi 4B, the CYW43455 (issue #79, spike, checked 2026-12-18)
+
+Nothing was imported, adapted or downloaded into the repository. This record covers (1) the firmware files that the driver will need at run time, (2) the BSD
+sources the driver will be modelled on, (3) the Linux sources that were read for facts. The report is section 81 of `ARM64-PORT.md`.
+
+## 1. Firmware files (data for the chip, not linked into the kernel)
+
+| file (repository `linux-firmware`, read 2026-12-18) | bytes | licence | decision |
+|---|---|---|---|
+| `cypress/cyfmac43455-sdio.bin` (`brcm/brcmfmac43455-sdio.bin`) | 616 233 | `LICENCE.cypress` (WHENCE: "Redistributable. See LICENCE.cypress", SPDX `LicenseRef-LICENCE.cypress`) | **not shipped**; the user fetches it |
+| `cypress/cyfmac43455-sdio.clm_blob` | 4 733 | the same | **not shipped**; the user fetches it |
+| `brcm/brcmfmac43455-sdio.raspberrypi,4-model-b.txt` (NVRAM) | 1 883 | the file header says `GPL-2.0+`, (C) 2018 Raspberry Pi (Trading) Ltd; WHENCE lists the group as GPL-2.0-only | not shipped either (it travels with the other two); GPL-2.0-or-later may be used under GPLv3, GPL-2.0-only could not be combined, but as separate data it is only aggregation |
+
+**What `LICENCE.cypress` allows** ("Cypress Wireless Connectivity Devices Driver End User Licence Agreement (source and binary distribution)", read in full): a
+non-exclusive, **non-transferable** licence under Cypress's copyright "to reproduce and distribute the Software in object code form only, solely for use in
+connection with Cypress integrated circuit products". It forbids modification, copying beyond the grant, reverse engineering and any use other than that
+purpose; the software stays Cypress's property; the licence ends if you break a term; export laws apply; no warranty. It is not an open-source licence.
+
+**Why the repository and the images do not contain them.** An Ulix image runs in qemu and on other boards where the files serve no Cypress chip, so the
+"solely for use with Cypress products" purpose is not met; "non-transferable" makes a hand-over by us to the user a question that is better avoided; the repository
+already treats the Broadcom boot files (`start4.elf`, `fixup4.dat`, the device tree) the same way (untracked directory `firmware/`, the user copies them).
+Shipping an unmodified, separate firmware file next to a GPLv3 system would not make the system a derived work (the kernel does not link it; it is data written to
+the chip), so GPLv3 is not the reason; the Cypress terms are. A script (`tools/fetch_wifi_firmware.sh`, to be written) fetches the three files from `linux-firmware`
+with a pinned commit and SHA-256 sums into the untracked `firmware-wifi/` and shows the licence name; the image build copies them to `/lib/firmware/brcm/` of the root
+file system if they exist. The user accepts the Cypress licence for himself when he fetches.
+
+## 2. BSD sources (the model for the driver)
+
+| source | licence | what we take (later, with the notice kept) |
+|---|---|---|
+| OpenBSD `sys/dev/ic/bwfm.c`, `bwfmvar.h`, `bwfmreg.h` (Copyright 2010-2016 Broadcom Corporation, 2016-2017 Patrick Wildt) | ISC | the order of the start steps, the iovar names, the layout of the escan and BCDC structures, the ioctl and event numbers, the NVRAM conversion, the CLM upload |
+| OpenBSD `sys/dev/sdmmc/if_bwfm_sdio.c`, `if_bwfm_sdio.h` (same authors) | ISC | backplane window, chip clock, firmware download, SDPCM framing, the sequence of the polling task |
+| NetBSD `sys/dev/ic/bwfm.c`, `sys/dev/sdmmc/if_bwfm_sdio.c` | the same ISC text (derived from the OpenBSD files) | read for differences (the firmware name search order; blob upload) |
+| FreeBSD | BSD-2-Clause | no in-tree driver for this chip (the SDIO bus code exists); an out-of-tree port of OpenBSD/NetBSD `bwfm` was reported on the freebsd-wireless list in March 2026; not read |
+
+What is **not** taken: the framework (`net80211`, `ieee80211_*`, mbufs, taskqs, `sdmmc` function layer). The host WPA handshake of the BSDs is not taken either; the
+plan uses the chip's own supplicant (`sup_wpa` = 1, `WLC_SET_WSEC_PMK`), which no BSD uses, so those two items come from Linux facts (below). If code is adapted later,
+the ISC notices of Broadcom Corporation and Patrick Wildt go into the chapter and into `THIRD-PARTY.md`, in the form that `third_party/LICENCE-CHECK-bsd-pi-audio.md`
+and the FreeBSD notices of `genet.c` use. ISC is compatible with GPLv3.
+
+## 3. Linux (GPL-2.0-only; facts only, no code, no names, no comments, no structure)
+
+| fact | source |
+|---|---|
+| the Wi-Fi chip is on the Arasan controller `mmc@7e300000` (`sdhci`), 4 bit, non-removable, child `wifi@1` (`brcm,bcm4329-fmac`); SD card on EMMC2 | `arch/arm/boot/dts/broadcom/bcm283x-rpi-wifi-bt.dtsi`, `bcm2711-rpi-4-b.dts` (GPL-2.0; facts) |
+| GIC SPI 126 for `sdhci` (and EMMC2) | `bcm2711.dtsi` |
+| `WL_ON` = line 1 of the firmware expansion GPIO (names `BT_ON, WL_ON, PWR_LED_OFF, GLOBAL_RESET, VDD_SD_IO_SEL, CAM_GPIO, SD_PWR_ON, SD_OC_N`), reached through the VideoCore | `bcm2711-rpi-4-b.dts`, `bcm2711-rpi.dtsi` (`raspberrypi,firmware-gpio`) |
+| pins GPIO 34 to 39 (group `emmc_gpio34`); ALT3 and pulls | named in the dts; the function value is from memory (**unchecked**) |
+| mailbox GPIO tags `0x00030041` / `0x00038041` and the offset 128 of the expansion GPIO | memory of `raspberrypi-exp-gpio.c` (**unchecked**) |
+| register quirks of the Arasan controller (32 bit access, a pause between writes) | memory of `sdhci-iproc.c` (**unchecked**) |
+| the firmware supplicant (`sup_wpa` = 1, `WLC_SET_WSEC_PMK` with a record of length, flags and a 64 byte key; flag 1 = passphrase), the `PSK_SUP` event, the `country` record | memory of `brcmfmac` (`cfg80211.c`, `fwil_types.h`); numbers 268 and the flag 1 are also in OpenBSD's `bwfmreg.h` |
+
+No Linux file was copied or kept. When a driver is written, the register and structure facts are taken from the OpenBSD headers wherever they exist there (almost
+everything above does), so that Linux stays a reading aid.
+
+## Status
+
+Report only. Open: the first board run settles the facts marked unchecked; each of them is then entered here with its source.
