@@ -631,4 +631,4 @@ owns the device). A [[play]] without [[-m]] while the mixer plays is heard inter
 The chapter for the book (issue \#78) has to make one point clear to a student: \emph{multiplexing a device is a program, not a kernel feature.} The device has one ring and one writer; the policy (who plays, how loud, at which rate)
 lives in a daemon that anyone can read and replace. The order in which to tell it: (1) what goes wrong with two writers; (2) the stream socket with a name as the way to reach a server (and why a pipe, a file and TCP to the
 local address do not fit); (3) the sum with saturation and why wrapping around is worse than clipping, shown with the numbers 30000 + 30000; (4) the output as long as the longest stream, and why silence is not made up;
-(5) the single loop whose clock is the blocking [[write]] to the device; (6) the test that proves it (the frame count). Everything for it exists in this chapter and in section 78 of [[ARM64-PORT.md]].
+(5) the single loop whose clock is the blocking [[write]] to the device; (6) the test that proves it (the frame count). Everything for it exists in this chapter and in section 79 of [[ARM64-PORT.md]].
