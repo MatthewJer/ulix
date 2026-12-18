@@ -178,6 +178,8 @@ audio.c
 audio.h
 audioring.h
 pwmaudio.c
+hdmiaudio.c
+hdmicalc.h
 libc/play.c
 libc/unixtest.c
 libc/mixcore.h

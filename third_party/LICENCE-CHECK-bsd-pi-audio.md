@@ -16,4 +16,4 @@ Facts that are not in the datasheet and come from general knowledge of the BCM28
 
 ## Addendum 2026-12-18: HDMI audio (issue #74)
 
-Nothing imported. FreeBSD (`bcm2835_audio.c` patches D43399) and NetBSD (`vcaudio`) reach HDMI audio only through VCHIQ. Linux `vc4_hdmi.c` (GPL-2.0-only) was read for register offsets and addresses only (recorded in ARM64-PORT.md section 78); no code taken. Circle (GPL-3.0) not read. Result: no licensed model, no driver written.
+Nothing imported. FreeBSD (`bcm2835_audio.c` patches D43399) and NetBSD (`vcaudio`) reach HDMI audio only through VCHIQ. Linux (GPL-2.0-only) was read for register facts only; the driver of 2026-12-18 and the table of facts are in `LICENCE-CHECK-hdmi-audio.md`. Circle (GPL-3.0) not read.

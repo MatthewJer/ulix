@@ -106,7 +106,7 @@ if [ "$1" = "--job" ]; then
         usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbaudio) python3 tools/usbaudio_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         input) python3 tools/input_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
-        audio) { mkdir -p gen && cc -Wall -Werror -I. -o gen/audio_ring_test tools/audio_ring_test.c && gen/audio_ring_test && python3 tools/audio_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
+        audio) { mkdir -p gen && cc -Wall -Werror -I. -o gen/audio_ring_test tools/audio_ring_test.c && gen/audio_ring_test && cc -Wall -Werror -I. -o gen/hdmi_audio_test tools/hdmi_audio_test.c && gen/hdmi_audio_test && python3 tools/audio_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
         mixer) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/mixcore_test tools/mixcore_test.c -lm && gen/mixcore_test && python3 tools/mixer_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
         fbmap) python3 tools/fbmap_test.py kernel8-shell.img sd.img > "$log" 2>&1 ;;
         dtram) sh tools/dt_host_test.sh > "$log" 2>&1 ;;

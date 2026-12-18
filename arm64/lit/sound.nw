@@ -20,10 +20,9 @@ samples to the firmware of the graphics processor (VCHIQ), which this project ex
 new code, written from the \emph{BCM2711 ARM Peripherals} datasheet (PWM, DMA, GPIO, [[PACTL_CS]]); the clock manager registers, which the
 datasheet leaves out, are the well-known ones of the BCM2835.
 
-\paragraph{HDMI audio.} The HDMI core of the BCM2711 (audio FIFO, clock regeneration, infoframe) can also take samples by DMA. Issue \#74 asked for a
-driver; it was not written. No BSD kernel has one (they use VCHIQ), Circle is GPL-3.0, the Linux driver is GPL-2.0-only, the datasheet leaves HDMI out, and
-qemu has no HDMI core. A driver would plug in like [[pwmaudio.c]], chosen by [[audio=hdmi]]; what is known and what the board has to show first is in
-section~80 of [[ARM64-PORT.md]].
+\paragraph{HDMI audio.} The HDMI core of the BCM2711 takes samples by DMA as well. Issue \#74 asked for a driver. The registers are not in the datasheet and no BSD kernel
+has a driver (they use VCHIQ); the Linux driver is GPL-2.0-only and was read for facts only. The driver [[hdmiaudio.c]] (section~\ref{src:hdmiaudio.c}) plugs in like [[pwmaudio.c]]; it was written from those facts and
+the public standards, and \textbf{has never run on a board}. The record of the sources is [[third_party/LICENCE-CHECK-hdmi-audio.md]], the board checklist is in section~80 of [[ARM64-PORT.md]].
 
 \section{The ring buffer}
 \label{src:audioring.h}
@@ -85,8 +84,9 @@ control transfer, which a process may wait for and the timer, where a sound ofte
 #define OUTPUT_NULL 0                      // what struct audio_stat says about the driver at work
 #define OUTPUT_PWM  1
 #define OUTPUT_USB  2
+#define OUTPUT_HDMI 3
 
-struct audio_stat { unsigned int rate, played, underruns, running, output; };   // frames fetched, short periods, 1: output runs, OUTPUT_*
+struct audio_stat { unsigned int rate, played, underruns, running, output; };   // frames fetched, short periods, 1: output runs, OUTPUT_* (0 null, 1 PWM, 2 USB, 3 HDMI)
 
 struct audio_driver {
   const char *name;
@@ -94,6 +94,7 @@ struct audio_driver {
   int  (*start) (int rate);                // 0: running
   void (*stop) (void);
   void (*dump) (void);
+  void (*irq) (void);                      // the DMA interrupt of the board's output (0: the driver has none)
 };
 
 extern int audio_irq;                      // interrupt number of the DMA channel, 0: none
@@ -105,9 +106,10 @@ int  audio_get_rate (void);
 void audio_stat_get (struct audio_stat *s);
 void audio_tick (void);                    // from the timer, 100 times a second
 int  audio_period (unsigned int *frames);  // for the driver: the next period; 0: stop now
-void audio_pwm_irq (void);
+void audio_pwm_irq (void);                 // the DMA interrupt: audio.c passes it to the driver at work
 void audio_driver_gone (const struct audio_driver *d);   // the hardware of d was taken away (a USB headset)
 const struct audio_driver *pwm_probe (void);   // 0: this machine has no PWM audio
+const struct audio_driver *hdmi_probe (int forced);   // 0: no HDMI core, or no monitor in HDMI mode (forced: audio=hdmi, the monitor is not asked)
 const struct audio_driver *usbaudio_probe (void);   // 0: no USB audio device is plugged in now
 void usbaudio_set_rate (int rate);         // usbaudio.c: the rate for the next sound
 extern void pipe_wake (void);              // pipes.c: the writers that sleep look again
@@ -124,7 +126,9 @@ four periods, or, for a short sound, when nothing has been written for a few tim
 #include "audioring.h"
 
 static struct audio_ring ring;
-static const struct audio_driver *board;   // the output of the machine itself (PWM or null)
+static const struct audio_driver *board;   // the output of the machine itself (HDMI, PWM or null)
+static const struct audio_driver *spare;   // the jack, if HDMI is the board's output: used when HDMI does not start
+static int forced_hdmi;                    // audio=hdmi: HDMI wins over a USB device, too
 static const struct audio_driver *drv;     // the output of the sound that plays now (or played last)
 static struct audio_stat st = { 48000, 0, 0, 0, 0 };
 static int quiet_periods;                  // periods in a row without any frame
@@ -135,9 +139,28 @@ static int ncarry;
 
 <<the null driver>>
 
+// is this word on the kernel command line?
+extern const char *plat_cmdline (void);    // dt.c
+static int cmdline_has_word (const char *want) {
+  const char *p = plat_cmdline ();
+  while (*p) {
+    while (*p == ' ') p++;
+    const char *w = p;
+    while (*p && *p != ' ') p++;
+    const char *q = want;
+    while (w < p && *q && *w == *q) { w++; q++; }
+    if (w == p && !*q) return 1;
+  }
+  return 0;
+}
+
 void audio_open (void) {
   if (!board) {                            // the first open looks for the hardware of the board
-    board = pwm_probe ();
+    forced_hdmi = cmdline_has_word ("audio=hdmi");
+    if (!cmdline_has_word ("audio=pwm")) board = hdmi_probe (forced_hdmi);      // the order of the choice is explained in the text
+    const struct audio_driver *jack = pwm_probe ();
+    if (board) spare = jack;
+    else board = jack;
     if (!board) board = &null_driver;
     drv = board;  st.output = drv->kind;
     printf ("audio: driver %s\n", drv->name);
@@ -146,14 +169,21 @@ void audio_open (void) {
 }
 
 static void start (void) {
-  const struct audio_driver *want = usbaudio_probe ();
+  const struct audio_driver *want = forced_hdmi && board->kind == OUTPUT_HDMI ? 0 : usbaudio_probe ();
   if (!want) want = board;
   if (want != drv) { drv = want;  printf ("audio: driver %s\n", drv->name); }
   st.output = drv->kind;
   quiet_periods = 0;  ticks_since_period = 0;
   st.running = 1;
   printf ("audio: start, %u Hz, %u frames waiting\n", st.rate, ring_count (&ring));
-  if (drv->start (st.rate) != 0) { printf ("audio: the driver did not start\n");  st.running = 0;  broken = 1;  ring.tail = ring.head; }
+  int failed = drv->start (st.rate) != 0;
+  if (failed && drv == board && spare) {                         // HDMI would not start: try the jack, once
+    printf ("audio: %s did not start, trying %s\n", drv->name, spare->name);
+    board = spare;  spare = 0;  forced_hdmi = 0;
+    drv = board;  st.output = drv->kind;
+    failed = drv->start (st.rate) != 0;
+  }
+  if (failed) { printf ("audio: the driver did not start\n");  st.running = 0;  broken = 1;  ring.tail = ring.head; }
 }
 
 static void stop (void) {
@@ -205,6 +235,8 @@ void audio_tick (void) {
     stop ();
   }
 }
+
+void audio_pwm_irq (void) { if (drv && drv->irq) drv->irq (); }       // (the name is older than the HDMI driver)
 
 int audio_idle (void) { return !st.running && ring_count (&ring) == 0; }
 void audio_set_rate (int rate) { st.rate = rate;  usbaudio_set_rate (rate); }
@@ -398,7 +430,7 @@ static void pwm_stop (void) {
   PWM_CTL = 0;
 }
 
-void audio_pwm_irq (void) {
+static void pwm_irq (void) {
   u32 cs = DMA_CS;
   if (!(cs & CS_INT)) return;
   DMA_CS = CS_GO | CS_INT | CS_END;                     // acknowledge, keep running
@@ -419,7 +451,7 @@ flag of the kernel tests with which the exception handler skips the faulting ins
 does not keep what is written to it, means: no PWM.
 
 <<pwmaudio.c>>=
-static const struct audio_driver pwm_driver = { "PWM1 on the 3.5 mm jack", OUTPUT_PWM, pwm_start, pwm_stop, pwm_dump };
+static const struct audio_driver pwm_driver = { "PWM1 on the 3.5 mm jack", OUTPUT_PWM, pwm_start, pwm_stop, pwm_dump, pwm_irq };
 extern volatile int expect_fault, faults;   // irq.c
 
 const struct audio_driver *pwm_probe (void) {
@@ -433,6 +465,472 @@ const struct audio_driver *pwm_probe (void) {
   if (faults || back != 1234) { printf ("audio: no PWM1 here (%d bus errors)\n", faults);  return 0; }
   audio_irq = 32 + 80 + DMA_CHANNEL;
   return &pwm_driver;
+}
+@
+
+\section{HDMI audio}
+\label{src:hdmiaudio.c}
+
+The HDMI connector carries sound in the blanking intervals between the lines of the picture. The HDMI block of the BCM2711 takes the
+samples through a small FIFO (the \emph{MAI}, multi-channel audio interface), packs them into \emph{audio sample packets}, and the monitor
+plays them. The video side is already running when we get here: the firmware set the mode for the frame buffer of chapter~\ref{ch:video}. The audio
+driver therefore \emph{joins} a running HDMI link. It does not set up the link; it only adds sound to it.
+
+\paragraph{Sources.} The HDMI block is not in the BCM2711 datasheet, no BSD kernel drives it (FreeBSD and NetBSD reach HDMI sound only through VCHIQ), and the
+Linux driver is GPL-2.0-only. Linux was therefore \emph{read for facts} and the driver below was written afresh: register offsets and bit positions,
+the order of the steps, the DMA request numbers, the clock of the sample timer. No code, names or structure were taken over. What the public
+standards say (HDMI 1.4 clock regeneration, IEC~60958 sub\-frames and channel status, CTA-861 audio infoframe) is used in preference, and the table of what came from where is
+in [[third_party/LICENCE-CHECK-hdmi-audio.md]]. \textbf{The register sequence has never run on a board}: qemu has no HDMI core.
+
+\paragraph{The calculations come first} because they need no hardware and are tested on the host ([[tools/hdmi_audio_test.c]]).
+\begin{itemize}
+\item \emph{Clock regeneration.} HDMI sends no audio clock. It sends two numbers, $N$ and $CTS$, and the monitor recovers the audio clock as
+$128\,f_s = f_{TMDS}\cdot N / CTS$. $N$ is fixed by the standard for each sample rate (6144 at 48\,kHz, 6272 at 44.1\,kHz, for every pixel clock), and the source
+measures or computes $CTS = f_{TMDS}\cdot N/(128\,f_s)$ (148500 for 1080p at 60\,Hz and 48\,kHz: the example every table gives). So the driver must
+know the pixel clock of the mode that the firmware has set. The firmware's modes are the usual ones, so [[hdmi_tmds_khz]] knows the clock of the common sizes; for
+others the mailbox is asked for the pixel clock, and the option [[hdmiclock=KHZ]] overrides everything.
+\item \emph{The sample timer.} The MAI releases samples to the packet builder at the audio sample rate, derived from the 108\,MHz clock of the DVP block. It wants a fraction
+$N/(M{+}1)$ cycles per sample (24 and 8 bit fields): 108\,MHz/48\,kHz is exactly 2250, 108\,MHz/44.1\,kHz is $120000/49$. [[hdmi_smp]] cancels the common factor.
+\item \emph{Sub-frames.} The FIFO takes the IEC~60958 sub-frames of S/PDIF, one 32 bit word per sample: bits 0 to 3 the preamble, bits 4 to 27 the sample (a 16 bit
+sample is left-justified, so it sits in bits 12 to 27), bit 28 validity (0: valid), bit 29 user data, bit 30 one bit of the \emph{channel status}, bit 31 parity (even over bits 4 to 30).
+The channel status is a block of 192 bits that is sent one bit per frame, for the left and the right channel: consumer, PCM, no copyright asserted, general category, the sampling
+frequency, 16 bit words. A block starts every 192 frames; the first sub-frame of a block is marked in the preamble (value 8, which is what the [[B_FRAME_IDENTIFIER]] of the
+packet configuration is set to). Nobody else counts the frames, so the driver does, over the periods.
+\item \emph{The audio infoframe} (CTA-861: type 0x84, version 1, 10 bytes) tells the monitor that the stream is two channel PCM, with the details taken from the stream header; its checksum makes
+the sum of all bytes zero. It lives in one slot of the packet RAM, in which an infoframe is stored as 7-byte steps of two words.
+\end{itemize}
+
+<<hdmicalc.h>>=
+#ifndef HDMICALC_H
+#define HDMICALC_H
+#define HDMI_AUDIO_CLOCK 108000000u        // the clock of the sample timer (the DVP block)
+#define HDMI_BLOCK       192               // frames in one block of channel status
+#define HDMI_PACKET_WORDS 9                // a slot of the packet RAM is 0x24 bytes
+
+static inline unsigned hdmi_n (unsigned rate) { return rate == 44100 ? 6272 : rate == 48000 ? 6144 : 0; }       // 0: not a rate we play
+static inline unsigned hdmi_rate_code (unsigned rate) { return rate == 44100 ? 8 : 9; }      // the code of the format register
+
+static inline unsigned hdmi_cts (unsigned tmds_khz, unsigned rate) {          // rounded to the nearest
+  unsigned long long n = hdmi_n (rate), d = 128ULL * rate;
+  return (unsigned) ((tmds_khz * 1000ULL * n + d / 2) / d);
+}
+
+static inline unsigned hdmi_parity (unsigned v) {                            // 1 if v has an odd number of one bits (no libgcc in the kernel)
+  v ^= v >> 16;  v ^= v >> 8;  v ^= v >> 4;  v ^= v >> 2;  v ^= v >> 1;
+  return v & 1;
+}
+
+static inline unsigned hdmi_gcd (unsigned a, unsigned b) { while (b) { unsigned t = a % b;  a = b;  b = t; }  return a; }
+
+// clock cycles per sample as the fraction n / m (the register holds n and m - 1)
+static inline void hdmi_smp (unsigned clock, unsigned rate, unsigned *n, unsigned *m) {
+  unsigned g = hdmi_gcd (clock, rate);
+  *n = clock / g;  *m = rate / g;
+}
+
+// the pixel clock of the usual 60 Hz (30 Hz for 4K) modes in kHz; 0: ask someone else
+static inline unsigned hdmi_tmds_khz (unsigned w, unsigned h) {
+  if (w == 640 && h == 480)   return 25175;
+  if (w == 720 && h == 480)   return 27000;
+  if (w == 720 && h == 576)   return 27000;
+  if (w == 800 && h == 600)   return 40000;
+  if (w == 1024 && h == 768)  return 65000;
+  if (w == 1280 && h == 720)  return 74250;
+  if (w == 1280 && h == 1024) return 108000;
+  if (w == 1920 && h == 1080) return 148500;
+  if (w == 3840 && h == 2160) return 297000;
+  return 0;
+}
+
+// byte i of the channel status of one channel: consumer, PCM, no copyright asserted; channel 1 or 2; the sampling frequency; 16 bit words
+static inline unsigned hdmi_status_byte (unsigned rate, int right, int i) {
+  switch (i) {
+    case 0: return 0x04;
+    case 2: return right ? 0x20 : 0x10;
+    case 3: return rate == 48000 ? 0x02 : 0x00;
+    case 4: return 0x02;
+    default: return 0;
+  }
+}
+
+// the 32 bit word of one sample: frame is the number of the frame in the block of 192, right says which channel
+static inline unsigned hdmi_subframe (short sample, unsigned frame, int right, unsigned rate) {
+  unsigned c = (hdmi_status_byte (rate, right, frame >> 3) >> (frame & 7)) & 1;
+  unsigned w = (unsigned) (unsigned short) sample << 12 | c << 30;
+  if (frame == 0 && !right) w |= 8;                                            // the start of a block
+  if (hdmi_parity (w >> 4 & 0x07ffffff)) w |= 1u << 31;                   // parity over bits 4 to 30 makes bits 4 to 31 even
+  return w;
+}
+
+// the audio infoframe of a 2 channel PCM stream; returns its length (14 bytes)
+static inline int hdmi_audio_infoframe (unsigned char *b) {
+  for (int i = 0; i < 14; i++) b[i] = 0;
+  b[0] = 0x84;  b[1] = 1;  b[2] = 10;                                          // type, version, length of the payload
+  b[4] = 1;                                                                    // PB1: channel count - 1 = 1, the coding type comes from the stream
+  unsigned sum = 0;
+  for (int i = 0; i < 14; i++) sum += b[i];
+  b[3] = (unsigned char) (0x100 - (sum & 0xff));                               // PB0: the checksum
+  return 14;
+}
+
+// into the words of a packet slot: 7 bytes make two words (three bytes, then four)
+static inline void hdmi_pack (const unsigned char *b, int len, unsigned *w) {
+  for (int i = 0; i < HDMI_PACKET_WORDS; i++) w[i] = 0;
+  for (int i = 0; i < len; i++) {
+    int step = i / 7, k = i % 7;
+    if (k < 3) w[2 * step] |= (unsigned) b[i] << (8 * k);
+    else       w[2 * step + 1] |= (unsigned) b[i] << (8 * (k - 3));
+  }
+}
+#endif
+@
+
+\paragraph{Which of the two connectors, and when HDMI is used.} The Pi~4B has two HDMI cores; the frame buffer is on the one that the firmware found a monitor on. The driver
+asks both: a core whose scheduler control register says \emph{HDMI mode} and \emph{active} carries a picture and, if its monitor announced audio, sound. If none does there is no monitor in HDMI mode (a DVI monitor, a
+cable that is not plugged in, a screen that is off, the machine runs headless) and the driver is not chosen. The order of the choice for a sound is: the USB sound device if one is plugged in
+(chapter~\ref{ch:usb}), else HDMI if the probe has passed, else the jack. [[audio=pwm]] on the kernel command line skips HDMI (a monitor without speakers); [[audio=hdmi]] prefers
+HDMI even over a USB device and is tried even when the registers do not say \emph{active}. If HDMI does not start, the sound plays on the jack. The probe is made once, when
+[[/dev/audio]] is opened for the first time, so a monitor plugged in later is not noticed before the next boot.
+
+\paragraph{Safe on qemu.} qemu's [[raspi4b]] has no HDMI core: the addresses are either a bus error (which [[expect_fault]] catches, as for the PWM) or unimplemented space that reads zero and keeps nothing. The probe
+survives both: a fault or all registers zero means ``no HDMI here'', and a register that does not keep a value written to it
+means the same. Nothing waits for the hardware without a time limit.
+
+\paragraph{A look before we touch.} The firmware owns the HDMI block. Before the driver writes anything it prints the audio registers of both cores to [[/dev/kmsg]], read only:
+the FIFO and its control, the clock regeneration, the packet configuration, the first words of the AVI and the audio infoframe slots, the gate of the audio clock, and the clocks that the
+mailbox reports. That is the first experiment on the board: even if the sound does not play, the dump says what the firmware had set up and which assumption of the driver was wrong.
+
+\paragraph{Order of the steps} (the facts are those of the Linux driver, the order is the one the hardware needs): the audio clock gate of the DVP is opened; the MAI is reset and flushed;
+the sample timer ([[MAI_SMP]]), the format (rate code and PCM) and the control (two channels, whole samples, aligned) are set; the audio packet configuration (zero data when a sample is flat or a channel is not used, the
+block marker 8, channel mask 3); the FIFO thresholds (panic 0x10, request 0x1c); the channel mask and map of the packet builder, with the bit order reversed; $N$ and $CTS$
+(external CTS enabled); the audio infoframe. Only then the DMA runs: four control blocks in a circle, each copying one period of sub-frames to the MAI data register, paced by DREQ~10 (HDMI0) or~17
+(HDMI1), with a burst of two words.
+
+<<hdmiaudio.c>>=
+#include "ulix.h"
+#include "plat.h"
+#include "gic.h"
+#include "cache.h"
+#include "delay.h"
+#include "audio.h"
+#include "fb.h"
+#include "hdmicalc.h"
+
+#define PERI        0xFE000000UL
+#define REG(pa)     (*(volatile u32 *)(KERNEL_VA + (pa)))
+#define BUS_OF(pa)  ((u32) ((pa) - 0x80000000UL))        // the peripherals as the DMA engine sees them: 0x7e000000 ...
+#define HD_BLOCK    (PERI + 0xF20000)                    // the audio FIFOs of both cores
+#define DVP_MISC    (PERI + 0xF00008)                    // gates of the audio clocks: a set bit stops the clock
+
+#define DMA_CHANNEL 5                                    // as for the PWM: DMA channel 5, interrupt 117
+#define DMA_CS      REG (PERI + 0x007000 + 0x100 * DMA_CHANNEL + 0x00)
+#define DMA_CONBLK  REG (PERI + 0x007000 + 0x100 * DMA_CHANNEL + 0x04)
+#define DMA_DEBUG   REG (PERI + 0x007000 + 0x100 * DMA_CHANNEL + 0x20)
+#define DMA_ENABLE  REG (PERI + 0x007ff0)
+#define CS_ACTIVE   (1u << 0)
+#define CS_END      (1u << 1)
+#define CS_INT      (1u << 2)
+#define CS_GO       (CS_ACTIVE | (8u << 16) | (15u << 20) | (1u << 28))
+#define CS_RESET    (1u << 31)
+
+// one HDMI core: where its registers are
+struct port {
+  const char *name;
+  u64 core;                                              // the core (video and packet registers)
+  u64 packet;                                            // its packet RAM
+  u64 mai;                                               // its audio FIFO registers inside HD_BLOCK
+  u32 dreq;
+  u32 gate;                                              // its bit in the clock gate register
+};
+static const struct port ports[2] = {
+  { "HDMI0", PERI + 0xF00700, PERI + 0xF01B00, HD_BLOCK + 0x10, 10, 3 },
+  { "HDMI1", PERI + 0xF05700, PERI + 0xF06B00, HD_BLOCK + 0x30, 17, 4 },
+};
+static const struct port *cur;                           // the core that carries the sound
+
+// the audio FIFO (offsets from the first register of the core's group) ...
+#define MAI_CTL(p)    REG ((p)->mai + 0x00)
+#define MAI_THR(p)    REG ((p)->mai + 0x04)
+#define MAI_FMT(p)    REG ((p)->mai + 0x08)
+#define MAI_SMP(p)    REG ((p)->mai + 0x10)
+#define MAI_DATA_BUS(p) BUS_OF ((p)->mai + 0x0c)
+// ... and the registers of the core
+#define MAI_CHANNEL_MAP(p) REG ((p)->core + 0x09c)
+#define MAI_CONFIG(p)      REG ((p)->core + 0x0a0)
+#define AUDIO_PACKET_CONFIG(p) REG ((p)->core + 0x0b8)
+#define RAM_PACKET_CONFIG(p)   REG ((p)->core + 0x0bc)
+#define RAM_PACKET_STATUS(p)   REG ((p)->core + 0x0c4)
+#define CRP_CFG(p)         REG ((p)->core + 0x0c8)
+#define CTS_0(p)           REG ((p)->core + 0x0cc)
+#define CTS_1(p)           REG ((p)->core + 0x0d0)
+#define SCHEDULER_CONTROL(p) REG ((p)->core + 0x0e0)
+#define HOTPLUG(p)         REG ((p)->core + 0x1a8)
+
+#define SCHED_MODE_HDMI (1u << 0)                        // the link is HDMI, not DVI
+#define SCHED_ACTIVE    (1u << 1)
+
+#define CTL_RESET   (1u << 0)
+#define CTL_ERRORF  (1u << 1)
+#define CTL_ERRORE  (1u << 2)
+#define CTL_ENABLE  (1u << 3)
+#define CTL_CHNUM(n) ((u32) (n) << 4)
+#define CTL_FLUSH   (1u << 9)
+#define CTL_WHOLSMP (1u << 12)
+#define CTL_CHALIGN (1u << 13)
+#define CTL_DLATE   (1u << 15)
+
+#define PKT_ZERO_DATA_ON_SAMPLE_FLAT (1u << 29)
+#define PKT_ZERO_DATA_ON_INACTIVE    (1u << 24)
+#define PKT_B_FRAME_IDENTIFIER(v)    ((u32) (v) << 10)
+#define CFG_BIT_REVERSE    (1u << 26)
+#define CFG_FORMAT_REVERSE (1u << 27)
+#define CRP_EXTERNAL_CTS   (1u << 24)
+#define FMT_PCM            (2u << 16)
+#define RAM_PACKET_ENABLE  (1u << 16)
+#define AUDIO_INFOFRAME    4                             // the slot: the type 0x84 minus 0x80
+#define AVI_INFOFRAME      2
+
+#define TI(dreq)    ((1u << 0) | (1u << 3) | (1u << 6) | (1u << 8) | (2u << 12) | ((u32) (dreq) << 16))   // interrupt, wait for answer, paced by DREQ at the destination, count up the source, bursts of 2
+#define BUFFERS     4
+#define BUS(p)      ((u32) (PA (p) | 0xC0000000UL))
+
+struct control_block { u32 ti, source, dest, length, stride, next, pad[2]; };
+static struct control_block cb[BUFFERS] __attribute__ ((aligned (64)));
+static u32 words[BUFFERS][2 * AUDIO_PERIOD] __attribute__ ((aligned (64)));    // left, right, left ...: one sub-frame each
+static int next_buffer;
+static unsigned rate_now, frame_in_block;                // the sub-frames carry the position in the block of channel status
+static u32 interrupts;
+static u64 started_at;
+extern int audio_irq;
+extern volatile int expect_fault, faults;                // irq.c
+extern int fb_present (void);
+@
+
+The dump. The values are read into an array first, with [[expect_fault]] set, and printed afterwards, so that a missing core cannot stop the kernel and a printed line is never lost in the middle of a faulting
+instruction. Each core gets four lines; the data register of the FIFO is not read (it is the way in, and a read might take a word out).
+
+<<hdmiaudio.c>>=
+#define NREGS 20
+struct snapshot { u32 v[NREGS];  int faulted; };
+
+static void snap (const struct port *p, struct snapshot *s) {
+  const u64 a[NREGS] = { p->core + 0x0e0, p->core + 0x1a8, p->mai + 0x00, p->mai + 0x04, p->mai + 0x08, p->mai + 0x10,
+                         p->core + 0x09c, p->core + 0x0a0, p->core + 0x0b8, p->core + 0x0bc, p->core + 0x0c4,
+                         p->core + 0x0c8, p->core + 0x0cc, p->core + 0x0d0,
+                         p->packet + AVI_INFOFRAME * 0x24, p->packet + AVI_INFOFRAME * 0x24 + 4, p->packet + AVI_INFOFRAME * 0x24 + 8,
+                         p->packet + AUDIO_INFOFRAME * 0x24, p->packet + AUDIO_INFOFRAME * 0x24 + 4, p->packet + AUDIO_INFOFRAME * 0x24 + 8 };
+  int before = faults;
+  expect_fault = 1;
+  for (int i = 0; i < NREGS; i++) {
+    s->v[i] = 0;
+    s->v[i] = REG (a[i]);
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+  }
+  expect_fault = 0;
+  s->faulted = faults - before;
+}
+
+static void print_snap (const struct port *p, const struct snapshot *s) {
+  const u32 *v = s->v;
+  printf ("audio: %s sched %x hotplug %x, MAI ctl %x thr %x fmt %x smp %x, map %x config %x\n", p->name, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+  printf ("audio: %s packet cfg %x ram cfg %x status %x, CRP %x CTS %x %x\n", p->name, v[8], v[9], v[10], v[11], v[12], v[13]);
+  printf ("audio: %s AVI slot %x %x %x, audio slot %x %x %x\n", p->name, v[14], v[15], v[16], v[17], v[18], v[19]);
+}
+
+static u32 mailbox_clock (u32 tag, u32 id) {            // tag 0x30002: the rate that the firmware has set; 0x30047: the rate it measures
+  static u32 msg[8] __attribute__ ((aligned (16)));
+  msg[2] = tag;  msg[3] = 8;  msg[4] = 0;  msg[5] = id;  msg[6] = 0;  msg[7] = 0;
+  msg[0] = 32;
+  if (mbox_property (msg) < 0) return 0;
+  return msg[6];
+}
+
+static void hdmi_dump (void) {
+  struct snapshot s;
+  for (int i = 0; i < 2; i++) { snap (&ports[i], &s);  print_snap (&ports[i], &s);  if (s.faulted) printf ("audio: %s: %d bus errors\n", ports[i].name, s.faulted); }
+  expect_fault = 1;
+  u32 gates = REG (DVP_MISC);
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  expect_fault = 0;
+  printf ("audio: DVP clock gates %x (bit 3: HDMI0, 4: HDMI1; set = audio clock stopped), mailbox clocks: pixel %u hdmi %u bvb %u Hz\n", gates,
+          mailbox_clock (0x00030047, 9), mailbox_clock (0x00030047, 13), mailbox_clock (0x00030047, 14));
+}
+
+static int starts (const char *a, const char *prefix) { while (*prefix) if (*a++ != *prefix++) return 0;  return 1; }
+
+// "key=123" of the kernel command line (1 and the number), as in fbcon.c
+static int cmdline_number (const char *key, u32 *value) {
+  const char *p = plat_cmdline ();
+  int kl = 0;  while (key[kl]) kl++;
+  for (; *p; p++) {
+    if ((p == plat_cmdline () || p[-1] == ' ') && starts (p, key) && p[kl] == '=') {
+      p += kl + 1;
+      *value = 0;  while (*p >= '0' && *p <= '9') *value = *value * 10 + *p++ - '0';
+      return 1;
+    }
+  }
+  return 0;
+}
+@
+
+\paragraph{Sub-frames and the DMA.} A period of 1024 frames becomes 2048 words, the left and the right sub-frame of every frame. The position in the block of 192 frames runs on from period to
+period, because the periods are fetched in order; an underrun is silence with the right channel status, so the monitor does not see a break in the stream. The DMA code is that of the PWM driver
+with another destination, another request line and another burst.
+
+<<hdmiaudio.c>>=
+static int fill (int b) {
+  static unsigned int frames[AUDIO_PERIOD];
+  if (!audio_period (frames)) return 0;
+  for (int i = 0; i < AUDIO_PERIOD; i++) {
+    unsigned frame = (frame_in_block + i) % HDMI_BLOCK;
+    words[b][2 * i]     = hdmi_subframe ((short) (frames[i] & 0xffff), frame, 0, rate_now);
+    words[b][2 * i + 1] = hdmi_subframe ((short) (frames[i] >> 16), frame, 1, rate_now);
+  }
+  frame_in_block = (frame_in_block + AUDIO_PERIOD) % HDMI_BLOCK;
+  cache_clean (words[b], sizeof words[b]);
+  return 1;
+}
+
+static void send_audio_infoframe (const struct port *p) {      // wait at most 100 ms for each step: the hardware says when it has taken the change
+  unsigned char frame[14];
+  u32 w[HDMI_PACKET_WORDS];
+  u32 bit = 1u << AUDIO_INFOFRAME;
+  if (!(RAM_PACKET_CONFIG (p) & RAM_PACKET_ENABLE)) printf ("audio: %s: the packet RAM is not enabled (the picture has no infoframes?)\n", p->name);
+  RAM_PACKET_CONFIG (p) &= ~bit;
+  for (int t = 0; (RAM_PACKET_STATUS (p) & bit) && t < 100; t++) delay_us (1000);
+  hdmi_pack (frame, hdmi_audio_infoframe (frame), w);
+  for (int i = 0; i < HDMI_PACKET_WORDS; i++) REG (p->packet + AUDIO_INFOFRAME * 0x24 + 4 * i) = w[i];
+  RAM_PACKET_CONFIG (p) |= bit;
+  int t = 0;
+  while (!(RAM_PACKET_STATUS (p) & bit) && t < 100) { delay_us (1000);  t++; }
+  if (t == 100) printf ("audio: %s: the audio infoframe was not taken (status %x)\n", p->name, RAM_PACKET_STATUS (p));
+}
+
+static u32 tmds_khz (void) {                              // the pixel clock of the mode that the firmware has set
+  u32 khz = 0;
+  if (cmdline_number ("hdmiclock", &khz) && khz) return khz;
+  khz = hdmi_tmds_khz (fb.w, fb.h);
+  if (khz) return khz;
+  u32 hz = mailbox_clock (0x00030002, 9);                 // the pixel clock, if the firmware tells
+  if (hz >= 20000000 && hz <= 600000000) return hz / 1000;
+  return 0;
+}
+
+static int hdmi_start (int rate) {
+  const struct port *p = cur;
+  u32 n = hdmi_n (rate), khz = tmds_khz (), sn, sm;
+  if (!n) return -1;
+  if (!khz) { printf ("audio: HDMI: the pixel clock of %ux%u is not known (hdmiclock=KHZ on the command line)\n", (u32) fb.w, (u32) fb.h);  return -1; }
+  hdmi_smp (HDMI_AUDIO_CLOCK, rate, &sn, &sm);
+  if (sn > 0xffffff || sm > 256) { printf ("audio: HDMI: no sample timer for %d Hz\n", rate);  return -1; }
+  rate_now = rate;  frame_in_block = 0;
+
+  u32 gates = REG (DVP_MISC);
+  if (gates & (1u << p->gate)) { printf ("audio: %s: audio clock gate was closed (%x), opening it\n", p->name, gates);  REG (DVP_MISC) = gates & ~(1u << p->gate); }
+
+  MAI_CTL (p) = CTL_RESET | CTL_FLUSH | CTL_DLATE | CTL_ERRORE | CTL_ERRORF;       // start with an empty FIFO and no old errors
+  MAI_SMP (p) = sn << 8 | (sm - 1);
+  MAI_FMT (p) = FMT_PCM | hdmi_rate_code (rate) << 8;
+  MAI_CTL (p) = CTL_CHNUM (2) | CTL_WHOLSMP | CTL_CHALIGN | CTL_ENABLE;
+  AUDIO_PACKET_CONFIG (p) = PKT_ZERO_DATA_ON_SAMPLE_FLAT | PKT_ZERO_DATA_ON_INACTIVE | PKT_B_FRAME_IDENTIFIER (8) | 3;
+  MAI_THR (p) = 0x10u << 24 | 0x10u << 16 | 0x1cu << 8 | 0x1c;                   // panic high and low, request high and low
+  MAI_CONFIG (p) = CFG_BIT_REVERSE | CFG_FORMAT_REVERSE | 3;
+  MAI_CHANNEL_MAP (p) = 1u << 4;                                                    // channel 0 stays, channel 1 is the second nibble
+  u32 cts = hdmi_cts (khz, rate);
+  CRP_CFG (p) = CRP_EXTERNAL_CTS | n;
+  CTS_0 (p) = cts;  CTS_1 (p) = cts;
+  send_audio_infoframe (p);
+  printf ("audio: %s: %d Hz, pixel clock %u kHz, N %u CTS %u, sample timer %u/%u\n", p->name, rate, khz, n, cts, sn, sm);
+
+  DMA_ENABLE |= 1u << DMA_CHANNEL;
+  DMA_CS = CS_RESET;  delay_us (10);
+  DMA_DEBUG = 7;
+  DMA_CS = CS_END | CS_INT;
+  next_buffer = 0;  interrupts = 0;
+  for (int b = 0; b < BUFFERS; b++) {
+    cb[b] = (struct control_block) { TI (p->dreq), BUS (words[b]), MAI_DATA_BUS (p), sizeof words[b], 0, BUS (&cb[(b + 1) % BUFFERS]), {0, 0} };
+    if (!fill (b)) return 0;
+  }
+  cache_clean (cb, sizeof cb);
+  DMA_CONBLK = BUS (&cb[0]);
+  gic_enable (audio_irq);
+  started_at = ({ u64 f, c; __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f)); __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (c)); c / (f / 1000000); });
+  DMA_CS = CS_GO;
+  return 0;
+}
+
+static void hdmi_regs (void) {
+  struct snapshot s;
+  snap (cur, &s);  print_snap (cur, &s);
+  printf ("audio: DMA cs %x conblk %x debug %x enable %x, %u interrupts\n", DMA_CS, DMA_CONBLK, DMA_DEBUG, DMA_ENABLE, interrupts);
+}
+
+static void hdmi_stop (void) {
+  const struct port *p = cur;
+  u64 f, c;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f));
+  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (c));
+  u64 us = c / (f / 1000000) - started_at;
+  if (interrupts && us) printf ("audio: %u interrupts in %u ms: the output ran at about %u Hz\n", interrupts, (u32) (us / 1000),
+                                (u32) ((u64) interrupts * AUDIO_PERIOD * 1000000 / us));
+  printf ("audio: %s: MAI ctl %x at the end\n", p->name, MAI_CTL (p));
+  DMA_CS = CS_RESET;
+  MAI_CTL (p) = CTL_DLATE | CTL_ERRORE | CTL_ERRORF;
+  MAI_CTL (p) = CTL_RESET;  MAI_CTL (p) = CTL_ERRORF;  MAI_CTL (p) = CTL_FLUSH;     // reset, forget errors, empty the FIFO
+  RAM_PACKET_CONFIG (p) &= ~(1u << AUDIO_INFOFRAME);                                // the monitor hears no more
+}
+
+static void hdmi_irq (void) {
+  u32 cs = DMA_CS;
+  if (!(cs & CS_INT)) return;
+  DMA_CS = CS_GO | CS_INT | CS_END;
+  interrupts++;
+  if (interrupts == 1) printf ("audio: first DMA interrupt, cs %x, MAI ctl %x\n", cs, MAI_CTL (cur));
+  u32 current = DMA_CONBLK;
+  for (int n = 0; n < BUFFERS && BUS (&cb[next_buffer]) != current; n++) {
+    if (!fill (next_buffer)) return;
+    next_buffer = (next_buffer + 1) % BUFFERS;
+  }
+}
+@
+
+\paragraph{The probe.} Everything before the first register write: is this a BCM2711 (the address of the mailbox says so), do the cores answer, and does one of them carry a picture in HDMI mode? Then a
+test that the audio FIFO holds a value written to it (the threshold register is written with a pattern and put back).
+
+<<hdmiaudio.c>>=
+static const struct audio_driver hdmi_driver = { "HDMI audio (MAI FIFO, DMA)", OUTPUT_HDMI, hdmi_start, hdmi_stop, hdmi_regs, hdmi_irq };
+
+const struct audio_driver *hdmi_probe (int forced) {
+  static int probed;
+  static const struct audio_driver *result;
+  if (probed) return result;
+  probed = 1;
+  if (plat.mbox != PERI + 0x00b880) return 0;             // not a BCM2711
+  struct snapshot s[2];
+  int bad = 0, nonzero = 0;
+  for (int i = 0; i < 2; i++) {
+    snap (&ports[i], &s[i]);
+    bad += s[i].faulted;
+    for (int k = 0; k < NREGS; k++) if (s[i].v[k]) nonzero = 1;
+  }
+  if (bad) { printf ("audio: no HDMI core here (%d bus errors)\n", bad);  return 0; }
+  if (!nonzero) { printf ("audio: no HDMI core here (all registers read 0)\n");  return 0; }
+  hdmi_dump ();                                           // the first board experiment: what has the firmware set up?
+  cur = 0;
+  for (int i = 1; i >= 0; i--) if ((s[i].v[0] & (SCHED_MODE_HDMI | SCHED_ACTIVE)) == (SCHED_MODE_HDMI | SCHED_ACTIVE)) cur = &ports[i];   // HDMI0 wins if both are
+  if (!cur && forced) cur = &ports[0];
+  if (!cur) { printf ("audio: no monitor in HDMI mode on either connector (scheduler control %x %x)\n", s[0].v[0], s[1].v[0]);  return 0; }
+  if (!fb_present () && !forced) { printf ("audio: HDMI: no frame buffer, so no mode to join\n");  return 0; }
+  u32 old = MAI_THR (cur);
+  MAI_THR (cur) = 0x01020304;
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  u32 back = MAI_THR (cur);
+  MAI_THR (cur) = old;
+  if (back != 0x01020304) { printf ("audio: %s: the audio FIFO does not keep what is written to it (%x)\n", cur->name, back);  return 0; }
+  audio_irq = 32 + 80 + DMA_CHANNEL;
+  printf ("audio: %s carries the picture in HDMI mode: HDMI audio possible\n", cur->name);
+  result = &hdmi_driver;
+  return result;
 }
 @
 
@@ -587,7 +1085,7 @@ int main (int argc, char **argv) {
   struct audio_stat st;
   if (ioctl (audio, AUDIO_GETSTAT, &st) == 0)
     printf ("play: done, %u Hz, %u frames since boot, %u underruns, %s\n", st.rate, st.played, st.underruns,
-            st.output == 2 ? "USB" : st.output == 1 ? "PWM" : "null driver");
+            st.output == 3 ? "HDMI" : st.output == 2 ? "USB" : st.output == 1 ? "PWM" : "null driver");
   close (audio);
   return 0;
 }

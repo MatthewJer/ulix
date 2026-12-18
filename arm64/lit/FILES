@@ -142,6 +142,8 @@ audioring.h
 audio.h
 audio.c
 pwmaudio.c
+hdmicalc.h
+hdmiaudio.c
 libc/play.c
 libc/mixcore.h
 libc/mixer.h
