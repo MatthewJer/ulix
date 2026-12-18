@@ -58,6 +58,10 @@ struct wifi_ops {
 
 void wifi_register (const struct wifi_ops *ops);                    // a driver announces itself
 const struct wifi_ops *wifi_driver (void);                          // 0 if there is none
+
+// appended later (the interface above is unchanged): why the last scan or join failed, for the program to show
+void wifi_set_error (const char *text);                             // a driver says it ("wrong key", "network not found", ...); "" = no error
+const char *wifi_error (void);                                      // the text of the last failure, "" if the last call worked
 #endif
 @
 
@@ -66,8 +70,2419 @@ const struct wifi_ops *wifi_driver (void);                          // 0 if ther
 
 static const struct wifi_ops *driver;
 
+static char last_error[48];
+
 void wifi_register (const struct wifi_ops *ops) { driver = ops; }
 const struct wifi_ops *wifi_driver (void) { return driver; }
+void wifi_set_error (const char *text) {
+  int i = 0;
+  while (text[i] && i < (int)sizeof last_error - 1) { last_error[i] = text[i];  i++; }
+  last_error[i] = 0;
+}
+const char *wifi_error (void) { return last_error; }
+@
+
+\section{The driver for the CYW43455: what it is and how it is cut}
+\label{src:bwfm.c}
+
+The Wi-Fi chip of the Pi~4B (a Cypress CYW43455, the same family as Broadcom's BCM43455) is a \emph{FullMAC} chip: it has its own processor, which runs the
+802.11 state machine, the radio control and, in our case, even the WPA2 handshake. The host does not build 802.11 frames; it only
+sends the chip \emph{commands} (``scan'', ``join this network with this passphrase'') and receives \emph{events} (``a network was found'', ``the link is up'')
+and Ethernet frames. The chip has no flash: at every start the host must write its program (the \emph{firmware}) into the chip's RAM and start it.
+
+The driver below is modelled on the \texttt{bwfm} driver of OpenBSD (\texttt{sys/dev/ic/bwfm.c}, \texttt{if\_bwfm\_sdio.c}, \texttt{bwfmreg.h}), which NetBSD
+took over. Both files are under the ISC licence of Broadcom Corporation and Patrick Wildt; the notice is kept at the top of [[bwfm.c]] and [[bwfmproto.h]], and the
+file is listed in [[THIRD-PARTY.md]] and [[third_party/LICENCE-CHECK-wifi.md]]. What is taken are the \emph{facts}: register names, numbers of commands and
+events, layout of the records, the order of the start sequence. What is not taken is the framework around them (net80211, mbufs, task queues, the
+host-side WPA handshake): the firmware does the handshake here (decision of 2026-12-18), so the host only hands over the passphrase.
+
+The driver is cut in two places, so that most of it can be tested without the chip:
+
+\begin{center}\begin{tabular}{ll}
+ [[wifi_ops]] / [[net_driver]] & what the rest of the kernel sees ([[wifi.h]], [[net.h]]) \\
+ BCDC, events, scan, join, data path & the part in this section (layers F to K of section~81 of [[ARM64-PORT.md]]) \\
+ SDPCM, firmware download, chip start, backplane & also this section (layers B to E) \\
+ [[struct wifi_bus]] & the \emph{second cut}: byte access to the chip through SDIO \\
+ SDIO (CMD52, CMD53) on the Arasan controller & [[sdio.c]], another part of M5 (issue \#80)
+\end{tabular}\end{center}
+
+Under [[struct wifi_bus]] there is either the real SDIO bus or a \emph{fake chip} (section~\ref{src:fakechip.c}) that answers like the firmware does, so that
+everything above the bus runs in qemu. Only what is below the bus (the pins, the SDIO clock, the power-up of the chip) is board-only.
+
+\subsection{The bus: four functions}
+\label{src:bwfmbus.h}
+
+The chip is a card with three SDIO ``functions'': function~0 holds the generic card registers, function~1 gives access to the chip's internal bus (the
+\emph{backplane}, through a window; see below) and a few control registers, function~2 is the frame FIFO through which the host and the firmware exchange
+messages. Everything the driver needs from the bus is therefore this: read and write \emph{one byte} of a register of a function (SDIO command CMD52), and read and write
+\emph{many bytes} (CMD53), either from consecutive addresses or from the same address (a FIFO). Whoever connects the real SDIO bus only has to
+implement these four functions (they map one to one on CMD52 and CMD53 of the SDIO specification), after the card has been brought up: card selected,
+4-bit mode, function~1 enabled, block size 64 for function~1 and 512 for function~2 (the values that OpenBSD uses).
+
+All functions return 0 for success. [[addr]] is the 17-bit register address of the SDIO specification; [[increment]] is the OP code bit of CMD53 (1: the
+address counts up, 0: all bytes go to or come from the same address).
+
+<<bwfmbus.h>>=
+#ifndef BWFMBUS_H
+#define BWFMBUS_H
+#include "ulix.h"
+
+struct wifi_bus {
+  const char *name;                                                  // "sdio0" or "fake0"
+  int (*read8)  (int func, u32 addr, u8 *value);                     // CMD52, read:  one byte of a register
+  int (*write8) (int func, u32 addr, u8 value);                      // CMD52, write
+  int (*read)   (int func, u32 addr, int increment, void *buf, int len);         // CMD53, read:  len bytes (a multiple of 4; the memory 4-byte aligned)
+  int (*write)  (int func, u32 addr, int increment, const void *buf, int len);   // CMD53, write
+};
+
+// The driver starts the chip behind 'bus': backplane, firmware from /lib/firmware/brcm, init, and registers wifi_ops (wifi.h) and bwfm_net_driver (net.h).
+// Returns 0, or -1 (it says why on the console). Call it after the root file system is mounted.
+int bwfm_attach (const struct wifi_bus *bus);
+extern const struct wifi_bus fakechip_bus;                         // the chip that is not there (fakechip.c); selected by "wifi=fake" on the command line
+int wifi_boot (void);                                              // the bus to use: looks at the command line; 0 = a driver is attached
+
+// Where the firmware files come from: the default reads /lib/firmware/brcm/<name> of the root file system; the tests put their own.
+struct bwfm_files {
+  int (*size) (const char *name);                                    // the size of the file, or -1
+  int (*read) (const char *name, u32 offset, void *buf, int len);    // bytes read (0 at the end), or -1
+};
+extern const struct bwfm_files *bwfm_files;
+extern const char *bwfm_board;                                     // the board name in the NVRAM file name: "raspberrypi,4-model-b"
+struct net_driver;
+extern const struct net_driver bwfm_net_driver;                    // the interface "bwfm0" for the network stack (net.h); usable after bwfm_attach () has returned 0
+extern char bwfm_country[3];                                       // the regulatory domain for the chip, "DE" (two letters); "" = leave the chip's own world-wide setting
+extern void (*bwfm_idle) (void);                                   // called while the driver waits (the system call code can let other processes run here); 0 = just wait
+#endif
+@
+
+\subsection{The numbers and the pure parts (see \texttt{bwfmproto.h})}
+\label{src:bwfmproto.h}
+
+First everything that needs no hardware: the numbers of the registers, commands and events, and the functions that turn bytes into structures and back. They
+are in a header file of their own because a program on the host tests them ([[tools/wifi_test.c]]) without a kernel and without qemu. The names are those of
+OpenBSD's [[bwfmreg.h]], so that a reader can look them up there. Only what the driver uses is listed.
+
+\paragraph{Byte order and alignment.} The chip speaks little endian (events are an exception, see below), and a field of a message is not always at an aligned address.
+So every field is read and written byte by byte with the small functions [[get_le16]] and friends; there are no casts of a buffer to a structure.
+
+<<bwfmproto.h>>=
+/*
+ * Ulix ARM64 -- the numbers and the pure functions of the Wi-Fi driver for the Cypress/Broadcom FullMAC chips (CYW43455)
+ *
+ * The names and numbers of the registers, commands, events and records, the layout of the SDPCM, BCDC and event headers and of the scan result, and the
+ * conversion of the NVRAM text are taken from OpenBSD (sys/dev/ic/bwfm.c, bwfmreg.h, sys/dev/sdmmc/if_bwfm_sdio.c, if_bwfm_sdio.h), which is under this licence;
+ * the code is written new for Ulix (no mbufs, no net80211, byte-wise access to every field, all buffers given by the caller):
+ *
+ * Copyright (c) 2010-2016 Broadcom Corporation
+ * Copyright (c) 2016,2017 Patrick Wildt <patrick@blueri.se>
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ *
+ * NOT TESTED ON THE REAL BOARD: what is here follows OpenBSD and the fake chip of fakechip.c; the first start on a Raspberry Pi will show what is missing.
+ */
+#ifndef BWFMPROTO_H
+#define BWFMPROTO_H
+#include "wifi.h"                                  // the includer must have defined u8, u16 and u32
+
+static inline u16 get_le16 (const u8 *p) { return (u16)(p[0] | (p[1] @<< 8)); }
+static inline u32 get_le32 (const u8 *p) { return (u32)p[0] | ((u32)p[1] @<< 8) | ((u32)p[2] @<< 16) | ((u32)p[3] @<< 24); }
+static inline void put_le16 (u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; }
+static inline void put_le32 (u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static inline u16 get_be16 (const u8 *p) { return (u16)((p[0] @<< 8) | p[1]); }
+static inline u32 get_be32 (const u8 *p) { return ((u32)p[0] @<< 24) | ((u32)p[1] @<< 16) | ((u32)p[2] @<< 8) | (u32)p[3]; }
+static inline void put_be16 (u8 *p, u32 v) { p[0] = v >> 8; p[1] = v; }
+static inline void put_be32 (u8 *p, u32 v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static inline u32 round_up (u32 x, u32 n) { return (x + n - 1) / n * n; }
+
+// ---- the chip: the cores that sit on its internal bus (the "backplane") ----
+#define BWFM_CHIP_BASE              0x18000000     // the first core, ChipCommon, always sits here
+#define BWFM_CC_CHIPID              0x000          // register of ChipCommon: bits 0..15 chip number, 16..19 revision, 28..31 kind of bus (1 = "AI")
+#define BWFM_CC_CAPABILITIES        0x004
+#define  BWFM_CC_CAP_PMU            0x10000000
+#define BWFM_CC_EROMPTR             0x0fc          // where the list of cores is (the "enumeration ROM")
+#define BWFM_CC_PMUCONTROL          0x600
+#define  BWFM_CC_PMUCONTROL_RES_RELOAD_SHIFT  13   // value 2 here: reload the resource masks
+#define BWFM_CC_PMUCAPABILITIES     0x604
+#define BWFM_CC_CHIPCONTROL_ADDR    0x650
+#define BWFM_CC_CHIPCONTROL_DATA    0x654
+#define BWFM_CHIP_4345              0x4345         // the CYW43455 (and the BCM43455)
+#define BWFM_RAMBASE_4345           0x198000       // where the RAM of the ARM core is on the backplane
+
+#define BWFM_CORE_CHIPCOMMON        0x800          // the "part numbers" of the cores that the driver needs
+#define BWFM_CORE_80211             0x812
+#define BWFM_CORE_PMU               0x827
+#define BWFM_CORE_SDIO_DEV          0x829
+#define BWFM_CORE_ARM_CR4           0x83e
+#define BWFM_CORE_GCI               0x840
+
+// the registers behind the "wrapper" of each core (reset and clock), the ARM CR4 core and the SDIO device core
+#define BWFM_AGENT_IOCTL            0x408
+#define  BWFM_AGENT_IOCTL_CLK       0x0001
+#define  BWFM_AGENT_IOCTL_FGC       0x0002
+#define  BWFM_AGENT_IOCTL_ARMCR4_CPUHALT 0x0020
+#define BWFM_AGENT_RESET_CTL        0x800
+#define  BWFM_AGENT_RESET_CTL_RESET 0x0001
+#define BWFM_AGENT_D11_IOCTL_PHYRESET   0x0008
+#define BWFM_AGENT_D11_IOCTL_PHYCLOCKEN 0x0004
+#define BWFM_ARMCR4_CAP             0x004
+#define BWFM_ARMCR4_BANKIDX         0x040
+#define BWFM_ARMCR4_BANKINFO        0x044
+#define  BWFM_ARMCR4_BANKINFO_BSZ_MASK    0x7f
+#define  BWFM_ARMCR4_BANKINFO_BLK_1K_MASK 0x200
+
+// the list of cores ("enumeration ROM"): words, the low 4 bits say what kind
+#define BWFM_DMP_DESC_MASK          0x0000000f
+#define BWFM_DMP_DESC_COMPONENT     0x00000001
+#define BWFM_DMP_DESC_MASTER_PORT   0x00000003
+#define BWFM_DMP_DESC_ADDRESS       0x00000005
+#define BWFM_DMP_DESC_ADDRSIZE_GT32 0x00000008
+#define BWFM_DMP_DESC_EOT           0x0000000f
+#define BWFM_DMP_COMP_PARTNUM       0x000fff00
+#define BWFM_DMP_COMP_NUM_SWRAP     0x00f80000
+#define BWFM_DMP_COMP_NUM_MWRAP     0x0007c000
+#define BWFM_DMP_COMP_REVISION      0xff000000
+#define BWFM_DMP_SLAVE_ADDR_BASE    0xfffff000
+#define BWFM_DMP_SLAVE_TYPE         0x000000c0
+#define  BWFM_DMP_SLAVE_TYPE_SLAVE  0
+#define  BWFM_DMP_SLAVE_TYPE_SWRAP  2
+#define  BWFM_DMP_SLAVE_TYPE_MWRAP  3
+#define BWFM_DMP_SLAVE_SIZE_TYPE    0x00000030
+#define  BWFM_DMP_SLAVE_SIZE_4K     0
+#define  BWFM_DMP_SLAVE_SIZE_8K     1
+#define  BWFM_DMP_SLAVE_SIZE_DESC   3
+
+// ---- SDIO side of the chip: registers of function 0 (card) and function 1 ----
+#define BWFM_SDIO_CCCR_IOEN         0x02           // function 0: which functions are switched on ...
+#define BWFM_SDIO_CCCR_IORDY        0x03           // ... and which are ready
+#define BWFM_SDIO_CCCR_CARDCAP      0xf0
+#define  BWFM_SDIO_CCCR_CARDCAP_CMD14_SUPPORT 0x02
+#define  BWFM_SDIO_CCCR_CARDCAP_CMD14_EXT     0x04
+#define BWFM_SDIO_CCCR_CARDCTRL     0xf1
+#define  BWFM_SDIO_CCCR_CARDCTRL_WLANRESET    0x02
+#define BWFM_SDIO_WATERMARK         0x10008
+#define BWFM_SDIO_SBADDRLOW         0x1000a        // the three registers that set the window on the backplane
+#define BWFM_SDIO_SBADDRMID         0x1000b
+#define BWFM_SDIO_SBADDRHIGH        0x1000c
+#define BWFM_SDIO_CHIPCLKCSR        0x1000e        // clock control
+#define  BWFM_CLK_FORCE_ALP         0x01
+#define  BWFM_CLK_FORCE_HT          0x02
+#define  BWFM_CLK_ALP_AVAIL_REQ     0x08
+#define  BWFM_CLK_HT_AVAIL_REQ      0x10
+#define  BWFM_CLK_FORCE_HW_CLKREQ_OFF 0x20
+#define  BWFM_CLK_ALP_AVAIL         0x40
+#define  BWFM_CLK_HT_AVAIL          0x80
+#define BWFM_SDIO_SDIOPULLUP        0x1000f
+#define BWFM_SDIO_WAKEUPCTRL        0x1001e
+#define  BWFM_SDIO_WAKEUPCTRL_HTWAIT 0x02
+#define BWFM_SDIO_SLEEPCSR          0x1001f
+#define  BWFM_SDIO_SLEEPCSR_KSO     0x01
+#define BWFM_SDIO_SB_ACCESS_2_4B_FLAG 0x8000       // bit 15 of an address on function 1: "this is a 32 bit access"
+#define BWFM_SDIO_SB_OFT_ADDR_MASK  0x7fff         // the other 15 bits: the address inside the 32 KByte window
+
+// registers of the SDIO device core (the offset is added to the base of that core)
+#define BWFM_SDPCMD_INTSTATUS       0x020
+#define  BWFM_INT_HMB_HOST_INT      0x00000080     // the chip has left a message in the mailbox
+#define  BWFM_INT_HMB_FRAME_IND     0x00000040     // the chip has a frame for the host
+#define  BWFM_INT_HMB_SW_MASK       0x000000f0
+#define  BWFM_INT_CHIPACTIVE        0x20000000
+#define BWFM_SDPCMD_HOSTINTMASK     0x024
+#define BWFM_SDPCMD_TOSBMAILBOX     0x040
+#define  BWFM_TOSBMAILBOX_INT_ACK   0x02
+#define BWFM_SDPCMD_TOSBMAILBOXDATA 0x048
+#define BWFM_SDPCMD_TOHOSTMAILBOXDATA 0x04c
+#define  BWFM_TOHOSTMAILBOXDATA_DEVREADY 0x02
+#define  BWFM_TOHOSTMAILBOXDATA_FWREADY  0x08
+#define  BWFM_TOHOSTMAILBOXDATA_FWHALT   0x10
+#define BWFM_SDPCM_PROT_VERSION     4              // the version of the protocol that the host speaks (written to the chip's mailbox, shifted by 16)
+
+// ---- commands ("ioctls") and events ----
+#define BWFM_C_UP                   2
+#define BWFM_C_SET_PROMISC          10
+#define BWFM_C_SET_INFRA            20
+#define BWFM_C_GET_VERSION          1
+#define BWFM_C_DISASSOC             52
+#define BWFM_C_SET_PM               86
+#define BWFM_C_GET_RSSI             127
+#define BWFM_C_SET_SCAN_CHANNEL_TIME 185
+#define BWFM_C_SET_SCAN_UNASSOC_TIME 187
+#define BWFM_C_SET_SCAN_PASSIVE_TIME 258
+#define BWFM_C_SET_SSID             26
+#define BWFM_C_SET_AP               118
+#define BWFM_C_GET_VAR              262            // "get the variable whose name is in the data"
+#define BWFM_C_SET_VAR              263
+#define BWFM_C_SET_WSEC_PMK         268            // hand over the passphrase (or the key) for the chip's own WPA handshake
+
+#define BWFM_E_SET_SSID             0              // the join is finished (status says how)
+#define BWFM_E_AUTH                 3
+#define BWFM_E_DEAUTH               5
+#define BWFM_E_DEAUTH_IND           6
+#define BWFM_E_ASSOC                7
+#define BWFM_E_DISASSOC             11
+#define BWFM_E_DISASSOC_IND         12
+#define BWFM_E_LINK                 16             // the link went up or down (bit 0 of the flags: up)
+#define BWFM_E_PSK_SUP              46             // progress of the WPA handshake that the chip does itself
+#define BWFM_E_ESCAN_RESULT         69
+#define BWFM_E_LAST                 139
+#define BWFM_EVENT_MASK_LEN         18             // (139 rounded up to 144) / 8 bytes: one bit for each event
+#define BWFM_E_STATUS_SUCCESS       0
+#define BWFM_E_STATUS_NO_NETWORKS   3
+#define BWFM_E_STATUS_PARTIAL       8              // an escan result that is not the last one
+#define BWFM_EVENT_MSG_LINK         0x01           // flags of an event: the link is up (the number is from Linux's brcmfmac, not checked)
+#define BWFM_SUP_KEYED              6              // PSK_SUP status "the keys are installed" (also from brcmfmac, not checked)
+
+#define BWFM_AUTH_OPEN              0
+#define BWFM_CRYPTO_TKIP            2              // bits of the variable "wsec"
+#define BWFM_CRYPTO_AES             4
+#define BWFM_WPA_AUTH_DISABLED      0              // values of the variable "wpa_auth"
+#define BWFM_WPA_AUTH_WPA2_PSK      0x80
+#define BWFM_WSEC_PASSPHRASE        1              // flag of the WSEC_PMK record: the key is a passphrase, not the 32 byte result of PBKDF2
+#define BWFM_WSEC_PMK_LEN           69             // the record: u16 length, u16 flags, 65 bytes of key
+#define BWFM_ESCAN_SYNC_ID          0x1234
+#define BWFM_DLOAD_MAX_LEN          1400           // the CLM blob goes to the chip in pieces of this size
+@
+\paragraph{The NVRAM file.} The firmware needs a second file, a text of lines [[name=value]] with the board's parameters (antenna, transmit power, clock). The
+chip wants it as a block of zero-terminated strings at the \emph{end} of its RAM, ending in a check word. The conversion drops empty lines, comment lines
+(a [[#]] at the start of a line) and the carriage returns of a file with DOS line ends; every line gets a zero byte at its end; the whole is padded with zero
+bytes to a multiple of four, with at least one (so that the list ends in two zero bytes); and the last four bytes are the number of words in the lower and its
+complement in the upper half. The function returns the length of the result, which the caller writes to the RAM so that it ends at the last RAM address.
+
+<<bwfmproto.h>>=
+// text of the NVRAM file -> the block for the chip's RAM; 'out' must hold n + 8 bytes; returns its length (a multiple of 4), or -1
+static inline int bwfm_nvram_convert (const u8 *in, int n, u8 *out, int max) {
+  if (max < n + 8) return -1;
+  int o = 0, count = 0, skip = 0;                  // count: characters of the current line so far; skip: this line is a comment
+  for (int i = 0; i < n; i++) {
+    u8 c = in[i];
+    if (c == '\n') { if (count > 0) out[o++] = 0;  count = 0;  skip = 0;  continue; }
+    if (skip) continue;
+    if (c == '#' && count == 0) { skip = 1;  continue; }
+    if (c == '\r') continue;
+    out[o++] = c;  count++;
+  }
+  int pad = round_up (o + 1, 4) - o;
+  for (int i = 0; i < pad; i++) out[o++] = 0;
+  u32 words = (u32)(o / 4) & 0xffff;
+  put_le32 (out + o, words | (~words @<< 16));
+  return o + 4;
+}
+
+@
+\paragraph{SDPCM: the frames on function 2.} Every message between host and firmware, in both directions, is a \emph{frame} with two headers. The 4 byte
+\emph{hardware header} has the length of the frame and its complement (a check against a frame that is cut or read at the wrong place). The 8 byte
+\emph{software header} has a sequence number, the \emph{channel} (0 control, 1 event, 2 data), the offset of the payload from the start of the frame, a
+hint how long the next frame is, flow control, and --- in frames from the chip --- the highest sequence number that the chip will accept from us
+(the \emph{credit}: the chip has room for only a few frames). A frame is padded with zero bytes to a multiple of 4, or, above 512 bytes, to a multiple of 512 (the block size of function 2).
+
+<<bwfmproto.h>>=
+#define SDPCM_HDR_LEN        12
+#define SDPCM_CHANNEL_CONTROL 0
+#define SDPCM_CHANNEL_EVENT   1
+#define SDPCM_CHANNEL_DATA    2
+#define SDPCM_CHANNEL_GLOM    3                    // several frames in one transfer ("superframe"): we never ask for it
+
+struct sdpcm_header { int length; u8 seq, channel, nextlen, dataoff, flowctl, maxseq; };
+
+static inline int sdpcm_padded_length (int len) { return (len > 512 && len % 512) ? (int)round_up (len, 512) : (int)round_up (len, 4); }
+
+// the 12 byte header of a frame of 'len' bytes (headers included); the payload follows at 'dataoff' = 12
+static inline void sdpcm_put_header (u8 *p, int len, u8 seq, u8 channel) {
+  put_le16 (p, len);  put_le16 (p + 2, ~len & 0xffff);
+  p[4] = seq;  p[5] = channel;  p[6] = 0;  p[7] = SDPCM_HDR_LEN;  p[8] = 0;  p[9] = 0;  p[10] = p[11] = 0;
+}
+
+// 0: a frame; 1: nothing there (the FIFO is empty and reads zeros); -1: the check does not fit or the length is too short
+static inline int sdpcm_get_header (const u8 *p, struct sdpcm_header *h) {
+  int len = get_le16 (p), check = get_le16 (p + 2);
+  if (len == 0 && check == 0) return 1;
+  if ((len ^ check) != 0xffff || len < SDPCM_HDR_LEN) return -1;
+  h->length = len;  h->seq = p[4];  h->channel = p[5] & 0x0f;  h->nextlen = p[6];  h->dataoff = p[7];  h->flowctl = p[8];  h->maxseq = p[9];
+  return 0;
+}
+
+@
+\paragraph{BCDC: commands and data over SDPCM.} On the control channel a \emph{message} is a 16 byte header and the data: the command number, the length
+of the data, flags and a status. The flags carry the direction (bit 1: set), and in the upper half a \emph{request number} that the answer repeats, so that the
+driver can tell the answer from an older one. Bit 0 of the flags in the answer means ``the command failed'', and the status says why. A command with a name
+(``variable'', in the BSD sources ``iovar'') uses the commands [[GET_VAR]] and [[SET_VAR]], and the data begin with the name and a zero byte.
+A data frame has a 4 byte header instead: a version byte ([[0x20]]), the priority, the interface (0), and the offset of the payload in words.
+
+<<bwfmproto.h>>=
+#define DCMD_HDR_LEN         16
+#define DCMD_ERROR           1
+#define BDC_HDR_LEN          4
+
+static inline void dcmd_put_header (u8 *p, u32 cmd, u32 len, int set, u32 id) {
+  put_le32 (p, cmd);  put_le32 (p + 4, len);  put_le32 (p + 8, (set ? 2 : 0) | (id @<< 16));  put_le32 (p + 12, 0);
+}
+
+static inline void bdc_put_header (u8 *p) { p[0] = 0x20;  p[1] = 0;  p[2] = 0;  p[3] = 0; }
+static inline int  bdc_header_length (const u8 *p) { return BDC_HDR_LEN + 4 * p[3]; }
+
+@
+\paragraph{Events.} The chip reports what happens as an Ethernet frame of type [[0x886c]] with a Broadcom header (an OUI, a sub type, a version) and a message with
+the event code, a status, a reason and flags. These are the only numbers on this bus that are \emph{big} endian. The data of the event (for a scan result: the
+list of networks) follow the 72 bytes of the headers.
+
+<<bwfmproto.h>>=
+#define BWFM_EVENT_HDR_LEN   72
+#define BWFM_ETHERTYPE_LINK_CTL 0x886c
+
+struct bwfm_event_info { u32 code, status, reason, flags, datalen;  u8 addr[6];  const u8 *data; };
+
+// 0: an event for us; -1: it is some other frame, or it is damaged
+static inline int bwfm_event_parse (const u8 *f, int len, struct bwfm_event_info *e) {
+  static const u8 oui[3] = { 0x00, 0x10, 0x18 };    // Broadcom
+  if (len < BWFM_EVENT_HDR_LEN || get_be16 (f + 12) != BWFM_ETHERTYPE_LINK_CTL) return -1;
+  if (f[19] != oui[0] || f[20] != oui[1] || f[21] != oui[2] || get_be16 (f + 22) != 1) return -1;       // sub type 1: event
+  e->flags  = get_be16 (f + 26);
+  e->code   = get_be32 (f + 28);
+  e->status = get_be32 (f + 32);
+  e->reason = get_be32 (f + 36);
+  e->datalen = get_be32 (f + 44);
+  for (int i = 0; i < 6; i++) e->addr[i] = f[48 + i];
+  if (e->datalen > (u32)(len - BWFM_EVENT_HDR_LEN)) return -1;
+  e->data = f + BWFM_EVENT_HDR_LEN;
+  return 0;
+}
+
+@
+\paragraph{The result of a scan.} The chip answers a scan with a series of events [[ESCAN_RESULT]]; each has a small header (total length, version, the
+number that we gave the scan, the number of records) and then that many records of \emph{BSS info}: one access point each. Offsets of the fields are given
+by name; the length of a record is in its second word and may be larger than the part we know (newer firmware adds fields at the end).
+The \emph{information elements} at the end of a record are the ones of the beacon frame: a list of (type, length, bytes). From them we want one thing, the protection:
+
+\begin{itemize}
+\item an element of type 48 (RSN) is WPA2 or WPA3. Its list of \emph{key management} suites says how the key is made: suite type 2 is a passphrase (PSK), 8 is
+  WPA3's SAE, 1 and 5 are the user-name-and-password kind (802.1X). The cipher suites say TKIP (2) or AES (4).
+  We call it [[WIFI_WPA2_PSK]] if a passphrase works and the router does not insist on protected management frames (a bit of the RSN capabilities); everything else is [[WIFI_OTHER]].
+\item an element of type 221 that begins with [[00:50:f2:01]] is the old WPA (not supported: [[WIFI_OTHER]]).
+\item no element, but the \emph{privacy} bit of the capabilities is set: WEP ([[WIFI_OTHER]]).
+\item neither: an open network.
+\end{itemize}
+
+<<bwfmproto.h>>=
+#define BSS_VERSION          0                     // offsets of the fields of one record of an escan result
+#define BSS_LENGTH           4
+#define BSS_BSSID            8
+#define BSS_CAPABILITY       16
+#define BSS_SSID_LEN         18
+#define BSS_SSID             19
+#define BSS_CHANSPEC         72
+#define BSS_RSSI             78                    // signed 16 bit, dBm
+#define BSS_CTL_CH           88                    // the channel of the access point (the "control channel" if it uses 40 or 80 MHz)
+#define BSS_IE_OFFSET        116
+#define BSS_IE_LENGTH        120
+#define BSS_MIN_LENGTH       124                   // what we need of the record
+#define ESCAN_HDR_LEN        12                    // buflen, version, sync_id, bss_count
+
+// the cipher bits of 'wsec' for a suite list entry
+static inline int bwfm_cipher_bit (u8 type) { return type == 4 ? BWFM_CRYPTO_AES : type == 2 ? BWFM_CRYPTO_TKIP : 0; }
+
+// the protection from the information elements and the capabilities; *wsec: the ciphers to switch on (BWFM_CRYPTO_*) if it is WPA2
+static inline int bwfm_security (const u8 *ie, int len, int capability, u8 *wsec) {
+  int rsn = 0, wpa = 0, psk = 0, pmf_required = 0, ciphers = 0;
+  for (int i = 0; i + 2 <= len; ) {
+    int id = ie[i], l = ie[i + 1];
+    const u8 *p = ie + i + 2;
+    if (i + 2 + l > len) break;
+    if (id == 48 && l >= 8) {                      // RSN: version, group suite, count, pairwise suites, count, key management suites, capabilities
+      rsn = 1;
+      ciphers |= bwfm_cipher_bit (p[5]);
+      int n = get_le16 (p + 6), at = 8;
+      for (int k = 0; k < n && at + 4 <= l; k++, at += 4) ciphers |= bwfm_cipher_bit (p[at + 3]);
+      if (at + 2 <= l) {
+        n = get_le16 (p + at);  at += 2;
+        for (int k = 0; k < n && at + 4 <= l; k++, at += 4) if (p[at + 3] == 2) psk = 1;
+        if (at + 2 <= l && (get_le16 (p + at) & 0x40)) pmf_required = 1;
+      }
+    } else if (id == 221 && l >= 4 && p[0] == 0x00 && p[1] == 0x50 && p[2] == 0xf2 && p[3] == 1) wpa = 1;
+    i += 2 + l;
+  }
+  *wsec = ciphers ? ciphers : BWFM_CRYPTO_AES;
+  if (rsn) return (psk && !pmf_required) ? WIFI_WPA2_PSK : WIFI_OTHER;
+  if (wpa || (capability & 0x10)) return WIFI_OTHER;
+  return WIFI_OPEN;
+}
+
+// one record -> one network; 0, or -1 if the record is too short or its elements reach beyond its end
+static inline int bwfm_bss_parse (const u8 *b, int len, struct wifi_ap *ap, u8 *wsec) {
+  if (len < BSS_MIN_LENGTH) return -1;
+  u32 ie_off = get_le16 (b + BSS_IE_OFFSET), ie_len = get_le32 (b + BSS_IE_LENGTH);
+  if (ie_off > (u32)len || ie_len > (u32)len - ie_off) return -1;
+  int n = b[BSS_SSID_LEN];
+  if (n > WIFI_SSID_MAX) n = WIFI_SSID_MAX;
+  for (int i = 0; i < n; i++) ap->ssid[i] = (b[BSS_SSID + i] < 0x20) ? '?' : b[BSS_SSID + i];       // (the name is text for the console: no control characters)
+  ap->ssid[n] = 0;
+  for (int i = 0; i < 6; i++) ap->bssid[i] = b[BSS_BSSID + i];
+  ap->rssi = (int)(short)get_le16 (b + BSS_RSSI);
+  ap->channel = b[BSS_CTL_CH] ? b[BSS_CTL_CH] : (get_le16 (b + BSS_CHANSPEC) & 0xff);
+  ap->security = bwfm_security (b + ie_off, ie_len, get_le16 (b + BSS_CAPABILITY), wsec);
+  return 0;
+}
+
+// the data of one ESCAN_RESULT event: calls add () for every record; returns the number of records, or -1 if the header or a length is wrong
+static inline int bwfm_escan_records (const u8 *d, int len, void (*add) (const struct wifi_ap *ap, u8 wsec)) {
+  if (len < ESCAN_HDR_LEN) return -1;
+  int count = get_le16 (d + 10), at = ESCAN_HDR_LEN, done = 0;
+  for (int i = 0; i < count; i++) {
+    if (at + BSS_LENGTH + 4 > len) return -1;
+    int reclen = get_le32 (d + at + BSS_LENGTH);
+    if (reclen < BSS_MIN_LENGTH || reclen > len - at) return -1;
+    struct wifi_ap ap;  u8 wsec;
+    if (bwfm_bss_parse (d + at, reclen, &ap, &wsec) == 0) { add (&ap, wsec);  done++; }
+    at += reclen;
+  }
+  return done;
+}
+
+@
+\paragraph{One entry for each name, strongest first.} A network usually consists of several access points (one on 2.4~GHz and one on 5~GHz, a second one in the
+next room) with the same name. The user chooses a name, so the list has each name once, with the signal of the strongest access point. A hidden network has an empty
+name; those stay as they are (one for each access point), because nothing says which of them belong together. The list is sorted by the signal, strongest first.
+
+<<bwfmproto.h>>=
+static inline int wifi_same_name (const struct wifi_ap *a, const struct wifi_ap *b) {
+  int i = 0;
+  while (a->ssid[i] && a->ssid[i] == b->ssid[i]) i++;
+  return a->ssid[i] == 0 && b->ssid[i] == 0;
+}
+
+// merges and sorts a[0..n-1] in place; returns the new number
+static inline int wifi_collapse (struct wifi_ap *a, int n) {
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    int j;
+    for (j = 0; j < m; j++) if (a[i].ssid[0] && wifi_same_name (&a[i], &a[j])) break;
+    if (j < m) { if (a[i].rssi > a[j].rssi) a[j] = a[i]; }                        // the same name again: keep the stronger access point
+    else a[m++] = a[i];
+  }
+  for (int i = 1; i < m; i++) {                                                  // insertion sort: strongest first
+    struct wifi_ap t = a[i];
+    int j = i - 1;
+    while (j >= 0 && a[j].rssi < t.rssi) { a[j + 1] = a[j];  j--; }
+    a[j + 1] = t;
+  }
+  return m;
+}
+#endif
+@
+
+\subsection{The driver, step by step (see \texttt{bwfm.c})}
+
+The file is put together from the parts of the next pages, in the order in which the chip is brought up: the access to the chip's internal bus, the
+chip itself (its cores, clocks, RAM), the firmware, the frames, the commands, the events, the start-up commands, the scan, the join, and the glue to the kernel.
+Everything is \emph{polled}: there is no interrupt and no thread of its own. Whoever needs something from the chip (a system call that scans, the network thread that asks for a frame)
+runs the driver's [[poll]] until what he waits for has arrived. A flag [[busy]] keeps two of them from using the bus at the same time.
+
+<<bwfm.c>>=
+<<bwfm.c: licence and includes>>
+
+<<bwfm.c: state and bus access>>
+
+<<bwfm.c: backplane>>
+
+<<bwfm.c: chip>>
+
+<<bwfm.c: firmware>>
+
+<<bwfm.c: frames>>
+
+<<bwfm.c: commands>>
+
+<<bwfm.c: events>>
+
+<<bwfm.c: start>>
+
+<<bwfm.c: scan>>
+
+<<bwfm.c: join>>
+
+<<bwfm.c: network driver>>
+
+<<bwfm.c: attach>>
+@
+
+<<bwfm.c: licence and includes>>=
+/*
+ * Ulix ARM64 -- driver for the Wi-Fi chip of the Raspberry Pi 4B (Cypress CYW43455, SDIO), "bwfm0"
+ *
+ * The order of the steps (chip start, firmware download, start-up commands, scan, join) and the numbers are those of OpenBSD's bwfm driver (see bwfmproto.h
+ * for the notice that applies to them); the code is written new for Ulix. The WPA2 handshake is done by the firmware (the host hands over the passphrase),
+ * which OpenBSD does not do; that part follows the way Linux's brcmfmac uses the chip (facts only).
+ *
+ * Copyright (c) 2010-2016 Broadcom Corporation
+ * Copyright (c) 2016,2017 Patrick Wildt <patrick@blueri.se>
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies. THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+ * REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+ * DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+ * NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+#include "net.h"
+#include "bwfmbus.h"
+#include "bwfmproto.h"
+#include "delay.h"
+
+#define LOG(...) printf ("bwfm0: " __VA_ARGS__)
+
+static u64 now_ms (void) {                                       // milliseconds from the counter of the generic timer
+  u64 freq, now;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
+  return now / (freq / 1000);
+}
+
+// (the kernel has no memcpy for drivers; four small helpers do)
+static void copy (void *to, const void *from, int n) { u8 *d = to;  const u8 *s = from;  while (n-- > 0) *d++ = *s++; }
+static void zero (void *to, int n) { u8 *d = to;  while (n-- > 0) *d++ = 0; }
+static int  equal (const void *a, const void *b, int n) { const u8 *p = a, *q = b;  while (n-- > 0) if (*p++ != *q++) return 0;  return 1; }
+static int  length (const char *s) { int n = 0;  while (s[n]) n++;  return n; }
+
+char bwfm_country[3] = "DE";
+void (*bwfm_idle) (void) = 0;
+static void idle (void) { delay_us (100);  if (bwfm_idle) bwfm_idle (); }          // one step of waiting
+
+@
+\subsubsection{Access to the bus, and the window on the backplane}
+
+Function~1 reaches the chip's internal bus, the \emph{backplane}, where the cores sit: ChipCommon, the SDIO device core, the ARM core with its RAM, the radio core.
+Its address space is 32 bit, but a CMD53 on function~1 has only 15 bits of address. The chip therefore shows a 32 KByte \emph{window} of the backplane; three
+byte registers on function~1 ([[SBADDRLOW]], [[MID]], [[HIGH]]) say which window, and an access to [[address & 0x7fff]] reaches
+the word at \emph{window + offset}. Bit 15 of the address on the bus, set, means ``this is a 32 bit access'' (without it the chip does a single byte).
+So the driver keeps the window it has set ([[window]]) and moves it only when an access is outside.
+
+<<bwfm.c: state and bus access>>=
+static const struct wifi_bus *bus;                               // the way to the chip (SDIO, or the fake chip of the tests)
+static int bus_errors;                                           // transfers that the bus refused: a count, for the log
+static int busy;                                                 // somebody is using the chip
+
+static u8 get8 (int func, u32 addr)          { u8 v = 0;  if (bus->read8 (func, addr, &v)) bus_errors++;  return v; }
+static void put8 (int func, u32 addr, u8 v)  { if (bus->write8 (func, addr, v)) bus_errors++; }
+
+@
+<<bwfm.c: backplane>>=
+static u32 window = 0xffffffff;                                  // the 32 KByte page that the window shows (none yet)
+
+static void set_window (u32 addr) {
+  u32 page = addr & ~(u32)BWFM_SDIO_SB_OFT_ADDR_MASK;
+  if (page == window) return;
+  put8 (1, BWFM_SDIO_SBADDRLOW,  (page >> 8) & 0x80);            // (bit 15 of the address: the lowest bit that these three registers hold)
+  put8 (1, BWFM_SDIO_SBADDRMID,  (page >> 16) & 0xff);
+  put8 (1, BWFM_SDIO_SBADDRHIGH, (page >> 24) & 0xff);
+  window = page;
+}
+
+static u32 bp_read32 (u32 addr) {
+  u8 b[4] __attribute__ ((aligned (4)));
+  set_window (addr);
+  if (bus->read (1, (addr & BWFM_SDIO_SB_OFT_ADDR_MASK) | BWFM_SDIO_SB_ACCESS_2_4B_FLAG, 1, b, 4)) bus_errors++;
+  return get_le32 (b);
+}
+
+static void bp_write32 (u32 addr, u32 v) {
+  u8 b[4] __attribute__ ((aligned (4)));
+  put_le32 (b, v);
+  set_window (addr);
+  if (bus->write (1, (addr & BWFM_SDIO_SB_OFT_ADDR_MASK) | BWFM_SDIO_SB_ACCESS_2_4B_FLAG, 1, b, 4)) bus_errors++;
+}
+
+// bytes of RAM (or any backplane address) in pieces that stay inside one window; the bus wants multiples of 4 bytes, so the end is padded
+static u8 bounce[2048] __attribute__ ((aligned (16)));
+
+static int bp_block (u32 addr, void *data, int len, int write) {
+  u8 *d = data;
+  while (len > 0) {
+    set_window (addr);
+    int n = 0x8000 - (addr & BWFM_SDIO_SB_OFT_ADDR_MASK);
+    if (n > len) n = len;
+    if (n > (int)sizeof bounce) n = sizeof bounce;
+    int n4 = (n + 3) & ~3, err;
+    u32 sdaddr = (addr & BWFM_SDIO_SB_OFT_ADDR_MASK) | BWFM_SDIO_SB_ACCESS_2_4B_FLAG;
+    if (write) {
+      copy (bounce, d, n);  zero (bounce + n, n4 - n);
+      err = bus->write (1, sdaddr, 1, bounce, n4);
+    } else {
+      err = bus->read (1, sdaddr, 1, bounce, n4);
+      copy (d, bounce, n);
+    }
+    if (err) { bus_errors++;  return -1; }
+    addr += n;  d += n;  len -= n;
+  }
+  return 0;
+}
+
+@
+\subsubsection{The chip: clock, list of cores, RAM}
+
+After power-up only the SDIO part of the chip runs, on a slow clock (the \emph{ALP} clock). The driver asks for it and waits until the chip says it is available,
+and then reads which chip it is: ChipCommon sits at a fixed address and has the chip number (0x4345 for ours). The chip has a ROM that lists all cores with
+their addresses (the \emph{enumeration ROM}, its address is a register of ChipCommon). The driver walks the list once and remembers, for each core it knows, the
+address of its registers ([[base]]) and of its \emph{wrapper} ([[wrap]]): the extra registers with which a core is reset and clocked. A core is reset like this: set the clock-and-force bits in the wrapper, put it into reset, wait, set the bits for the state afterwards, take it out of reset.
+(Only the ARM CR4 variant, which is the CYW43455's, is kept from OpenBSD's code; the older CM3 and the CA7 are left out.)
+
+<<bwfm.c: chip>>=
+struct core { u32 id, base, wrap, rev; };
+static struct core cores[12];
+static int ncores;
+static u32 chip, chiprev, rambase, ramsize, pmurev;
+
+static struct core *get_core (u32 id) {
+  for (int i = 0; i < ncores; i++) if (cores[i].id == id) return &cores[i];
+  return 0;
+}
+
+// the clock: ask for the ALP clock and wait for the chip to say yes (the chip still runs without a firmware)
+static int clock_alp (void) {
+  u8 set = BWFM_CLK_ALP_AVAIL_REQ | BWFM_CLK_FORCE_HW_CLKREQ_OFF, v;
+  put8 (1, BWFM_SDIO_CHIPCLKCSR, set);
+  v = get8 (1, BWFM_SDIO_CHIPCLKCSR);
+  if ((v & ~(BWFM_CLK_ALP_AVAIL | BWFM_CLK_HT_AVAIL)) != set) { LOG ("clock register: wrote 0x%02x, read 0x%02x\n", set, v);  return -1; }
+  for (int i = 0; i < 1000 && !(v & (BWFM_CLK_ALP_AVAIL | BWFM_CLK_HT_AVAIL)); i++) v = get8 (1, BWFM_SDIO_CHIPCLKCSR);
+  if (!(v & (BWFM_CLK_ALP_AVAIL | BWFM_CLK_HT_AVAIL))) { LOG ("the chip does not give an ALP clock (0x%02x)\n", v);  return -1; }
+  put8 (1, BWFM_SDIO_CHIPCLKCSR, BWFM_CLK_FORCE_HW_CLKREQ_OFF | BWFM_CLK_FORCE_ALP);
+  delay_us (65);
+  put8 (1, BWFM_SDIO_SDIOPULLUP, 0);
+  return 0;
+}
+
+// ask for a clock (the ALP clock while the firmware is loaded, the fast HT clock once it runs) and wait until the chip has it; the PLL of the HT clock takes a while to lock
+static int clock_request (u8 request, u8 available) {
+  put8 (1, BWFM_SDIO_CHIPCLKCSR, request);
+  u64 t0 = now_ms ();
+  for (;;) {
+    u8 v = get8 (1, BWFM_SDIO_CHIPCLKCSR);
+    if ((v & available) == available) return 0;
+    if (now_ms () - t0 > 1000) { LOG ("the chip does not give the clock (asked 0x%02x, got 0x%02x)\n", request, v);  return -1; }
+    delay_us (1000);
+  }
+}
+
+// ---- the list of cores ----
+// The slave address records of one core: the first of kind "slave" is its register base, the first of kind "wrapper" (slave wrapper, or master wrapper if the
+// core has a master port) is its wrapper. A record may be followed by an extra word with a size, or have 64 bit addresses. The list goes on with the next core
+// ("component") or ends with the end mark.
+static int erom_regaddr (u32 *erom, u32 *base, u32 *wrap) {
+  u32 v = bp_read32 (*erom), type = v & BWFM_DMP_DESC_MASK, wraptype;
+  *base = *wrap = 0;
+  if (type == BWFM_DMP_DESC_MASTER_PORT) { wraptype = BWFM_DMP_SLAVE_TYPE_MWRAP;  *erom += 4; }
+  else if ((type & ~BWFM_DMP_DESC_ADDRSIZE_GT32) == BWFM_DMP_DESC_ADDRESS) wraptype = BWFM_DMP_SLAVE_TYPE_SWRAP;
+  else return 1;
+  do {
+    do {
+      v = bp_read32 (*erom);  type = v & BWFM_DMP_DESC_MASK;
+      if (type == BWFM_DMP_DESC_COMPONENT) return 0;
+      if (type == BWFM_DMP_DESC_EOT) return 1;
+      *erom += 4;
+    } while ((type & ~BWFM_DMP_DESC_ADDRSIZE_GT32) != BWFM_DMP_DESC_ADDRESS);
+    if (type & BWFM_DMP_DESC_ADDRSIZE_GT32) *erom += 4;
+    u32 sztype = (v & BWFM_DMP_SLAVE_SIZE_TYPE) >> 4;
+    if (sztype == BWFM_DMP_SLAVE_SIZE_DESC) {
+      v = bp_read32 (*erom);  type = v & BWFM_DMP_DESC_MASK;
+      *erom += (type & BWFM_DMP_DESC_ADDRSIZE_GT32) ? 8 : 4;
+    }
+    if (sztype != BWFM_DMP_SLAVE_SIZE_4K && sztype != BWFM_DMP_SLAVE_SIZE_8K) continue;
+    u32 stype = (v & BWFM_DMP_SLAVE_TYPE) >> 6;
+    if (*base == 0 && stype == BWFM_DMP_SLAVE_TYPE_SLAVE) *base = v & BWFM_DMP_SLAVE_ADDR_BASE;
+    if (*wrap == 0 && stype == wraptype) *wrap = v & BWFM_DMP_SLAVE_ADDR_BASE;
+  } while (*base == 0 || *wrap == 0);
+  return 0;
+}
+
+static int erom_scan (void) {
+  u32 erom = bp_read32 (BWFM_CHIP_BASE + BWFM_CC_EROMPTR);
+  ncores = 0;
+  for (int guard = 0; guard < 4096; guard++) {
+    u32 v = bp_read32 (erom);  erom += 4;
+    if ((v & BWFM_DMP_DESC_MASK) == BWFM_DMP_DESC_EOT) return 0;
+    if ((v & BWFM_DMP_DESC_MASK) != BWFM_DMP_DESC_COMPONENT) continue;
+    u32 id = (v & BWFM_DMP_COMP_PARTNUM) >> 8;
+    v = bp_read32 (erom);  erom += 4;
+    if ((v & BWFM_DMP_DESC_MASK) != BWFM_DMP_DESC_COMPONENT) { LOG ("list of cores: second word of a core is wrong (0x%x)\n", v);  return -1; }
+    u32 nmw = (v & BWFM_DMP_COMP_NUM_MWRAP) >> 14, nsw = (v & BWFM_DMP_COMP_NUM_SWRAP) >> 19, rev = (v & BWFM_DMP_COMP_REVISION) >> 24;
+    if (nmw + nsw == 0 && id != BWFM_CORE_PMU && id != BWFM_CORE_GCI) continue;       // (a core without a wrapper cannot be reset: not interesting)
+    u32 base, wrap;
+    if (erom_regaddr (&erom, &base, &wrap)) continue;
+    if (ncores < (int)(sizeof cores / sizeof cores[0])) { cores[ncores].id = id;  cores[ncores].base = base;  cores[ncores].wrap = wrap;  cores[ncores].rev = rev;  ncores++; }
+  }
+  return -1;
+}
+
+// ---- reset and clock of one core, through its wrapper ----
+static void core_disable (struct core *c, u32 prereset, u32 reset) {
+  if ((bp_read32 (c->wrap + BWFM_AGENT_RESET_CTL) & BWFM_AGENT_RESET_CTL_RESET) == 0) {         // not in reset yet: put it there
+    bp_write32 (c->wrap + BWFM_AGENT_IOCTL, prereset | BWFM_AGENT_IOCTL_FGC | BWFM_AGENT_IOCTL_CLK);
+    bp_read32 (c->wrap + BWFM_AGENT_IOCTL);
+    bp_write32 (c->wrap + BWFM_AGENT_RESET_CTL, BWFM_AGENT_RESET_CTL_RESET);
+    delay_us (20);
+    for (int i = 300; i > 0 && bp_read32 (c->wrap + BWFM_AGENT_RESET_CTL) != BWFM_AGENT_RESET_CTL_RESET; i--) ;
+  }
+  bp_write32 (c->wrap + BWFM_AGENT_IOCTL, reset | BWFM_AGENT_IOCTL_FGC | BWFM_AGENT_IOCTL_CLK);
+  bp_read32 (c->wrap + BWFM_AGENT_IOCTL);
+}
+
+static void core_reset (struct core *c, u32 prereset, u32 reset, u32 postreset) {
+  core_disable (c, prereset, reset);
+  for (int i = 50; i > 0 && (bp_read32 (c->wrap + BWFM_AGENT_RESET_CTL) & BWFM_AGENT_RESET_CTL_RESET); i--) {
+    bp_write32 (c->wrap + BWFM_AGENT_RESET_CTL, 0);
+    delay_us (60);
+  }
+  bp_write32 (c->wrap + BWFM_AGENT_IOCTL, postreset | BWFM_AGENT_IOCTL_CLK);
+  bp_read32 (c->wrap + BWFM_AGENT_IOCTL);
+}
+
+// Stop the processor (it stays halted in reset) and switch the radio cores off: the state in which the RAM can be written.
+static void chip_set_passive (void) {
+  struct core *cr4 = get_core (BWFM_CORE_ARM_CR4);
+  u32 val = bp_read32 (cr4->wrap + BWFM_AGENT_IOCTL);
+  core_reset (cr4, val & BWFM_AGENT_IOCTL_ARMCR4_CPUHALT, BWFM_AGENT_IOCTL_ARMCR4_CPUHALT, BWFM_AGENT_IOCTL_ARMCR4_CPUHALT);
+  for (int i = 0; i < ncores; i++)
+    if (cores[i].id == BWFM_CORE_80211) core_disable (&cores[i], BWFM_AGENT_D11_IOCTL_PHYRESET | BWFM_AGENT_D11_IOCTL_PHYCLOCKEN, BWFM_AGENT_D11_IOCTL_PHYCLOCKEN);
+}
+
+// Start the processor at the vector in 'rstvec': the vector is written to address 0 (where the ARM core boots from), then the core is let out of reset and
+// out of the halt state.
+static int chip_set_active (u32 rstvec) {
+  struct core *sdio = get_core (BWFM_CORE_SDIO_DEV), *cr4 = get_core (BWFM_CORE_ARM_CR4);
+  bp_write32 (sdio->base + BWFM_SDPCMD_INTSTATUS, 0xffffffff);
+  if (rstvec) { u8 v[4];  put_le32 (v, rstvec);  bp_block (0, v, 4, 1); }
+  core_reset (cr4, BWFM_AGENT_IOCTL_ARMCR4_CPUHALT, 0, 0);
+  return 0;
+}
+
+// The RAM of the ARM core is made of banks, which the core describes: how many (two nibbles of the capability register), and for each the size in units
+// of 8 KByte (or of 1 KByte, if a flag says so).
+static void chip_ramsize (struct core *cr4) {
+  u32 cap = bp_read32 (cr4->base + BWFM_ARMCR4_CAP);
+  u32 banks = (cap & 0xf) + ((cap >> 4) & 0xf);
+  ramsize = 0;
+  for (u32 i = 0; i < banks; i++) {
+    bp_write32 (cr4->base + BWFM_ARMCR4_BANKIDX, i);
+    u32 info = bp_read32 (cr4->base + BWFM_ARMCR4_BANKINFO);
+    u32 block = (info & BWFM_ARMCR4_BANKINFO_BLK_1K_MASK) ? 1024 : 8192;
+    ramsize += ((info & BWFM_ARMCR4_BANKINFO_BSZ_MASK) + 1) * block;
+  }
+}
+
+static int chip_attach (void) {
+  window = 0xffffffff;
+  if (clock_alp ()) return -1;
+  u32 id = bp_read32 (BWFM_CHIP_BASE + BWFM_CC_CHIPID);
+  chip = id & 0xffff;  chiprev = (id >> 16) & 0xf;
+  if (chip != BWFM_CHIP_4345) { LOG ("chip 0x%x is not a CYW43455 (the first word of ChipCommon is 0x%08x)\n", chip, id);  return -1; }
+  if ((id >> 28) != 1) { LOG ("the chip's bus is not of the \"AI\" kind (0x%x)\n", id >> 28);  return -1; }
+  if (erom_scan ()) return -1;
+  struct core *cc = get_core (BWFM_CORE_CHIPCOMMON), *cr4 = get_core (BWFM_CORE_ARM_CR4), *sdio = get_core (BWFM_CORE_SDIO_DEV);
+  if (!cc || !cr4 || !sdio) { LOG ("a core is missing in the list (%d cores)\n", ncores);  return -1; }
+  chip_set_passive ();
+  chip_ramsize (cr4);
+  rambase = BWFM_RAMBASE_4345;
+  if (bp_read32 (cc->base + BWFM_CC_CAPABILITIES) & BWFM_CC_CAP_PMU) pmurev = bp_read32 (cc->base + BWFM_CC_PMUCAPABILITIES) & 0xff;
+  if (sdio->rev >= 12) {                                                          // "keep SDIO on": the chip may not go to sleep behind our back
+    u8 v = get8 (1, BWFM_SDIO_SLEEPCSR);
+    if (!(v & BWFM_SDIO_SLEEPCSR_KSO)) put8 (1, BWFM_SDIO_SLEEPCSR, v | BWFM_SDIO_SLEEPCSR_KSO);
+  }
+  put8 (0, BWFM_SDIO_CCCR_CARDCTRL, get8 (0, BWFM_SDIO_CCCR_CARDCTRL) | BWFM_SDIO_CCCR_CARDCTRL_WLANRESET);
+  bp_write32 (cc->base + BWFM_CC_PMUCONTROL, bp_read32 (cc->base + BWFM_CC_PMUCONTROL) | (2 @<< BWFM_CC_PMUCONTROL_RES_RELOAD_SHIFT));
+  put8 (0, BWFM_SDIO_CCCR_IOEN, get8 (0, BWFM_SDIO_CCCR_IOEN) & ~4);              // function 2 off until the firmware runs
+  put8 (1, BWFM_SDIO_CHIPCLKCSR, 0);
+  LOG ("chip %x rev %d: %d cores, RAM %d KByte at 0x%x\n", chip, chiprev, ncores, ramsize / 1024, rambase);
+  return 0;
+}
+
+@
+\subsubsection{The firmware: files, download, start}
+
+The three files (firmware, NVRAM text, CLM blob) are not part of the repository or of the image (section~81 of [[ARM64-PORT.md]] gives the reason: the licence of the
+firmware allows to use it \emph{with the chip}, and the user fetches it with a script). The driver finds them in \texttt{/lib/firmware/brcm/} of the root file system, under the names
+of the Linux firmware repository. It reads a file through the small table [[struct bwfm_files]] (the default reads the Minix file system, the tests put a table of their own),
+\emph{in pieces of 2 KByte}: the firmware has 616\,000 bytes, which is not kept in the kernel's memory.
+
+The order of the steps is that of OpenBSD: firmware to the start of the RAM and compare it back; NVRAM to the \emph{end} of the RAM and compare it back; the first word of the
+firmware is its \emph{reset vector}, the address where the processor starts; start the processor. The name of the NVRAM file contains the board name (the first word of the
+\texttt{compatible} of the device tree: [[raspberrypi,4-model-b]]); a file without a board name is the fallback.
+
+<<bwfm.c: firmware>>=
+// ---- where the files are ----
+static int fs_size (const char *name) {
+  char path[96];
+  sprintf (path, "/lib/firmware/brcm/%s", name);
+  u32 ino = minix_lookup (path);
+  return ino ? (int)minix_size (ino) : -1;
+}
+
+static int fs_read (const char *name, u32 offset, void *buf, int len) {
+  char path[96];
+  sprintf (path, "/lib/firmware/brcm/%s", name);
+  u32 ino = minix_lookup (path);
+  return ino ? (int)minix_read (ino, offset, buf, len) : -1;
+}
+
+static const struct bwfm_files fs_files = { fs_size, fs_read };
+const struct bwfm_files *bwfm_files = &fs_files;
+const char *bwfm_board = "raspberrypi,4-model-b";
+
+static const char *const fw_names[]  = { "brcmfmac43455-sdio.bin", "cyfmac43455-sdio.bin", 0 };
+static const char *const clm_names[] = { "brcmfmac43455-sdio.clm_blob", "cyfmac43455-sdio.clm_blob", 0 };
+
+// the first name in the list that exists; its size in *size
+static const char *find_file (const char *const *names, int *size) {
+  for (int i = 0; names[i]; i++) if ((*size = bwfm_files->size (names[i])) >= 0) return names[i];
+  return 0;
+}
+
+static u8 piece[2048] __attribute__ ((aligned (16)));            // a piece of a file
+static u8 piece2[2048] __attribute__ ((aligned (16)));           // the same piece, read back from the chip's RAM
+static u8 nvtext[4096 + 16] __attribute__ ((aligned (16)));      // the NVRAM file (later: the NVRAM read back from the RAM), and the file converted
+static u8 nvram[4096 + 16] __attribute__ ((aligned (16)));
+
+// file -> RAM, in pieces; with 'verify' it is read back and compared (a wrong bit in the firmware would only show as a chip that does not answer)
+static int ram_load (const char *name, int size, u32 addr, int verify) {
+  for (int off = 0; off < size; off += sizeof piece) {
+    int n = size - off < (int)sizeof piece ? size - off : (int)sizeof piece;
+    if (bwfm_files->read (name, off, piece, n) != n) { LOG ("cannot read %s at %d\n", name, off);  return -1; }
+    if (bp_block (addr + off, piece, n, 1)) return -1;
+  }
+  if (!verify) return 0;
+  for (int off = 0; off < size; off += sizeof piece) {
+    int n = size - off < (int)sizeof piece ? size - off : (int)sizeof piece;
+    if (bwfm_files->read (name, off, piece, n) != n || bp_block (addr + off, piece2, n, 0)) return -1;
+    if (!equal (piece, piece2, n)) { LOG ("%s: the RAM differs from the file at byte %d\n", name, off);  return -1; }
+  }
+  return 0;
+}
+
+static int download_firmware (void) {
+  int size, nvsize = -1;
+  const char *fw = find_file (fw_names, &size);
+  if (!fw || size < 1024) { LOG ("no firmware: /lib/firmware/brcm/%s is missing (tools/fetch_wifi_firmware.sh fetches it)\n", fw_names[0]);  return -1; }
+  char name[96];
+  sprintf (name, "brcmfmac43455-sdio.%s.txt", bwfm_board);
+  const char *nv = name;
+  if ((nvsize = bwfm_files->size (name)) < 0) { nv = "brcmfmac43455-sdio.txt";  nvsize = bwfm_files->size (nv); }
+  if (nvsize < 0) { LOG ("no NVRAM file: /lib/firmware/brcm/%s is missing\n", name);  return -1; }
+  if (nvsize > (int)sizeof nvtext) { LOG ("the NVRAM file is too big (%d bytes)\n", nvsize);  return -1; }
+  if (bwfm_files->read (nv, 0, nvtext, nvsize) != nvsize) { LOG ("cannot read %s\n", nv);  return -1; }
+  int nvlen = bwfm_nvram_convert (nvtext, nvsize, nvram, sizeof nvram);
+  if (nvlen < 0) { LOG ("the NVRAM text does not convert\n");  return -1; }
+
+  if (clock_request (BWFM_CLK_ALP_AVAIL_REQ, BWFM_CLK_ALP_AVAIL)) return -1;
+  LOG ("firmware %s (%d bytes), NVRAM %s (%d bytes of text, %d converted)\n", fw, size, nv, nvsize, nvlen);
+  if (ram_load (fw, size, rambase, 1)) return -1;
+  u32 at = rambase + ramsize - nvlen;
+  if (bp_block (at, nvram, nvlen, 1) || bp_block (at, nvtext, nvlen, 0) || !equal (nvtext, nvram, nvlen)) { LOG ("the NVRAM in the RAM differs from the file\n");  return -1; }
+
+  u8 vector[4];
+  if (bwfm_files->read (fw, 0, vector, 4) != 4) return -1;
+  chip_set_active (get_le32 (vector));                          // the processor runs: the firmware boots (and waits for us)
+  put8 (1, BWFM_SDIO_CHIPCLKCSR, 0);
+  return 0;
+}
+
+@
+\subsubsection{Frames: SDPCM on function 2}
+
+After the start the chip answers on function~2. To \emph{send}, the driver writes a whole frame to the FIFO, but only if the chip has room: it has told us in the
+header of its last frame the highest sequence number it accepts ([[tx_max_seq]]), and we may send while our own number is below that. (OpenBSD starts the sequence
+at 255 so that the first frame is number 0 and one frame is allowed before the chip has said anything.) To \emph{receive}, the driver reads the 12 bytes of a
+header, and if they are a frame, the rest of it; zero bytes mean that the FIFO is empty. The frame goes to the function for its channel. Note that OpenBSD reads from the FIFO with a
+\emph{fixed} address and writes with a \emph{counting} address; the driver does the same ([[increment]]).
+
+<<bwfm.c: frames>>=
+static u8 txbuf[2048] __attribute__ ((aligned (16)));
+static u8 rxbuf[2048] __attribute__ ((aligned (16)));
+static u8 tx_seq = 0xff, tx_max_seq;
+static int fw_ready;                                             // the firmware has said "I am ready" in the mailbox
+static int rx_errors;
+
+static u32 fifo_address (void) {                                  // (the address on function 2 is not used by the chip, but OpenBSD sets the window and the address like this)
+  struct core *cc = get_core (BWFM_CORE_CHIPCOMMON);
+  set_window (cc->base);
+  return (cc->base & BWFM_SDIO_SB_OFT_ADDR_MASK) | BWFM_SDIO_SB_ACCESS_2_4B_FLAG;
+}
+
+static int tx_ok (void) { u8 room = tx_max_seq - tx_seq;  return room != 0 && !(room & 0x80); }
+
+static void poll_chip (void);
+
+// one frame to the chip: SDPCM header, then the two pieces of the payload
+static int send_sdpcm (int channel, const u8 *p1, int l1, const u8 *p2, int l2) {
+  int len = SDPCM_HDR_LEN + l1 + l2, padded = sdpcm_padded_length (len);
+  if (padded > (int)sizeof txbuf) return -1;
+  u64 t0 = now_ms ();
+  while (!tx_ok ()) {
+    if (now_ms () - t0 > 500) { LOG ("the chip has no room for a frame (sequence %d, limit %d)\n", tx_seq, tx_max_seq);  return -1; }
+    poll_chip ();  idle ();
+  }
+  sdpcm_put_header (txbuf, len, tx_seq++, channel);
+  copy (txbuf + SDPCM_HDR_LEN, p1, l1);
+  if (l2) copy (txbuf + SDPCM_HDR_LEN + l1, p2, l2);
+  zero (txbuf + len, padded - len);
+  if (bus->write (2, fifo_address (), 1, txbuf, padded)) { bus_errors++;  return -1; }
+  return 0;
+}
+
+static int fifo_read (void *buf, int len) {
+  if (bus->read (2, fifo_address (), 0, buf, len)) { bus_errors++;  return -1; }
+  return 0;
+}
+
+static void control_rx (const u8 *data, int len);
+static void frame_rx (int channel, const u8 *frame, int len);
+
+// the frames that the chip has for us (at most 32 at a time: the caller has other things to do)
+static void rx_frames (void) {
+  for (int count = 0; count < 32; count++) {
+    struct sdpcm_header h;
+    if (fifo_read (rxbuf, SDPCM_HDR_LEN)) return;
+    int r = sdpcm_get_header (rxbuf, &h);
+    if (r == 1) return;                                           // nothing there
+    if (r < 0) { rx_errors++;  return; }                          // (we may have lost the place in the stream; the next call will see)
+    tx_max_seq = h.maxseq;
+    int flen = h.length - SDPCM_HDR_LEN, n4 = (int)round_up (flen, 4);
+    if (flen == 0) continue;
+    if (n4 > (int)sizeof rxbuf - SDPCM_HDR_LEN) {                 // too big for us: read it and drop it
+      for (int left = n4; left > 0; left -= sizeof rxbuf) if (fifo_read (rxbuf, left > (int)sizeof rxbuf ? (int)sizeof rxbuf : left)) return;
+      rx_errors++;  continue;
+    }
+    if (fifo_read (rxbuf + SDPCM_HDR_LEN, n4)) return;
+    int off = h.dataoff - SDPCM_HDR_LEN;
+    if (off < 0 || off > flen) { rx_errors++;  continue; }
+    const u8 *data = rxbuf + h.dataoff;
+    int dlen = flen - off;
+    if (h.channel == SDPCM_CHANNEL_CONTROL) control_rx (data, dlen);
+    else if (h.channel == SDPCM_CHANNEL_EVENT || h.channel == SDPCM_CHANNEL_DATA) {
+      if (dlen < BDC_HDR_LEN || bdc_header_length (data) > dlen) { rx_errors++;  continue; }
+      frame_rx (h.channel, data + bdc_header_length (data), dlen - bdc_header_length (data));
+    }
+  }
+}
+
+// What happens when the chip has something to say: look at its interrupt register (the "mailbox" tells that the firmware is ready or has stopped),
+// then take the frames. The register is written back to clear it. Nothing here needs an interrupt: it is called whenever somebody waits.
+static void poll_chip (void) {
+  struct core *sdio = get_core (BWFM_CORE_SDIO_DEV);
+  u32 st = bp_read32 (sdio->base + BWFM_SDPCMD_INTSTATUS) & (BWFM_INT_HMB_SW_MASK | BWFM_INT_CHIPACTIVE);
+  if (st) bp_write32 (sdio->base + BWFM_SDPCMD_INTSTATUS, st);
+  if (st & BWFM_INT_HMB_HOST_INT) {
+    u32 hostint = bp_read32 (sdio->base + BWFM_SDPCMD_TOHOSTMAILBOXDATA);
+    bp_write32 (sdio->base + BWFM_SDPCMD_TOSBMAILBOX, BWFM_TOSBMAILBOX_INT_ACK);
+    if (hostint & (BWFM_TOHOSTMAILBOXDATA_DEVREADY | BWFM_TOHOSTMAILBOXDATA_FWREADY)) fw_ready = 1;
+    if (hostint & BWFM_TOHOSTMAILBOXDATA_FWHALT) LOG ("the firmware has halted\n");
+  }
+  rx_frames ();                                                   // (always: the "frame ready" bit is not reliable, OpenBSD looks every time, too)
+}
+
+@
+\subsubsection{Commands to the firmware (BCDC)}
+
+A command is sent on the control channel and the driver waits for the answer with the same request number: it polls the chip until the answer has been
+filed by [[control_rx]], for at most a second. Only one command is in progress at a time. The two kinds of command are the plain \emph{ioctl} (a command number
+and some data) and the \emph{variable}: command 262 (get) or 263 (set) with the data \emph{name}, a zero byte, and then the value. Most settings of the chip are variables.
+
+<<bwfm.c: commands>>=
+static u8 ctl_out[2048] __attribute__ ((aligned (16)));          // the message to send
+static u8 ctl_in[2048] __attribute__ ((aligned (16)));           // the answer
+static int ctl_in_len, ctl_done;
+static u16 ctl_id;                                               // the number of the request in progress
+static u32 ioctl_status;                                         // the status in the last answer that said "error"
+
+static void control_rx (const u8 *data, int len) {
+  if (len < DCMD_HDR_LEN || ctl_done || (int)(get_le32 (data + 8) >> 16) != ctl_id) return;      // (an answer to an older request that came too late: dropped)
+  if (len > (int)sizeof ctl_in) len = sizeof ctl_in;
+  copy (ctl_in, data, len);
+  ctl_in_len = len;
+  ctl_done = 1;
+}
+
+// 'name' may be 0 (a plain command); the answer's data (after the 16 bytes of header) go to 'answer'. 0, or -1.
+static int command (int cmd, int set, const char *name, const void *data, int len, void *answer, int amax) {
+  int namelen = name ? length (name) + 1 : 0, total = namelen + len;
+  if (DCMD_HDR_LEN + total > (int)sizeof ctl_out) return -1;
+  ctl_id++;
+  dcmd_put_header (ctl_out, cmd, total, set, ctl_id);
+  if (namelen) copy (ctl_out + DCMD_HDR_LEN, name, namelen);
+  if (data) copy (ctl_out + DCMD_HDR_LEN + namelen, data, len); else zero (ctl_out + DCMD_HDR_LEN + namelen, len);
+  ctl_done = 0;
+  if (send_sdpcm (SDPCM_CHANNEL_CONTROL, ctl_out, DCMD_HDR_LEN + total, 0, 0)) return -1;
+  u64 t0 = now_ms ();
+  while (!ctl_done) {
+    if (now_ms () - t0 > 1000) { LOG ("no answer to command %d%s%s\n", cmd, name ? " " : "", name ? name : "");  return -1; }
+    poll_chip ();
+    if (!ctl_done) idle ();
+  }
+  if (get_le32 (ctl_in + 8) & DCMD_ERROR) { ioctl_status = get_le32 (ctl_in + 12);  return -1; }
+  if (answer) {
+    int n = ctl_in_len - DCMD_HDR_LEN;
+    if (n > amax) n = amax;
+    copy (answer, ctl_in + DCMD_HDR_LEN, n);
+  }
+  return 0;
+}
+
+static int var_set (const char *name, const void *data, int len) { return command (BWFM_C_SET_VAR, 1, name, data, len, 0, 0); }
+static int var_get (const char *name, void *answer, int len)     { return command (BWFM_C_GET_VAR, 0, name, 0, len, answer, len); }
+static int var_set_int (const char *name, u32 v) { u8 b[4];  put_le32 (b, v);  return var_set (name, b, 4); }
+static int cmd_set_int (int cmd, u32 v) { u8 b[4];  put_le32 (b, v);  return command (cmd, 1, 0, b, 4, 0, 0); }
+static int cmd_get_int (int cmd, u32 *v) { u8 b[4];  if (command (cmd, 0, 0, 0, 4, b, 4)) return -1;  *v = get_le32 (b);  return 0; }
+
+@
+\subsubsection{Events, and the frames of the network}
+
+Every frame that the chip sends on the event channel or the data channel goes through [[frame_rx]]: if it is an event (type [[0x886c]]), it changes a few variables
+that the waiting code looks at ([[scan_done]], [[link_state]], [[psk_state]], [[join_status]], [[deauthed]]); the networks of a scan are collected into a table; every
+other frame is a packet from the network and goes into a small queue from which [[recv]] of the network driver takes it. (An event can arrive on the data channel, too: this is
+why the type is checked in both cases, and why a frame that is no event is never dropped because of its channel.)
+
+The \emph{link} event says in bit 0 of its flags whether the link is up. For a network with a passphrase, ``up'' is not yet ``usable'': the chip does the WPA handshake
+after the association, and tells how far it got with events [[PSK_SUP]]; status 6 means that the keys are installed. A reason other than 0 with another status says that the handshake failed (a wrong
+passphrase makes the access point reject the message that the chip sends first, or it stops answering). These numbers are the ones of Linux's \texttt{brcmfmac} and have not been checked on a board.
+
+<<bwfm.c: events>>=
+// ---- what the events say ----
+static int scan_done;                                            // the last escan event said "that was all"
+static int link_state = -1;                                      // -1: no news; 0: the link is down; 1: it is up
+static int psk_state;                                            // 0: no news; 1: the keys are installed; -1: the handshake failed
+static u32 psk_reason;
+static int join_status = -1;                                     // the status of the event "join is finished"; -1: no news
+static int deauthed;                                             // the access point has thrown us out (deauthentication or disassociation)
+static int in_join;                                              // a join is waiting for these variables: do not change "joined" behind its back
+static int joined;                                               // joined and, for a passphrase network, keyed
+static int rx_events;
+
+// ---- the networks of the scan: one entry for each access point (BSSID), with the ciphers it wants ----
+struct bss { struct wifi_ap ap;  u8 wsec; };
+static struct bss bss_table[48];
+static int nbss;
+
+static void bss_add (const struct wifi_ap *ap, u8 wsec) {
+  for (int i = 0; i < nbss; i++)
+    if (equal (bss_table[i].ap.bssid, ap->bssid, 6)) {              // the same access point reported again: the newer entry counts (hidden networks show their name only in a probe answer)
+      if (ap->ssid[0] || !bss_table[i].ap.ssid[0]) { bss_table[i].ap = *ap;  bss_table[i].wsec = wsec; }
+      return;
+    }
+  if (nbss < (int)(sizeof bss_table / sizeof bss_table[0])) { bss_table[nbss].ap = *ap;  bss_table[nbss].wsec = wsec;  nbss++; }
+}
+
+static void on_event (const struct bwfm_event_info *e) {
+  rx_events++;
+  switch (e->code) {
+  case BWFM_E_ESCAN_RESULT:
+    if (e->status == BWFM_E_STATUS_PARTIAL) bwfm_escan_records (e->data, e->datalen, bss_add);
+    else scan_done = 1;                                             // success, or an abort: the scan is over either way
+    break;
+  case BWFM_E_LINK:
+    link_state = (e->flags & BWFM_EVENT_MSG_LINK) ? 1 : 0;
+    if (!link_state && !in_join && joined) { joined = 0;  LOG ("the link is down\n"); }
+    break;
+  case BWFM_E_SET_SSID:   join_status = e->status;  break;
+  case BWFM_E_PSK_SUP:
+    if (e->status == BWFM_SUP_KEYED) psk_state = 1;
+    else if (e->reason != 0) { psk_state = -1;  psk_reason = e->reason; }
+    break;
+  case BWFM_E_DEAUTH: case BWFM_E_DEAUTH_IND: case BWFM_E_DISASSOC: case BWFM_E_DISASSOC_IND:
+    deauthed = 1;
+    if (!in_join && joined) { joined = 0;  LOG ("the access point has disconnected us (event %d, reason %d)\n", e->code, e->reason); }
+    break;
+  }
+}
+
+// ---- frames for the network (everything that is not an event) wait here until the network thread takes them ----
+#define RXQ 8
+static u8 rxq[RXQ][1600] __attribute__ ((aligned (16)));
+static int rxq_len[RXQ], rxq_head, rxq_tail, rx_dropped;
+
+static void frame_rx (int channel, const u8 *frame, int len) {
+  struct bwfm_event_info e;
+  if (bwfm_event_parse (frame, len, &e) == 0) { on_event (&e);  return; }
+  if (channel != SDPCM_CHANNEL_DATA || len < 14) return;
+  if ((rxq_head + 1) % RXQ == rxq_tail || len > (int)sizeof rxq[0]) { rx_dropped++;  return; }
+  copy (rxq[rxq_head], frame, len);
+  rxq_len[rxq_head] = len;
+  rxq_head = (rxq_head + 1) % RXQ;
+}
+
+@
+\subsubsection{Starting the chip, and the first commands}
+
+With the firmware running, the host does three things. It asks for the fast clock and keeps it on (the chip may not go to sleep behind our back, which would need the
+\emph{sleep handshake} of OpenBSD: a later improvement). It tells the chip which protocol version it speaks and switches function~2 on, the FIFO for frames. And it waits
+until the firmware says ``ready'' in the mailbox. Some chips and firmware versions can \emph{save and restore} their state around sleep; OpenBSD asks the chip whether it can
+(for the 43455: a bit of a ChipCommon register behind an index register) and then sets a few more bits; we do the same, because the chip may expect it.
+
+The first command is [[GET_VERSION]]. It is also the test that the whole path works: SDPCM frames both ways, the sequence numbers, the credits. The first answer may take a while, so the
+driver tries it up to five times.
+
+After that the driver sets up the chip in the manner of OpenBSD's [[bwfm_preinit]] and [[bwfm_init]]: reads the Ethernet address ([[cur_etheraddr]]) and the firmware version
+text, loads the CLM blob (the \emph{regulatory} table: which channels exist, how much power is allowed, per country), sets the country, asks which version of the scan
+command the firmware has ([[scan_ver]]; the answer ``no such variable'' means the old one), and sets: the \emph{minimum power consumption} mode ([[mpc]]: the radio is off while
+we are not joined), the preference for 5~GHz, the \emph{event mask} (one bit for each event that the chip may report: only the few that the driver reads), the times for scanning, power
+save off, and the offloads off (the chip must not answer ARP and the like on its own). With [[C_UP]] the radio is switched on.
+
+<<bwfm.c: start>>=
+static int sr_capable (void) {                                    // can the chip save its state when it sleeps? (OpenBSD: PMU revision 17 or newer, and a bit that the chip sets)
+  struct core *cc = get_core (BWFM_CORE_CHIPCOMMON);
+  if (pmurev < 17) return 0;
+  bp_write32 (cc->base + BWFM_CC_CHIPCONTROL_ADDR, 3);
+  return (bp_read32 (cc->base + BWFM_CC_CHIPCONTROL_DATA) & 4) != 0;
+}
+
+static int start_firmware (void) {
+  struct core *sdio = get_core (BWFM_CORE_SDIO_DEV);
+  if (clock_request (BWFM_CLK_HT_AVAIL_REQ, BWFM_CLK_ALP_AVAIL | BWFM_CLK_HT_AVAIL)) return -1;
+  u8 clk = get8 (1, BWFM_SDIO_CHIPCLKCSR);
+  put8 (1, BWFM_SDIO_CHIPCLKCSR, clk | BWFM_CLK_FORCE_HT);
+  bp_write32 (sdio->base + BWFM_SDPCMD_TOSBMAILBOXDATA, BWFM_SDPCM_PROT_VERSION @<< 16);
+  put8 (0, BWFM_SDIO_CCCR_IOEN, get8 (0, BWFM_SDIO_CCCR_IOEN) | 4);                 // function 2 on ...
+  u64 t0 = now_ms ();
+  while (!(get8 (0, BWFM_SDIO_CCCR_IORDY) & 4)) {                                   // ... and wait until it says so
+    if (now_ms () - t0 > 100) { LOG ("function 2 does not become ready\n");  return -1; }
+    delay_us (100);
+  }
+  bp_write32 (sdio->base + BWFM_SDPCMD_HOSTINTMASK, BWFM_INT_HMB_SW_MASK | BWFM_INT_CHIPACTIVE);
+  put8 (1, BWFM_SDIO_WATERMARK, 8);
+  if (sr_capable ()) {
+    put8 (1, BWFM_SDIO_WAKEUPCTRL, get8 (1, BWFM_SDIO_WAKEUPCTRL) | BWFM_SDIO_WAKEUPCTRL_HTWAIT);
+    put8 (0, BWFM_SDIO_CCCR_CARDCAP, BWFM_SDIO_CCCR_CARDCAP_CMD14_SUPPORT | BWFM_SDIO_CCCR_CARDCAP_CMD14_EXT);
+    put8 (1, BWFM_SDIO_CHIPCLKCSR, BWFM_CLK_FORCE_HT);
+  } else put8 (1, BWFM_SDIO_CHIPCLKCSR, clk);
+  tx_seq = 0xff;  tx_max_seq = 0;
+  t0 = now_ms ();
+  while (!fw_ready && now_ms () - t0 < 2000) { poll_chip ();  if (!fw_ready) delay_us (1000); }
+  if (!fw_ready) LOG ("the firmware does not say that it is ready: trying anyway\n");
+  return 0;
+}
+
+static u8 mac[6];
+static int scan_ver;                                              // 0: the old layout of the scan parameters, 2: the new one
+static int io_type;                                               // what GET_VERSION said (1: "D11N" chip, 2: "D11AC" chip: only matters for the format of channel numbers)
+
+static void load_clm (void) {
+  int size;
+  const char *name = find_file (clm_names, &size);
+  if (!name) { LOG ("no CLM blob: the chip keeps its built-in channel table\n");  return; }
+  static u8 chunk[12 + BWFM_DLOAD_MAX_LEN] __attribute__ ((aligned (16)));
+  int pieces = 0;
+  for (int off = 0; off < size; ) {
+    int n = size - off < BWFM_DLOAD_MAX_LEN ? size - off : BWFM_DLOAD_MAX_LEN;
+    if (bwfm_files->read (name, off, chunk + 12, n) != n) { LOG ("cannot read %s\n", name);  return; }
+    put_le16 (chunk, 0x1000 | (off == 0 ? 2 : 0) | (off + n == size ? 4 : 0));       // flags: handler version 1; begin; end
+    put_le16 (chunk + 2, 2);                                                         // type 2: CLM
+    put_le32 (chunk + 4, n);  put_le32 (chunk + 8, 0);                               // length, checksum (0)
+    if (var_set ("clmload", chunk, 12 + n)) { LOG ("the chip refused the CLM blob (status %d)\n", ioctl_status);  return; }
+    off += n;  pieces++;
+  }
+  LOG ("CLM blob %s: %d bytes in %d pieces\n", name, size, pieces);
+}
+
+static int init_firmware (void) {
+  u32 v = 0;
+  for (int tries = 0; tries < 5 && cmd_get_int (BWFM_C_GET_VERSION, &v); tries++)
+    if (tries == 4) { LOG ("the firmware does not answer\n");  return -1; }
+  io_type = v;
+  char text[160];
+  zero (text, sizeof text);
+  if (var_get ("ver", text, sizeof text - 1) == 0) {
+    for (int i = 0; text[i]; i++) if (text[i] == '\n') text[i] = 0;                // (the text has several lines: the first has the version)
+    LOG ("firmware: %s\n", text);
+  }
+  if (var_get ("cur_etheraddr", mac, 6)) { LOG ("cannot read the Ethernet address\n");  return -1; }
+  LOG ("address %02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  load_clm ();
+  if (bwfm_country[0]) {                                           // the record: name of the country (zero terminated, 4 bytes), revision (-1: any), code (4 bytes)
+    u8 cc[12];
+    zero (cc, sizeof cc);
+    cc[0] = cc[8] = bwfm_country[0];  cc[1] = cc[9] = bwfm_country[1];
+    put_le32 (cc + 4, 0xffffffff);
+    if (var_set ("country", cc, sizeof cc)) LOG ("the chip does not take the country %s (status %d)\n", bwfm_country, ioctl_status);
+  }
+  u32 sv = 0;
+  u8 b[4];
+  scan_ver = (var_get ("scan_ver", b, 4) == 0 && (sv = get_le32 (b)) != 0) ? 2 : 0;
+  var_set_int ("mpc", 1);
+  static const u8 join_pref[8] = { 4, 2, 8, 1,  1, 2, 0, 0 };     // two records (type, length, value, band): "boost the signal of 5 GHz by 8 dB", and "choose by signal"
+  var_set ("join_pref", join_pref, sizeof join_pref);
+  u8 mask[BWFM_EVENT_MASK_LEN];
+  zero (mask, sizeof mask);
+  static const u8 events[] = { BWFM_E_SET_SSID, BWFM_E_DEAUTH, BWFM_E_DEAUTH_IND, BWFM_E_DISASSOC, BWFM_E_DISASSOC_IND, BWFM_E_LINK, BWFM_E_PSK_SUP, BWFM_E_ESCAN_RESULT };
+  for (unsigned i = 0; i < sizeof events; i++) mask[events[i] / 8] |= 1 @<< (events[i] % 8);
+  if (var_set ("event_msgs", mask, sizeof mask)) { LOG ("cannot set the event mask\n");  return -1; }
+  cmd_set_int (BWFM_C_SET_SCAN_CHANNEL_TIME, 40);
+  cmd_set_int (BWFM_C_SET_SCAN_UNASSOC_TIME, 40);
+  cmd_set_int (BWFM_C_SET_SCAN_PASSIVE_TIME, 120);
+  cmd_set_int (BWFM_C_SET_PM, 0);                                  // 0: always awake (the sleep handshake is left out)
+  cmd_set_int (BWFM_C_UP, 0);
+  cmd_set_int (BWFM_C_SET_INFRA, 1);                               // we are a station, not an access point
+  cmd_set_int (BWFM_C_SET_AP, 0);
+  var_set_int ("arp_ol", 0);  var_set_int ("arpoe", 0);  var_set_int ("ndoe", 0);  var_set_int ("toe", 0);
+  var_set_int ("allmulti", 1);                                     // multicast frames (IPv6 neighbour discovery) are let through
+  return 0;
+}
+
+@
+\subsubsection{Scanning}
+
+[[escan]] (``extended scan'') starts a scan with a parameter record; the answers are the events described above, one batch after another while the chip visits the channels,
+and a last one with status success. The record has two layouts: the one of the old firmware (72 bytes) and the newer one (80 bytes, with a version and a length in front of the scan parameters).
+The scan is \emph{active}: the chip sends probe requests, so that even access points that beacon rarely answer at once; all times are ``chip default'' (the value $-1$).
+The list [[bss_table]] was emptied before, and filled by [[on_event]]; the result is made from it with [[wifi_collapse]] (the same name once, the strongest first).
+
+While the chip scans, it cannot do anything else: a connection that exists is interrupted for the duration (a second or so per band). That is acceptable for a setup program.
+
+<<bwfm.c: scan>>=
+static int do_scan (struct wifi_ap *out, int max) {
+  u8 p[80];
+  int n = 0;
+  zero (p, sizeof p);
+  if (scan_ver == 0) {                                             // the old layout: version 1, action 1 (start), our number, then the scan parameters
+    put_le32 (p, 1);  put_le16 (p + 4, 1);  put_le16 (p + 6, BWFM_ESCAN_SYNC_ID);
+    for (int i = 0; i < 6; i++) p[44 + i] = 0xff;                  // any BSSID
+    p[50] = 2;  p[51] = 0;                                         // a network of any kind, active scan
+    put_le32 (p + 52, 0xffffffff);  put_le32 (p + 56, 0xffffffff);  put_le32 (p + 60, 0xffffffff);  put_le32 (p + 64, 0xffffffff);     // probes, times: default
+    n = 72;
+  } else {                                                         // the new layout: the scan parameters have their own version and length
+    put_le32 (p, 2);  put_le16 (p + 4, 1);  put_le16 (p + 6, BWFM_ESCAN_SYNC_ID);
+    put_le16 (p + 8, 2);  put_le16 (p + 10, 80);
+    for (int i = 0; i < 6; i++) p[48 + i] = 0xff;
+    p[54] = 2;  put_le32 (p + 56, 0);
+    put_le32 (p + 60, 0xffffffff);  put_le32 (p + 64, 0xffffffff);  put_le32 (p + 68, 0xffffffff);  put_le32 (p + 72, 0xffffffff);
+    n = 80;
+  }
+  nbss = 0;  scan_done = 0;
+  if (var_set ("escan", p, n)) { wifi_set_error ("the chip refuses to scan");  return -1; }
+  u64 t0 = now_ms ();
+  while (!scan_done && now_ms () - t0 < 15000) { poll_chip ();  if (!scan_done) idle (); }
+  if (!scan_done) {
+    LOG ("the scan does not end (%d access points so far)\n", nbss);
+    u8 abort[8];  zero (abort, sizeof abort);  put_le32 (abort, 1);  put_le16 (abort + 4, 3);  put_le16 (abort + 6, BWFM_ESCAN_SYNC_ID);       // action 3: stop it
+    var_set ("escan", abort, sizeof abort);
+    if (nbss == 0) { wifi_set_error ("the scan found nothing in time");  return -1; }
+  }
+  struct wifi_ap list[48];
+  for (int i = 0; i < nbss; i++) list[i] = bss_table[i].ap;
+  n = wifi_collapse (list, nbss);
+  if (n > max) n = max;
+  for (int i = 0; i < n; i++) out[i] = list[i];
+  return n;
+}
+
+@
+\subsubsection{Joining a network}
+
+A join for a network with a passphrase (WPA2-PSK) takes these steps (decision of 2026-12-18: the firmware does the handshake):
+
+\begin{enumerate}
+\item the variables [[wsec]] (which ciphers: AES, from the beacon also TKIP), [[wpa_auth]] ([[0x80]]: WPA2 with a passphrase), [[auth]] 0 (open system authentication, which WPA2 needs), [[mfp]] 0
+  (no protected management frames), and [[sup_wpa]] 1: ``the chip's own supplicant does the handshake'';
+\item the command [[WSEC_PMK]] with the passphrase (flag: this is a passphrase, not a computed key); the chip runs the 4096 rounds of the key derivation itself;
+\item the variable [[join]] with the name, the BSSID (if the scan saw the network, so that the chip does not have to look for it) and ``any channel''; if the chip does not know this variable the command
+  [[SET_SSID]] does the same;
+\item wait for the events: [[LINK]] up and [[PSK_SUP]] keyed. The wait ends early if the handshake is reported as failed ([[wrong key]]), or the chip says it found no such network (the event [[SET_SSID]] with the status ``no networks''), or the access point disconnects us.
+\end{enumerate}
+
+For an open network there is no passphrase: [[wsec]] and [[wpa_auth]] are 0, [[sup_wpa]] is 0, and the link-up event is all that is waited for. Networks that the list marks as ``other'' (WPA3, enterprise, WEP, WPA1)
+are not tried: the error text says so.
+
+<<bwfm.c: join>>=
+static int leave_network (void) {
+  int r = command (BWFM_C_DISASSOC, 1, 0, 0, 0, 0, 0);
+  joined = 0;  link_state = -1;
+  return r;
+}
+
+static struct bss *find_network (const char *ssid) {              // the strongest access point of that name in the last scan
+  struct bss *best = 0;
+  struct wifi_ap probe;
+  int i = 0;
+  while (ssid[i] && i < WIFI_SSID_MAX) { probe.ssid[i] = ssid[i];  i++; }
+  probe.ssid[i] = 0;
+  for (int k = 0; k < nbss; k++)
+    if (bss_table[k].ap.ssid[0] && wifi_same_name (&bss_table[k].ap, &probe) && (!best || bss_table[k].ap.rssi > best->ap.rssi)) best = &bss_table[k];
+  return best;
+}
+
+static struct wifi_state state;                                    // what status () reports; kept up to date by the join
+
+static int do_join (const char *ssid, const char *psk) {
+  int slen = length (ssid), plen = psk ? length (psk) : 0;
+  if (slen == 0 || slen > WIFI_SSID_MAX) { wifi_set_error ("the network name is empty or too long");  return -1; }
+  if (plen && (plen < 8 || plen > WIFI_PSK_MAX)) { wifi_set_error ("the key must have 8 to 63 characters");  return -1; }
+  struct bss *known = find_network (ssid);
+  u8 wsec = plen ? BWFM_CRYPTO_AES : 0;
+  if (known) {
+    if (known->ap.security == WIFI_OTHER) { wifi_set_error ("this kind of network is not supported");  return -1; }
+    if (known->ap.security == WIFI_OPEN) plen = 0;                  // (an open network: the key, if any, is of no use)
+    else if (!plen) { wifi_set_error ("this network needs a key");  return -1; }
+    if (plen) wsec = known->wsec;
+  }
+  if (joined) leave_network ();
+  state.joined = 0;
+  var_set_int ("wsec", plen ? wsec : 0);
+  var_set_int ("wpa_auth", plen ? BWFM_WPA_AUTH_WPA2_PSK : BWFM_WPA_AUTH_DISABLED);
+  var_set_int ("auth", BWFM_AUTH_OPEN);
+  var_set_int ("mfp", 0);
+  var_set_int ("sup_wpa", plen ? 1 : 0);
+  if (plen) {
+    u8 pmk[BWFM_WSEC_PMK_LEN];
+    zero (pmk, sizeof pmk);
+    put_le16 (pmk, plen);  put_le16 (pmk + 2, BWFM_WSEC_PASSPHRASE);
+    copy (pmk + 4, psk, plen);
+    if (command (BWFM_C_SET_WSEC_PMK, 1, 0, pmk, sizeof pmk, 0, 0)) { wifi_set_error ("the chip does not take the key");  return -1; }
+  }
+
+  u8 j[68];                                                         // the record of "join": name, scan times (all "default"), BSSID, "any channel"
+  zero (j, sizeof j);
+  put_le32 (j, slen);  copy (j + 4, ssid, slen);
+  j[36] = 0xff;  put_le32 (j + 40, 0xffffffff);  put_le32 (j + 44, 0xffffffff);  put_le32 (j + 48, 0xffffffff);  put_le32 (j + 52, 0xffffffff);
+  for (int i = 0; i < 6; i++) j[56 + i] = known ? known->ap.bssid[i] : 0xff;
+  link_state = -1;  psk_state = 0;  join_status = -1;  deauthed = 0;  psk_reason = 0;  in_join = 1;
+  if (var_set ("join", j, sizeof j)) {                              // an older firmware: the plain command with the name only
+    u8 s[36];
+    zero (s, sizeof s);
+    put_le32 (s, slen);  copy (s + 4, ssid, slen);
+    if (command (BWFM_C_SET_SSID, 1, 0, s, sizeof s, 0, 0)) { in_join = 0;  wifi_set_error ("the chip refuses to join");  return -1; }
+  }
+  const char *why = "no answer from the network";
+  u64 t0 = now_ms ();
+  int ok = 0;
+  while (now_ms () - t0 < 15000) {
+    poll_chip ();
+    if (link_state == 1 && (plen == 0 || psk_state == 1)) { ok = 1;  break; }
+    if (psk_state == -1)                                { why = "wrong key";  break; }
+    if (join_status > BWFM_E_STATUS_SUCCESS) { why = join_status == BWFM_E_STATUS_NO_NETWORKS ? "network not found" : "the network refuses us";  break; }
+    if (deauthed)                                       { why = plen ? "wrong key" : "the network refuses us";  break; }
+    idle ();
+  }
+  in_join = 0;
+  if (!ok) { LOG ("join %s failed: %s (link %d, key %d, status %d, reason %d)\n", ssid, why, link_state, psk_state, join_status, psk_reason);  wifi_set_error (why);  leave_network ();  return -1; }
+  joined = 1;
+  state.joined = 1;
+  copy (state.ssid, ssid, slen);  state.ssid[slen] = 0;
+  state.channel = known ? known->ap.channel : 0;
+  state.rssi = known ? known->ap.rssi : 0;
+  wifi_set_error ("");
+  LOG ("joined %s (%s)\n", ssid, plen ? "WPA2-PSK" : "open");
+  return 0;
+}
+
+@
+\subsubsection{The glue: [[wifi_ops]] for the programs, [[net_driver]] for the network stack}
+
+Both views of the driver go through [[enter]]: a call that finds the chip in use by somebody else gives up (a system call that asks for a scan while the
+network thread is in the middle of a receive does not corrupt the window register; the network thread simply gets no frame this time).
+
+The \emph{network driver} [[bwfm0]] is like [[genet0]]: [[send]] puts an Ethernet frame into a data frame (a 4 byte BDC header in front; the chip turns it into 802.11, encrypts
+it and sends it), [[recv]] polls the chip once and returns the oldest frame of the queue. It exists only while the interface is joined: [[init]] says yes when the chip is there, [[link]] says yes when the network is joined,
+and [[send]] refuses a frame while it is not. Nothing here knows about ARP or IP: that is [[net.c]]. Which of the drivers (wired or wireless) the network stack uses is decided in [[netdev.c]] (another part of M5).
+
+<<bwfm.c: network driver>>=
+static int ready;                                                 // the chip started and answers
+
+static int enter (void) { if (busy) return 0;  busy = 1;  return 1; }
+static void leave (void) { busy = 0; }
+
+static int ops_scan (struct wifi_ap *out, int max) {
+  if (!ready || !enter ()) { wifi_set_error ("the Wi-Fi chip is not available");  return -1; }
+  int n = do_scan (out, max);
+  leave ();
+  return n;
+}
+
+static int ops_join (const char *ssid, const char *psk) {
+  if (!ready || !enter ()) { wifi_set_error ("the Wi-Fi chip is not available");  return -1; }
+  int r = do_join (ssid, psk);
+  leave ();
+  return r;
+}
+
+static int ops_leave (void) {
+  if (!ready || !enter ()) return -1;
+  int r = leave_network ();
+  state.joined = 0;
+  leave ();
+  return r;
+}
+
+static int ops_status (struct wifi_state *st) {
+  state.present = ready;
+  if (ready && joined && enter ()) {                              // the signal strength now (a command to the chip); if the chip is busy, the value of the join is good enough
+    u32 rssi;
+    if (cmd_get_int (BWFM_C_GET_RSSI, &rssi) == 0 && (int)rssi < 0) state.rssi = (int)rssi;
+    leave ();
+  }
+  state.joined = joined;
+  *st = state;
+  return 0;
+}
+
+static const struct wifi_ops bwfm_wifi_ops = { "bwfm0", ops_scan, ops_join, ops_leave, ops_status };
+
+// ---- the network driver ----
+static int net_init_driver (void) { return ready ? 0 : -1; }
+static const u8 *mac_address (void) { return mac; }
+static int net_link (void) { return joined; }
+static void net_report (void) {
+  printf ("bwfm0: %s, %d events, %d frames waiting, %d dropped, %d bad frames, %d bus errors; tx sequence %d, limit %d\n", joined ? "joined" : "not joined",
+          rx_events, (rxq_head - rxq_tail + RXQ) % RXQ, rx_dropped, rx_errors, bus_errors, tx_seq, tx_max_seq);
+}
+
+static int net_send (const void *frame, int len) {
+  if (!ready || !joined || len < 14 || len > 1514) return -1;
+  if (!enter ()) return -1;
+  u8 bdc[BDC_HDR_LEN];
+  bdc_put_header (bdc);
+  int r = send_sdpcm (SDPCM_CHANNEL_DATA, bdc, BDC_HDR_LEN, frame, len);
+  leave ();
+  return r;
+}
+
+static int net_recv (void *out, int max) {
+  if (!ready) return 0;
+  if (rxq_head == rxq_tail && enter ()) { poll_chip ();  leave (); }
+  if (rxq_head == rxq_tail) return 0;
+  int len = rxq_len[rxq_tail];
+  if (len > max) len = max;
+  copy (out, rxq[rxq_tail], len);
+  rxq_tail = (rxq_tail + 1) % RXQ;
+  return len;
+}
+
+static int net_start_irq (void) { return 0; }                     // polling: the network thread asks on its ticks
+static void net_ack (void) { }
+
+const struct net_driver bwfm_net_driver = { "bwfm0", net_init_driver, mac_address, net_send, net_recv, net_start_irq, net_ack, net_link, net_report };
+
+@
+\subsubsection{Attaching the driver}
+
+[[bwfm_attach]] does everything in the order of the text above, and registers the interface only at the end: a chip that does not answer, or missing
+firmware files, leave the system without Wi-Fi (the console says why, and [[wifi_driver ()]] stays 0).
+Which bus to attach is a question for the boot code: [[wifi_boot]] looks at the kernel command line, where [[wifi=fake]] means the fake chip of the tests (section~\ref{src:fakechip.c}). The real
+SDIO bus will be attached by the same call, when the SDIO driver exists (issue \#80).
+
+<<bwfm.c: attach>>=
+int bwfm_attach (const struct wifi_bus *b) {
+  bus = b;  ready = 0;  joined = 0;  busy = 0;  fw_ready = 0;  bus_errors = 0;  rx_errors = 0;  rx_events = 0;  rx_dropped = 0;
+  rxq_head = rxq_tail = 0;  nbss = 0;  ncores = 0;
+  if (chip_attach () || download_firmware () || start_firmware () || init_firmware ()) { LOG ("no Wi-Fi: the chip did not start (%d bus errors)\n", bus_errors);  return -1; }
+  zero (&state, sizeof state);
+  state.present = 1;
+  ready = 1;
+  wifi_register (&bwfm_wifi_ops);
+  LOG ("ready (bus %s, %d bus errors)\n", bus->name, bus_errors);
+  return 0;
+}
+
+extern const char *plat_cmdline (void);                           // dt.c
+
+int wifi_boot (void) {
+  const char *p = plat_cmdline ();
+  for (; *p; ) {                                                  // the words of the command line
+    while (*p == ' ') p++;
+    const char *w = p;
+    while (*p && *p != ' ') p++;
+    if (p - w == 9 && equal (w, "wifi=fake", 9)) return bwfm_attach (&fakechip_bus);
+  }
+  return -1;                                                      // (no real bus yet)
+}
+@
+
+\section{A chip that is not there: the fake chip for the tests}
+\label{src:fakechip.c}
+
+qemu has no CYW43455, no SDIO card, and no firmware to run. To test the driver all the same, the bus underneath it is replaced by a program that behaves like the chip
+\emph{at the level of the protocol}: it keeps the window registers, shows ChipCommon with its chip number and the list of cores, has RAM that the driver writes the firmware into,
+starts when the processor is let out of reset (and only if firmware and NVRAM are in the RAM in the right form), speaks SDPCM on its FIFO, answers the commands the driver uses,
+reports scan results and join events, and answers frames on the data channel like a router would. It is wrong in many details --- real firmware takes seconds for a scan, the fake answers at once --- but
+it is strict about what the driver does with the bus, and counts every mistake: a byte access where a word access was needed, a wrong header check, a frame sent without credit, a command it does not know.
+
+The fake says what it was asked in [[struct fakechip_stats]], which the self-test reads. It simulates one access point setup (name and passphrase in [[networks]] below).
+What it cannot test is everything below the bus: the SDIO controller, the clock and the pins, and the real timing of the chip.
+
+<<fakechip.h>>=
+#ifndef FAKECHIP_H
+#define FAKECHIP_H
+#include "ulix.h"
+
+struct fakechip_stats {                          // what the fake chip has seen the driver do
+  int errors;                                    // mistakes of the driver (the first is printed)
+  int booted;                                    // the processor was started, after the checks of firmware and NVRAM
+  u32 reset_vector;                              // the first word of the firmware that the driver wrote to address 0
+  int nvram_ok;                                  // the NVRAM block at the end of the RAM has the right form
+  int clm_pieces, clm_bytes, clm_ok;             // the CLM blob: pieces received, their total, in the right order with begin and end marks
+  u32 wsec, wpa_auth, auth, mfp, sup_wpa, mpc;   // the variables of the last join
+  char country[4];
+  u8 event_mask[18];
+  char pmk[65];  int pmk_len, pmk_flags;         // the passphrase the driver gave to WSEC_PMK
+  int escans, joins, disassocs, unknown;
+  char last_unknown[32];
+  int events_sent, events_masked;                // events delivered / left out because the driver did not ask for them
+  int data_frames, arp_replies, echo_replies, dhcp_offers, dhcp_acks;
+};
+extern struct fakechip_stats fakechip;
+extern const u8 *fakechip_ram (void);            // the RAM of the chip (fakechip_ram_size () bytes at the backplane address 0x198000)
+extern int fakechip_ram_size (void);
+extern void fakechip_power_on (void);            // as if the chip had just been powered: nothing in the RAM, processor in reset, all counters 0
+#define FAKE_ROUTER_IP   0x0a141e01u             // 10.20.30.1: the "router" that answers ARP, ping and DHCP
+#define FAKE_OFFER_IP    0x0a141e32u             // 10.20.30.50: what its DHCP server gives
+extern const u8 fakechip_router_mac[6];
+#endif
+@
+\subsection{The chip: backplane, cores, RAM (see \texttt{fakechip.c})}
+
+The registers are in a table of words by address ([[bp_read]], [[bp_write]]): ChipCommon (the chip number, the pointer to the list of cores, the PMU registers that
+the driver reads), the list of cores itself (four cores, the ARM core with a ``master wrapper'', a core without wrapper to see that it is skipped), the wrappers (reset and clock registers), the ARM core
+(four banks of 16 KByte RAM, described by the bank registers), the SDIO device core (interrupt status, mailboxes), and the RAM. The processor starts when its reset is released with the halt bit clear: that
+is the moment at which the fake looks at the RAM, as a real chip would run what is there.
+
+<<fakechip.c>>=
+<<fakechip.c: includes and state>>
+
+<<fakechip.c: backplane>>
+
+<<fakechip.c: frames to the host>>
+
+<<fakechip.c: scan results>>
+
+<<fakechip.c: commands>>
+
+<<fakechip.c: the network>>
+
+<<fakechip.c: the bus>>
+@
+
+<<fakechip.c: includes and state>>=
+/* Ulix ARM64 -- a fake Wi-Fi chip behind struct wifi_bus (for the tests in qemu; no hardware is involved). See lit/wifi.nw. */
+#include "net.h"
+#include "bwfmbus.h"
+#include "bwfmproto.h"
+#include "fakechip.h"
+
+struct fakechip_stats fakechip;
+const u8 fakechip_router_mac[6] = { 0x02, 0x00, 0x00, 0xaa, 0xbb, 0x01 };
+static const u8 chip_mac[6] = { 0x02, 0x00, 0x00, 0x43, 0x55, 0x01 };
+
+static void fcopy (void *to, const void *from, int n) { u8 *d = to;  const u8 *s = from;  while (n-- > 0) *d++ = *s++; }
+static void fzero (void *to, int n) { u8 *d = to;  while (n-- > 0) *d++ = 0; }
+static int  fequal (const void *a, const void *b, int n) { const u8 *p = a, *q = b;  while (n-- > 0) if (*p++ != *q++) return 0;  return 1; }
+static int  flen (const char *s) { int n = 0;  while (s[n]) n++;  return n; }
+#define MISTAKE(...) do { if (!fakechip.errors) { printf ("fakechip: the driver made a mistake: " __VA_ARGS__);  printf ("\n"); }  fakechip.errors++; } while (0)
+
+// the layout of the fake chip (the numbers are those of a real 43455, as far as OpenBSD names them)
+#define CC_BASE    0x18000000u
+#define D11_BASE   0x18001000u
+#define SDIO_BASE  0x18002000u
+#define CR4_BASE   0x18003000u
+#define WRAP_BASE  0x18100000u                    // the wrapper of the core at 0x1800n000 is at 0x1810n000
+#define EROM_BASE  0x18109000u
+#define RAM_BASE   0x198000u
+#define RAM_SIZE   0x10000u                       // 4 banks of 16 KByte
+
+static u8 ram[RAM_SIZE] __attribute__ ((aligned (16)));
+static u32 erom[40];
+static int erom_words;
+
+static struct {
+  u8 ioen, cccr[256];                             // function 0
+  u8 sbaddr[3], clkcsr, sleepcsr, wakeup, pullup, watermark;                 // function 1
+  u32 wrap_ioctl[8], wrap_reset[8];               // the wrappers of the cores 0..7
+  u32 pmucontrol, chipcontrol_addr, bankidx, rstvec;
+  u32 intstatus, hostintmask, tosbmailboxdata, tohostmailboxdata;
+  int running;                                    // the firmware runs
+  u8 host_seq, tx_seq;                            // the sequence number the host should send next / the one we send next
+  u8 mask[BWFM_EVENT_MASK_LEN];
+} chip;
+
+static u8 last_max;                               // the credit (highest sequence number) that the chip has announced
+static u8 fifo[32768];                            // frames for the host (padded), as a ring
+static int fifo_head, fifo_tail;
+static int fifo_used (void) { return (fifo_head - fifo_tail + (int)sizeof fifo) % (int)sizeof fifo; }
+
+@
+<<fakechip.c: backplane>>=
+// ---- the list of cores ("enumeration ROM"), built once ----
+static void erom_add (u32 w) { erom[erom_words++] = w; }
+
+// one core: two words that name it, then (with a master port) one for the port, then the address of its registers and of its wrapper
+static void erom_core (u32 part, u32 rev, int nmw, int nsw, u32 base, u32 wrap) {
+  erom_add ((0x4bfu @<< 20) | (part @<< 8) | 1);                                  // designer Broadcom, part number, kind "component"
+  erom_add ((rev @<< 24) | ((u32)nsw @<< 19) | ((u32)nmw @<< 14) | 1);
+  if (nmw) erom_add (3);                                                          // a master port
+  if (base) erom_add (base | 5);                                                  // a slave address of 4 KByte
+  if (wrap) erom_add (wrap | ((u32)(nmw ? BWFM_DMP_SLAVE_TYPE_MWRAP : BWFM_DMP_SLAVE_TYPE_SWRAP) @<< 6) | 5);
+}
+
+static void erom_build (void) {
+  erom_words = 0;
+  erom_core (BWFM_CORE_CHIPCOMMON, 49, 0, 1, CC_BASE,   WRAP_BASE);
+  erom_core (BWFM_CORE_PMU,        38, 0, 0, 0x18012000u, 0);                      // without wrapper: still listed (the driver would look for its registers)
+  erom_core (BWFM_CORE_80211,      54, 0, 1, D11_BASE,  WRAP_BASE + 0x1000);
+  erom_core (BWFM_CORE_SDIO_DEV,   20, 0, 1, SDIO_BASE, WRAP_BASE + 0x2000);
+  erom_core (0x135,                 3, 0, 0, 0x18004000u, 0);                      // a core that the driver does not care for: no wrapper, not listed
+  erom_core (BWFM_CORE_ARM_CR4,     7, 1, 0, CR4_BASE,  WRAP_BASE + 0x3000);       // with a master port: its wrapper is a "master wrapper"
+  erom_add (BWFM_DMP_DESC_EOT);
+}
+
+static void net_reset (void);
+
+void fakechip_power_on (void) {
+  fzero (&fakechip, sizeof fakechip);
+  fzero (&chip, sizeof chip);
+  fzero (ram, sizeof ram);
+  fifo_head = fifo_tail = 0;  last_max = 0;  net_reset ();
+  chip.tx_seq = 0;  chip.host_seq = 0xff;                                          // (the host's first frame has the number 255)
+  for (int i = 0; i < 8; i++) chip.wrap_ioctl[i] = BWFM_AGENT_IOCTL_CLK;
+  erom_build ();
+}
+const u8 *fakechip_ram (void) { return ram; }
+int fakechip_ram_size (void) { return RAM_SIZE; }
+
+// ---- reading and writing a 32 bit word of the backplane ----
+static u32 bp_read (u32 a) {
+  if (a < 4) return chip.rstvec;
+  if (a >= RAM_BASE && a < RAM_BASE + RAM_SIZE) return get_le32 (ram + (a - RAM_BASE));
+  if (a >= EROM_BASE && a < EROM_BASE + 4 * (u32)erom_words) return erom[(a - EROM_BASE) / 4];
+  if (a >= WRAP_BASE && a < WRAP_BASE + 0x8000) {
+    int n = (a - WRAP_BASE) >> 12;
+    if ((a & 0xfff) == BWFM_AGENT_IOCTL) return chip.wrap_ioctl[n];
+    if ((a & 0xfff) == BWFM_AGENT_RESET_CTL) return chip.wrap_reset[n];
+    return 0;
+  }
+  switch (a) {
+  case CC_BASE + BWFM_CC_CHIPID:          return BWFM_CHIP_4345 | (6 @<< 16) | (1u @<< 28);        // CYW43455, revision 6, bus of kind "AI"
+  case CC_BASE + BWFM_CC_CAPABILITIES:    return BWFM_CC_CAP_PMU;
+  case CC_BASE + BWFM_CC_EROMPTR:         return EROM_BASE;
+  case CC_BASE + BWFM_CC_PMUCONTROL:      return chip.pmucontrol;
+  case CC_BASE + BWFM_CC_PMUCAPABILITIES: return 17;                                                // revision 17: the driver goes on to ask for "save and restore"
+  case CC_BASE + BWFM_CC_CHIPCONTROL_DATA: return chip.chipcontrol_addr == 3 ? 4 : 0;               // ... which this chip can do
+  case CR4_BASE + BWFM_ARMCR4_CAP:        return 0x22;                                              // two banks of kind A and two of kind B
+  case CR4_BASE + BWFM_ARMCR4_BANKINFO:   return BWFM_ARMCR4_BANKINFO_BLK_1K_MASK | 15;             // 16 blocks of 1 KByte
+  case SDIO_BASE + BWFM_SDPCMD_INTSTATUS: return chip.intstatus | (fifo_used () ? BWFM_INT_HMB_FRAME_IND : 0);
+  case SDIO_BASE + BWFM_SDPCMD_HOSTINTMASK: return chip.hostintmask;
+  case SDIO_BASE + BWFM_SDPCMD_TOHOSTMAILBOXDATA: return chip.tohostmailboxdata;
+  case SDIO_BASE + BWFM_SDPCMD_TOSBMAILBOXDATA: return chip.tosbmailboxdata;
+  }
+  if (a >= CC_BASE && a < CC_BASE + 0x1000) return 0;                                               // other registers of ChipCommon
+  MISTAKE ("read of the backplane address 0x%x, where nothing is", a);
+  return 0;
+}
+
+static void boot (void);
+
+static void bp_write (u32 a, u32 v) {
+  if (a < 4) { chip.rstvec = v;  return; }
+  if (a >= RAM_BASE && a < RAM_BASE + RAM_SIZE) { put_le32 (ram + (a - RAM_BASE), v);  return; }
+  if (a >= WRAP_BASE && a < WRAP_BASE + 0x8000) {
+    int n = (a - WRAP_BASE) >> 12;
+    if ((a & 0xfff) == BWFM_AGENT_IOCTL) chip.wrap_ioctl[n] = v;
+    else if ((a & 0xfff) == BWFM_AGENT_RESET_CTL) {
+      u32 old = chip.wrap_reset[n];
+      chip.wrap_reset[n] = v;
+      if (n == 3 && (old & 1) && !(v & 1) && !(chip.wrap_ioctl[3] & BWFM_AGENT_IOCTL_ARMCR4_CPUHALT)) boot ();       // the ARM core leaves reset, not halted: it runs
+    }
+    return;
+  }
+  switch (a) {
+  case CC_BASE + BWFM_CC_PMUCONTROL:       chip.pmucontrol = v;  return;
+  case CC_BASE + BWFM_CC_CHIPCONTROL_ADDR: chip.chipcontrol_addr = v;  return;
+  case CR4_BASE + BWFM_ARMCR4_BANKIDX:     chip.bankidx = v;  return;
+  case SDIO_BASE + BWFM_SDPCMD_INTSTATUS:  chip.intstatus &= ~v;  return;                           // (write 1 to clear)
+  case SDIO_BASE + BWFM_SDPCMD_HOSTINTMASK: chip.hostintmask = v;  return;
+  case SDIO_BASE + BWFM_SDPCMD_TOSBMAILBOX: return;
+  case SDIO_BASE + BWFM_SDPCMD_TOSBMAILBOXDATA:
+    chip.tosbmailboxdata = v;
+    if (v != ((u32)BWFM_SDPCM_PROT_VERSION @<< 16)) MISTAKE ("protocol version 0x%x in the mailbox", v);
+    return;
+  }
+  if (a >= CC_BASE && a < CC_BASE + 0x1000) return;
+  MISTAKE ("write to the backplane address 0x%x, where nothing is", a);
+}
+
+// The processor starts. A real one would run what is in the RAM; the fake only checks that it is the right thing: the reset vector (written
+// to address 0) is the first word of the firmware, and the end of the RAM has the NVRAM block in its form: zero-terminated strings, ended by
+// two zero bytes, without comments and carriage returns, followed by the check word.
+static void boot (void) {
+  if (chip.running) return;
+  fakechip.reset_vector = chip.rstvec;
+  if (get_le32 (ram) != chip.rstvec) MISTAKE ("the reset vector 0x%x is not the first word of the firmware (0x%x)", chip.rstvec, get_le32 (ram));
+  u32 token = get_le32 (ram + RAM_SIZE - 4), words = token & 0xffff;
+  fakechip.nvram_ok = 0;
+  if ((token >> 16) == (~words & 0xffff) && words * 4 + 4 < RAM_SIZE) {
+    const u8 *p = ram + RAM_SIZE - 4 - words * 4;
+    int bad = 0;
+    for (u32 i = 0; i < words * 4; i++) if (p[i] == '\r' || p[i] == '#' || p[i] == '\n') bad = 1;
+    fakechip.nvram_ok = !bad && fequal (p, "sromrev=11", 10) && p[words * 4 - 1] == 0 && p[words * 4 - 2] == 0;
+  }
+  if (!fakechip.nvram_ok) MISTAKE ("the NVRAM block is not right (check word 0x%08x)", token);
+  chip.running = 1;
+  fakechip.booted = 1;
+  chip.intstatus |= BWFM_INT_HMB_HOST_INT;
+  chip.tohostmailboxdata = BWFM_TOHOSTMAILBOXDATA_FWREADY | BWFM_TOHOSTMAILBOXDATA_DEVREADY;
+}
+
+@
+\subsection{Frames to the host, events, scan results}
+
+Everything the chip says goes into a ring of bytes, [[fifo]]; the driver reads it through function~2. Each frame has the SDPCM headers with the chip's own sequence
+number, and in the field for the credit the number up to which the host may send. An \emph{event} is only delivered if its bit is set in the event mask that the driver
+has given (a driver that forgets one bit would wait forever for it: this is what the test finds). Events alternate between the event channel and the data channel.
+
+<<fakechip.c: frames to the host>>=
+static void fifo_put (const u8 *p, int n) { for (int i = 0; i < n; i++) { fifo[fifo_head] = p[i];  fifo_head = (fifo_head + 1) % (int)sizeof fifo; } }
+
+
+static void to_host (int channel, const u8 *p1, int l1, const u8 *p2, int l2) {
+  static u8 f[2200];
+  int len = SDPCM_HDR_LEN + l1 + l2, padded = (int)round_up (len, 4);
+  if (padded > (int)sizeof f || fifo_used () + padded >= (int)sizeof fifo) { MISTAKE ("the chip's FIFO is full");  return; }
+  fzero (f, padded);
+  sdpcm_put_header (f, len, chip.tx_seq++, channel);
+  f[9] = last_max = (u8)(chip.host_seq + 32);
+  fcopy (f + SDPCM_HDR_LEN, p1, l1);
+  if (l2) fcopy (f + SDPCM_HDR_LEN + l1, p2, l2);
+  fifo_put (f, padded);
+}
+
+static void emit_event (u32 code, u32 status, u32 reason, u32 flags, const u8 *data, int dlen) {
+  static u8 f[1800];
+  if (!(chip.mask[code / 8] & (1 @<< (code % 8)))) { fakechip.events_masked++;  return; }
+  fzero (f, BWFM_EVENT_HDR_LEN);
+  for (int i = 0; i < 6; i++) { f[i] = 0xff;  f[6 + i] = chip_mac[i]; }               // from the chip to everybody
+  put_be16 (f + 12, BWFM_ETHERTYPE_LINK_CTL);
+  put_be16 (f + 14, 0x8001);  put_be16 (f + 16, BWFM_EVENT_HDR_LEN - 14 + dlen);      // the Broadcom header: subtype, length, version 0, OUI, sub type 1 (event)
+  f[19] = 0x00;  f[20] = 0x10;  f[21] = 0x18;  put_be16 (f + 22, 1);
+  put_be16 (f + 24, 2);  put_be16 (f + 26, flags);
+  put_be32 (f + 28, code);  put_be32 (f + 32, status);  put_be32 (f + 36, reason);  put_be32 (f + 44, dlen);
+  fcopy (f + 54, "wlan0", 6);
+  fcopy (f + BWFM_EVENT_HDR_LEN, data, dlen);
+  static const u8 bdc[4] = { 0x20, 0, 0, 0 };
+  to_host ((fakechip.events_sent++ & 1) ? SDPCM_CHANNEL_DATA : SDPCM_CHANNEL_EVENT, bdc, 4, f, BWFM_EVENT_HDR_LEN + dlen);
+}
+
+@
+\paragraph{The networks.} The fake sees these access points (all in the air at once, which is not how a real scan works): an open one, a WPA2 network
+on two access points (one of them in ``transition mode'', with WPA3 offered as well), a WPA3-only network, an enterprise network, a WEP network, and a hidden WPA2 network
+(its name is not in the beacon). The passphrases are the ones the self-test uses.
+
+<<fakechip.c: scan results>>=
+enum { OPEN, WPA2, TRANSITION, SAE_ONLY, ENTERPRISE, WEP };
+
+struct fake_net { const char *ssid;  const char *real_name;  u8 bssid[6];  int channel, rssi, kind;  const char *passphrase; };
+
+static const struct fake_net networks[] = {
+  { "UlixOpen", "UlixOpen", { 2, 0, 0, 0, 1, 1 },   6, -48, OPEN,       0 },
+  { "UlixHome", "UlixHome", { 2, 0, 0, 0, 2, 1 },  36, -55, WPA2,       "correct horse" },
+  { "UlixHome", "UlixHome", { 2, 0, 0, 0, 2, 2 },   1, -70, TRANSITION, "correct horse" },
+  { "Corp",     "Corp",     { 2, 0, 0, 0, 3, 1 },  44, -62, ENTERPRISE, 0 },
+  { "WpaThree", "WpaThree", { 2, 0, 0, 0, 4, 1 }, 100, -68, SAE_ONLY,   0 },
+  { "",         "HiddenNet", { 2, 0, 0, 0, 5, 1 },  6, -75, WPA2,       "hidden passphrase" },
+  { "WepNet",   "WepNet",   { 2, 0, 0, 0, 6, 1 },  11, -81, WEP,        0 },
+};
+#define NNETS ((int)(sizeof networks / sizeof networks[0]))
+
+// the information elements of a beacon: name, rates, channel, and for WPA2 networks the RSN element (group and pairwise cipher AES, the key management suite)
+static int build_ies (u8 *p, const struct fake_net *n) {
+  int o = 0, l = flen (n->ssid);
+  p[o++] = 0;  p[o++] = l;  fcopy (p + o, n->ssid, l);  o += l;
+  static const u8 rates[] = { 1, 4, 0x82, 0x84, 0x8b, 0x96 };
+  fcopy (p + o, rates, 6);  o += 6;
+  p[o++] = 3;  p[o++] = 1;  p[o++] = n->channel;
+  if (n->kind == WPA2 || n->kind == TRANSITION || n->kind == SAE_ONLY || n->kind == ENTERPRISE) {
+    u8 akm[2] = { n->kind == ENTERPRISE ? 1 : n->kind == SAE_ONLY ? 8 : 2, 8 };
+    int akms = n->kind == TRANSITION ? 2 : 1;
+    p[o++] = 48;  p[o++] = 16 + 4 * akms;
+    put_le16 (p + o, 1);  o += 2;                                                   // version
+    p[o++] = 0x00;  p[o++] = 0x0f;  p[o++] = 0xac;  p[o++] = 4;                     // group cipher: AES (CCMP)
+    put_le16 (p + o, 1);  o += 2;
+    p[o++] = 0x00;  p[o++] = 0x0f;  p[o++] = 0xac;  p[o++] = 4;                     // pairwise cipher: AES
+    put_le16 (p + o, akms);  o += 2;
+    for (int k = 0; k < akms; k++) { p[o++] = 0x00;  p[o++] = 0x0f;  p[o++] = 0xac;  p[o++] = akm[k]; }
+    put_le16 (p + o, n->kind == SAE_ONLY ? 0xc0 : n->kind == TRANSITION ? 0x80 : 0);  o += 2;     // capabilities: management frame protection required / capable
+  }
+  return o;
+}
+
+static int build_bss (u8 *b, const struct fake_net *n) {
+  u8 ies[128];
+  int il = build_ies (ies, n), len = (int)round_up (128 + il, 4);
+  fzero (b, len);
+  put_le32 (b + BSS_VERSION, 109);  put_le32 (b + BSS_LENGTH, len);
+  fcopy (b + BSS_BSSID, n->bssid, 6);
+  put_le16 (b + 14, 100);                                                           // beacon period
+  put_le16 (b + BSS_CAPABILITY, n->kind == OPEN ? 0x0401 : 0x0411);                 // ESS, short slot time; protected: the privacy bit
+  b[BSS_SSID_LEN] = flen (n->ssid);  fcopy (b + BSS_SSID, n->ssid, flen (n->ssid));
+  put_le16 (b + BSS_CHANSPEC, (n->channel > 14 ? 0xc000 : 0x0000) | 0x1000 | n->channel);     // (a 5 GHz channel has the band bits 11)
+  put_le16 (b + BSS_RSSI, (u32)n->rssi & 0xffff);
+  b[BSS_CTL_CH] = n->channel;
+  put_le16 (b + BSS_IE_OFFSET, 128);  put_le32 (b + BSS_IE_LENGTH, il);
+  fcopy (b + 128, ies, il);
+  return len;
+}
+
+// the batches of results: a list of indexes into networks[] for each event, then the last event ("done"); one access point is reported twice
+static const signed char batches[][4] = { { 0, 1, -1 }, { 3, 4, 2, -1 }, { 5, 6, 0, -1 } };
+
+static void do_escan (u16 sync_id) {
+  static u8 d[1700];
+  for (unsigned i = 0; i < sizeof batches / sizeof batches[0]; i++) {
+    int at = ESCAN_HDR_LEN, count = 0;
+    for (int k = 0; batches[i][k] >= 0; k++) { at += build_bss (d + at, &networks[(int)batches[i][k]]);  count++; }
+    put_le32 (d, at);  put_le32 (d + 4, 109);  put_le16 (d + 8, sync_id);  put_le16 (d + 10, count);
+    emit_event (BWFM_E_ESCAN_RESULT, BWFM_E_STATUS_PARTIAL, 0, 0, d, at);
+  }
+  emit_event (BWFM_E_ESCAN_RESULT, BWFM_E_STATUS_SUCCESS, 0, 0, 0, 0);
+}
+
+@
+\subsection{Commands, and the join}
+
+A command arrives on the control channel. The fake answers with the same command number and request number. A command that it does not know is answered with the error flag, and counted
+(the self-test demands that there is none, except the one that an old firmware does not know either: [[scan_ver]]). What it learns from the commands it stores in [[fakechip]] for the test to look at.
+
+The join: the fake looks at the settings that the driver made before ([[wsec]], [[wpa_auth]], [[sup_wpa]], the passphrase) and decides like an access point and a chip together would. No such name: the
+event ``set ssid'' with the status ``no networks''. An open network: link up. A network with a passphrase: link up, and then the handshake, which succeeds if the passphrase is the right one; if not, the
+firmware reports the failed handshake ([[PSK_SUP]] with a reason), the access point throws us out, the link goes down.
+
+<<fakechip.c: commands>>=
+static const struct fake_net *joined_net;                                           // the network we are connected to, or 0
+static u32 wsec_var, wpa_auth_var, sup_wpa_var;
+static void net_reset (void) { joined_net = 0;  wsec_var = wpa_auth_var = sup_wpa_var = 0; }
+
+static int is (const char *a, const char *b) { while (*a && *a == *b) { a++;  b++; }  return *a == 0 && *b == 0; }
+
+static void answer (const u8 *req, int error, const u8 *data, int dlen, int req_len) {
+  static u8 f[2048];
+  fzero (f, DCMD_HDR_LEN + req_len);
+  fcopy (f, req, 12);
+  put_le32 (f + 4, req_len);
+  if (error) { put_le32 (f + 8, get_le32 (req + 8) | DCMD_ERROR);  put_le32 (f + 12, 0xffffffe9u); }     // (a negative number: "not supported")
+  if (data) fcopy (f + DCMD_HDR_LEN, data, dlen < req_len ? dlen : req_len);
+  to_host (SDPCM_CHANNEL_CONTROL, f, DCMD_HDR_LEN + req_len, 0, 0);
+}
+
+static void unknown (const char *what) {
+  fakechip.unknown++;
+  int i = 0;
+  while (what[i] && i < (int)sizeof fakechip.last_unknown - 1) { fakechip.last_unknown[i] = what[i];  i++; }
+  fakechip.last_unknown[i] = 0;
+}
+
+static void do_join (const u8 *j) {
+  fakechip.joins++;
+  char name[33];
+  int n = get_le32 (j);
+  if (n > 32) n = 32;
+  for (int i = 0; i < n; i++) name[i] = j[4 + i];
+  name[n] = 0;
+  const struct fake_net *net = 0;
+  for (int i = 0; i < NNETS; i++) {
+    if (!is (name, networks[i].real_name)) continue;
+    if (fequal (j + 56, "\xff\xff\xff\xff\xff\xff", 6) || fequal (j + 56, networks[i].bssid, 6)) { net = &networks[i];  break; }
+  }
+  if (!net) { emit_event (BWFM_E_SET_SSID, BWFM_E_STATUS_NO_NETWORKS, 0, 0, 0, 0);  return; }
+  fakechip.wsec = wsec_var;  fakechip.wpa_auth = wpa_auth_var;  fakechip.sup_wpa = sup_wpa_var;
+  if (net->kind == OPEN) {
+    if (wsec_var != 0 || wpa_auth_var != 0) { emit_event (BWFM_E_SET_SSID, 1, 0, 0, 0, 0);  return; }
+  } else if (net->kind == WPA2 || net->kind == TRANSITION) {
+    if (!(wsec_var & BWFM_CRYPTO_AES) || wpa_auth_var != BWFM_WPA_AUTH_WPA2_PSK || !sup_wpa_var) { MISTAKE ("join of a WPA2 network with wsec %d, wpa_auth 0x%x, sup_wpa %d", wsec_var, wpa_auth_var, sup_wpa_var);  emit_event (BWFM_E_SET_SSID, 1, 0, 0, 0, 0);  return; }
+  } else { MISTAKE ("join of a network that is not supported (kind %d)", net->kind);  emit_event (BWFM_E_SET_SSID, 1, 0, 0, 0, 0);  return; }
+
+  emit_event (BWFM_E_LINK, BWFM_E_STATUS_SUCCESS, 0, BWFM_EVENT_MSG_LINK, 0, 0);
+  if (net->kind != OPEN && !is (fakechip.pmk, net->passphrase)) {                    // the handshake fails: the first message of the chip is not accepted
+    emit_event (BWFM_E_PSK_SUP, 5, 15, 0, 0, 0);                                     // "key exchange", reason "timeout of the handshake"
+    emit_event (BWFM_E_DEAUTH_IND, BWFM_E_STATUS_SUCCESS, 15, 0, 0, 0);
+    emit_event (BWFM_E_LINK, BWFM_E_STATUS_SUCCESS, 0, 0, 0, 0);
+    return;
+  }
+  if (net->kind != OPEN) emit_event (BWFM_E_PSK_SUP, BWFM_SUP_KEYED, 0, 0, 0, 0);
+  emit_event (BWFM_E_SET_SSID, BWFM_E_STATUS_SUCCESS, 0, 0, 0, 0);
+  joined_net = net;
+}
+
+static void handle_command (const u8 *d, int len) {
+  if (len < DCMD_HDR_LEN) { MISTAKE ("a command of %d bytes", len);  return; }
+  u32 cmd = get_le32 (d), dl = get_le32 (d + 4);
+  const u8 *data = d + DCMD_HDR_LEN;
+  if (dl > (u32)len - DCMD_HDR_LEN) { MISTAKE ("command %d: length %d is more than the frame has", cmd, dl);  return; }
+  int set = (get_le32 (d + 8) & 2) != 0;
+  u8 one[4];
+  if (cmd == BWFM_C_GET_VERSION && !set)           { put_le32 (one, 2);  answer (d, 0, one, 4, dl);  return; }
+  if (cmd == BWFM_C_GET_RSSI && !set)              { put_le32 (one, (u32)-52);  answer (d, 0, one, 4, dl);  return; }
+  if (cmd == BWFM_C_SET_WSEC_PMK && set) {
+    int klen = get_le16 (data);
+    if (dl != BWFM_WSEC_PMK_LEN || klen > 64) { MISTAKE ("the WSEC_PMK record has %d bytes, key length %d", dl, klen);  answer (d, 1, 0, 0, dl);  return; }
+    fcopy (fakechip.pmk, data + 4, klen);  fakechip.pmk[klen] = 0;
+    fakechip.pmk_len = klen;  fakechip.pmk_flags = get_le16 (data + 2);
+    answer (d, 0, 0, 0, dl);  return;
+  }
+  if (cmd == BWFM_C_DISASSOC && set) {
+    fakechip.disassocs++;
+    if (joined_net) { joined_net = 0;  emit_event (BWFM_E_LINK, BWFM_E_STATUS_SUCCESS, 0, 0, 0, 0); }
+    answer (d, 0, 0, 0, dl);  return;
+  }
+  if (cmd == BWFM_C_SET_SSID && set) { MISTAKE ("SET_SSID: the fake does not take it (join works)");  answer (d, 1, 0, 0, dl);  return; }
+  if (set && (cmd == BWFM_C_UP || cmd == BWFM_C_SET_PROMISC || cmd == BWFM_C_SET_INFRA || cmd == BWFM_C_SET_PM || cmd == BWFM_C_SET_AP
+              || cmd == BWFM_C_SET_SCAN_CHANNEL_TIME || cmd == BWFM_C_SET_SCAN_UNASSOC_TIME || cmd == BWFM_C_SET_SCAN_PASSIVE_TIME)) { answer (d, 0, 0, 0, dl);  return; }
+  if (cmd != BWFM_C_GET_VAR && cmd != BWFM_C_SET_VAR) { char t[32];  sprintf (t, "command %d", cmd);  unknown (t);  answer (d, 1, 0, 0, dl);  return; }
+
+  // a variable: the name, a zero byte, the value
+  int nl = 0;
+  while (nl < (int)dl && data[nl]) nl++;
+  if (nl >= (int)dl) { MISTAKE ("a variable name without its end");  return; }
+  const char *name = (const char *)data;
+  const u8 *v = data + nl + 1;
+  int vl = dl - nl - 1;
+  if (!set) {
+    if (is (name, "ver")) { static const char text[] = "wl0: Jan  1 2026 00:00:00 version 7.45.fake (fakechip) FWID 01-00000000\n";  answer (d, 0, (const u8 *)text, sizeof text, dl);  return; }
+    if (is (name, "cur_etheraddr")) { answer (d, 0, chip_mac, 6, dl);  return; }
+    if (is (name, "scan_ver")) { answer (d, 1, 0, 0, dl);  return; }                 // like the old firmware of the 43455: the variable is not there
+    unknown (name);  answer (d, 1, 0, 0, dl);  return;
+  }
+  u32 x = vl >= 4 ? get_le32 (v) : 0;
+  if      (is (name, "mpc"))      fakechip.mpc = x;
+  else if (is (name, "wsec"))     wsec_var = x;
+  else if (is (name, "wpa_auth")) wpa_auth_var = x;
+  else if (is (name, "sup_wpa"))  sup_wpa_var = x;
+  else if (is (name, "auth"))     fakechip.auth = x;
+  else if (is (name, "mfp"))      fakechip.mfp = x;
+  else if (is (name, "arp_ol") || is (name, "arpoe") || is (name, "ndoe") || is (name, "toe") || is (name, "allmulti") || is (name, "join_pref")) ;
+  else if (is (name, "country")) {
+    if (vl != 12 || v[0] != v[8] || v[1] != v[9]) MISTAKE ("the record of the country is not right");
+    fakechip.country[0] = v[8];  fakechip.country[1] = v[9];  fakechip.country[2] = 0;
+  }
+  else if (is (name, "event_msgs")) {
+    if (vl != BWFM_EVENT_MASK_LEN) MISTAKE ("the event mask has %d bytes", vl);
+    else { fcopy (chip.mask, v, vl);  fcopy (fakechip.event_mask, v, vl); }
+  }
+  else if (is (name, "clmload")) {
+    u32 flags = get_le16 (v), type = get_le16 (v + 2), n = get_le32 (v + 4);
+    if (vl < 12 || type != 2 || n != (u32)vl - 12 || !(flags & 0x1000)) MISTAKE ("a piece of the CLM blob with type %d, length %d of %d, flags 0x%x", type, n, vl - 12, flags);
+    if (fakechip.clm_pieces == 0 && !(flags & 2)) MISTAKE ("the first piece of the CLM blob lacks the begin mark");
+    if (fakechip.clm_pieces != 0 && (flags & 2)) MISTAKE ("a second begin mark in the CLM blob");
+    if (flags & 4) fakechip.clm_ok = !fakechip.errors;                               // (the last piece: all marks were right)
+    fakechip.clm_pieces++;  fakechip.clm_bytes += n;
+  }
+  else if (is (name, "escan")) {
+    if (vl != 72 && vl != 80) MISTAKE ("the escan record has %d bytes", vl);
+    u32 version = get_le32 (v), action = get_le16 (v + 4);
+    if (version != 1 && version != 2) MISTAKE ("escan version %d", version);
+    if (action == 1) { fakechip.escans++;  do_escan (get_le16 (v + 6)); }            // 1: start (3 would stop)
+  }
+  else if (is (name, "join")) { if (vl != 68) MISTAKE ("the join record has %d bytes", vl);  else do_join (v); }
+  else { unknown (name);  answer (d, 1, 0, 0, dl);  return; }
+  answer (d, 0, 0, 0, dl);
+}
+
+@
+\subsection{The network behind the access point}
+
+Once joined, the fake plays the router of the network, 10.20.30.1, on the data channel: it answers an ARP request for that address, a ping, and a DHCP exchange (DISCOVER with an OFFER of
+10.20.30.50, REQUEST with an ACK), so that the self-test sees Ethernet frames go through the driver in both directions. Frames that arrive while the chip is not joined are dropped (a real chip
+has nowhere to send them).
+
+<<fakechip.c: the network>>=
+static u16 ip_checksum (const u8 *p, int n) {                                         // the sum of 16 bit words with the carry added back, inverted
+  u32 sum = 0;
+  for (int i = 0; i + 1 < n; i += 2) sum += get_be16 (p + i);
+  if (n & 1) sum += p[n - 1] @<< 8;
+  while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+  return (u16)~sum;
+}
+
+static void to_host_frame (const u8 *f, int len) {
+  static const u8 bdc[4] = { 0x20, 0, 0, 0 };
+  to_host (SDPCM_CHANNEL_DATA, bdc, 4, f, len);
+}
+
+// ARP: "who has 10.20.30.1?" -> "02:00:00:aa:bb:01 has it"
+static void arp_request (const u8 *f, int len) {
+  if (len < 42 || get_be16 (f + 20) != 1 || get_be32 (f + 38) != FAKE_ROUTER_IP) return;
+  u8 r[42];
+  fcopy (r, f + 6, 6);  fcopy (r + 6, fakechip_router_mac, 6);  put_be16 (r + 12, 0x0806);
+  fcopy (r + 14, f + 14, 6);  put_be16 (r + 20, 2);                                  // the same hardware and protocol types and sizes; operation 2: reply
+  fcopy (r + 22, fakechip_router_mac, 6);  put_be32 (r + 28, FAKE_ROUTER_IP);        // sender: the router
+  fcopy (r + 32, f + 22, 6);  fcopy (r + 38, f + 28, 4);                              // target: who asked
+  fakechip.arp_replies++;
+  to_host_frame (r, 42);
+}
+
+// ping: the same packet back, with the addresses swapped, "echo reply" and the checksums
+static void icmp_echo (const u8 *f, int len) {
+  static u8 r[1600];
+  int ihl = (f[14] & 15) * 4, total = get_be16 (f + 16);
+  if (ihl != 20 || total < 28 || 14 + total > len || f[23] != 1 || f[14 + ihl] != 8 || get_be32 (f + 30) != FAKE_ROUTER_IP) return;
+  fcopy (r, f, 14 + total);
+  fcopy (r, f + 6, 6);  fcopy (r + 6, fakechip_router_mac, 6);
+  fcopy (r + 26, f + 30, 4);  fcopy (r + 30, f + 26, 4);
+  r[24] = r[25] = 0;  put_be16 (r + 24, ip_checksum (r + 14, 20));
+  r[34] = 0;  r[36] = r[37] = 0;  put_be16 (r + 36, ip_checksum (r + 34, total - 20));
+  fakechip.echo_replies++;
+  to_host_frame (r, 14 + total);
+}
+
+// DHCP: BOOTP (240 bytes, with the magic number) and options; message type 1 (DISCOVER) gets 2 (OFFER), 3 (REQUEST) gets 5 (ACK)
+static void dhcp_request (const u8 *f, int len) {
+  static u8 r[400];
+  if (len < 42 + 240 || f[23] != 17 || get_be16 (f + 36) != 67 || get_be32 (f + 42 + 236) != 0x63825363u) return;
+  const u8 *b = f + 42;
+  int type = 0;
+  for (int i = 240; i + 2 < len - 42 && b[i] != 255; i += 2 + b[i + 1]) if (b[i] == 53) type = b[i + 2];
+  if (type != 1 && type != 3) return;
+  fzero (r, sizeof r);
+  u8 *o = r + 42;                                                                   // the BOOTP part of the answer
+  o[0] = 2;  o[1] = 1;  o[2] = 6;  fcopy (o + 4, b + 4, 4);                           // reply, Ethernet, 6, our transaction number back
+  put_be32 (o + 16, FAKE_OFFER_IP);  put_be32 (o + 20, FAKE_ROUTER_IP);               // "your address", "the server"
+  fcopy (o + 28, b + 28, 6);                                                        // the client's hardware address
+  put_be32 (o + 236, 0x63825363u);
+  int k = 240;
+  o[k++] = 53;  o[k++] = 1;  o[k++] = type == 1 ? 2 : 5;
+  o[k++] = 54;  o[k++] = 4;  put_be32 (o + k, FAKE_ROUTER_IP);  k += 4;               // server identifier
+  o[k++] = 51;  o[k++] = 4;  put_be32 (o + k, 3600);  k += 4;                         // lease: an hour
+  o[k++] = 1;   o[k++] = 4;  put_be32 (o + k, 0xffffff00u);  k += 4;                  // netmask 255.255.255.0
+  o[k++] = 3;   o[k++] = 4;  put_be32 (o + k, FAKE_ROUTER_IP);  k += 4;               // router
+  o[k++] = 6;   o[k++] = 4;  put_be32 (o + k, FAKE_ROUTER_IP);  k += 4;               // name server
+  o[k++] = 255;
+  int udp = 8 + k, total = 20 + udp;
+  for (int i = 0; i < 6; i++) { r[i] = 0xff;  r[6 + i] = fakechip_router_mac[i]; }   // to everybody (the client has no address yet)
+  put_be16 (r + 12, 0x0800);
+  r[14] = 0x45;  put_be16 (r + 16, total);  r[22] = 64;  r[23] = 17;
+  put_be32 (r + 26, FAKE_ROUTER_IP);  put_be32 (r + 30, 0xffffffffu);
+  put_be16 (r + 24, ip_checksum (r + 14, 20));
+  put_be16 (r + 34, 67);  put_be16 (r + 36, 68);  put_be16 (r + 38, udp);              // UDP from port 67 to 68, checksum 0 (none)
+  if (type == 1) fakechip.dhcp_offers++; else fakechip.dhcp_acks++;
+  to_host_frame (r, 14 + total);
+}
+
+static void host_data (const u8 *f, int len) {
+  fakechip.data_frames++;
+  if (!joined_net || len < 14) return;                                              // not joined: nowhere to send it
+  int type = get_be16 (f + 12);
+  if (type == 0x0806) arp_request (f, len);
+  else if (type == 0x0800 && len >= 34) { if (f[23] == 1) icmp_echo (f, len);  else if (f[23] == 17) dhcp_request (f, len); }
+}
+
+@
+\subsection{The bus}
+
+The four functions of [[struct wifi_bus]]. Function~0 and function~1 have a handful of registers (the window, the clock request, the SDIO enable bits); everything
+else of function~1 is the backplane through the window, in 32 bit words, with the ``32 bit access'' bit set in the address; function~2 is the FIFO. The fake is
+strict: a CMD53 on function~1 without the 32 bit bit, with a length that is not a multiple of 4, or crossing the end of the window, is a mistake; so is a frame
+without credit, with a wrong sequence number or with a wrong padding.
+
+<<fakechip.c: the bus>>=
+static u32 window (void) { return ((u32)chip.sbaddr[2] @<< 24) | ((u32)chip.sbaddr[1] @<< 16) | ((u32)(chip.sbaddr[0] & 0x80) @<< 8); }
+
+static int f_read8 (int func, u32 addr, u8 *v) {
+  *v = 0;
+  if (func == 0) {
+    if (addr == BWFM_SDIO_CCCR_IOEN) *v = chip.ioen;
+    else if (addr == BWFM_SDIO_CCCR_IORDY) *v = chip.ioen;                           // (what is switched on is ready at once)
+    else if (addr < 256) *v = chip.cccr[addr];
+    return 0;
+  }
+  switch (addr) {
+  case BWFM_SDIO_SBADDRLOW: case BWFM_SDIO_SBADDRMID: case BWFM_SDIO_SBADDRHIGH: *v = chip.sbaddr[addr - BWFM_SDIO_SBADDRLOW];  return 0;
+  case BWFM_SDIO_CHIPCLKCSR: {
+    u8 s = chip.clkcsr;
+    if (chip.clkcsr & (BWFM_CLK_ALP_AVAIL_REQ | BWFM_CLK_FORCE_ALP | BWFM_CLK_HT_AVAIL_REQ | BWFM_CLK_FORCE_HT)) s |= BWFM_CLK_ALP_AVAIL;
+    if (chip.clkcsr & (BWFM_CLK_HT_AVAIL_REQ | BWFM_CLK_FORCE_HT)) s |= BWFM_CLK_HT_AVAIL;
+    *v = s;  return 0; }
+  case BWFM_SDIO_SLEEPCSR: *v = chip.sleepcsr;  return 0;
+  case BWFM_SDIO_WAKEUPCTRL: *v = chip.wakeup;  return 0;
+  case BWFM_SDIO_SDIOPULLUP: *v = chip.pullup;  return 0;
+  case BWFM_SDIO_WATERMARK: *v = chip.watermark;  return 0;
+  }
+  MISTAKE ("read of the register 0x%x of function %d", addr, func);
+  return 0;
+}
+
+static int f_write8 (int func, u32 addr, u8 v) {
+  if (func == 0) { if (addr == BWFM_SDIO_CCCR_IOEN) chip.ioen = v;  else if (addr < 256) chip.cccr[addr] = v;  return 0; }
+  switch (addr) {
+  case BWFM_SDIO_SBADDRLOW: case BWFM_SDIO_SBADDRMID: case BWFM_SDIO_SBADDRHIGH: chip.sbaddr[addr - BWFM_SDIO_SBADDRLOW] = v;  return 0;
+  case BWFM_SDIO_CHIPCLKCSR: chip.clkcsr = v & 0x3f;  return 0;
+  case BWFM_SDIO_SLEEPCSR: chip.sleepcsr = v;  return 0;
+  case BWFM_SDIO_WAKEUPCTRL: chip.wakeup = v;  return 0;
+  case BWFM_SDIO_SDIOPULLUP: chip.pullup = v;  return 0;
+  case BWFM_SDIO_WATERMARK: chip.watermark = v;  return 0;
+  }
+  MISTAKE ("write to the register 0x%x of function %d", addr, func);
+  return 0;
+}
+
+// a frame from the host (one whole frame, padded)
+static void host_frame (const u8 *f, int n) {
+  struct sdpcm_header h;
+  if (sdpcm_get_header (f, &h) != 0) { MISTAKE ("a frame with a wrong header");  return; }
+  if (n != sdpcm_padded_length (h.length)) MISTAKE ("a frame of %d bytes was written as %d bytes (padding: %d)", h.length, n, sdpcm_padded_length (h.length));
+  u8 room = last_max - h.seq;
+  if (room == 0 || (room & 0x80)) MISTAKE ("a frame without credit (sequence %d, limit %d)", h.seq, last_max);
+  if (h.seq != chip.host_seq) MISTAKE ("sequence number %d, expected %d", h.seq, chip.host_seq);
+  chip.host_seq = h.seq + 1;
+  if (h.dataoff != SDPCM_HDR_LEN) MISTAKE ("data offset %d", h.dataoff);
+  if (!chip.running || !(chip.ioen & 4)) { MISTAKE ("a frame while the firmware is not running or function 2 is off");  return; }
+  if (h.channel == SDPCM_CHANNEL_CONTROL) handle_command (f + SDPCM_HDR_LEN, h.length - SDPCM_HDR_LEN);
+  else if (h.channel == SDPCM_CHANNEL_DATA) {
+    if (h.length < SDPCM_HDR_LEN + BDC_HDR_LEN || f[SDPCM_HDR_LEN] != 0x20) MISTAKE ("a data frame without the BDC header");
+    else host_data (f + SDPCM_HDR_LEN + BDC_HDR_LEN, h.length - SDPCM_HDR_LEN - BDC_HDR_LEN);
+  } else MISTAKE ("a frame on channel %d", h.channel);
+}
+
+static int f_read (int func, u32 addr, int incr, void *buf, int len) {
+  u8 *b = buf;
+  if (((u32)(u64)buf & 3) || (len & 3)) MISTAKE ("a transfer of %d bytes at an address that is not a multiple of 4", len);
+  if (func == 2) {
+    if (incr) MISTAKE ("the FIFO is read with a counting address");
+    for (int i = 0; i < len; i++) if (fifo_tail != fifo_head) { b[i] = fifo[fifo_tail];  fifo_tail = (fifo_tail + 1) % (int)sizeof fifo; } else b[i] = 0;
+    return 0;
+  }
+  if (func != 1 || !incr || !(addr & BWFM_SDIO_SB_ACCESS_2_4B_FLAG) || (addr & 3) || (addr & BWFM_SDIO_SB_OFT_ADDR_MASK) + len > 0x8000) {
+    MISTAKE ("a read of %d bytes at 0x%x on function %d (increment %d)", len, addr, func, incr);  fzero (buf, len);  return 0; }
+  u32 a = window () + (addr & BWFM_SDIO_SB_OFT_ADDR_MASK);
+  for (int i = 0; i < len; i += 4) put_le32 (b + i, bp_read (a + i));
+  return 0;
+}
+
+static int f_write (int func, u32 addr, int incr, const void *buf, int len) {
+  const u8 *b = buf;
+  if (((u32)(u64)buf & 3) || (len & 3)) MISTAKE ("a transfer of %d bytes at an address that is not a multiple of 4", len);
+  if (func == 2) { if (!incr) MISTAKE ("the FIFO is written with a fixed address");  host_frame (b, len);  return 0; }
+  if (func != 1 || !incr || !(addr & BWFM_SDIO_SB_ACCESS_2_4B_FLAG) || (addr & 3) || (addr & BWFM_SDIO_SB_OFT_ADDR_MASK) + len > 0x8000) {
+    MISTAKE ("a write of %d bytes at 0x%x on function %d (increment %d)", len, addr, func, incr);  return 0; }
+  u32 a = window () + (addr & BWFM_SDIO_SB_OFT_ADDR_MASK);
+  for (int i = 0; i < len; i += 4) bp_write (a + i, get_le32 (b + i));
+  return 0;
+}
+
+const struct wifi_bus fakechip_bus = { "fake0", f_read8, f_write8, f_read, f_write };
+@
+
+\section{The test of the driver in qemu}
+\label{src:wifi_selftest.c}
+
+[[wifi_selftest]] runs at boot in a kernel of its own (\texttt{ulix-wifi.elf}, built with [[-DWIFI_MODE]]; no disk, no processes; started by [[make wifi-test]]).
+It puts firmware files of its own in the place where the driver looks for them (so the test needs neither a disk nor the real firmware), attaches the driver to the fake chip, and goes through
+what [[wifisetup]] will do: scan, join with a wrong key, join with the right key, ping the ``router'', ask it for an address, leave, join the open network, try names that do not work.
+The last check is that the fake saw no mistake of the driver on the bus. The kernel is started with [[wifi=fake]] on its command line, which is what [[wifi_boot]] looks for.
+
+<<wifi_selftest.c>>=
+/* Ulix ARM64 -- test of the Wi-Fi driver against the fake chip (kernel mode, no processes). See lit/wifi.nw. */
+#include "net.h"
+#include "wifi.h"
+#include "bwfmbus.h"
+#include "bwfmproto.h"
+#include "fakechip.h"
+#include "delay.h"
+
+static int fails;
+#define CHECK(cond, msg) do { if (cond) printf ("  ok:   %s\n", msg); else { printf ("  FAIL: %s\n", msg); fails++; } } while (0)
+
+static int same (const char *a, const char *b) { while (*a && *a == *b) { a++;  b++; }  return *a == *b; }
+static void fill (u8 *p, int n, u8 v) { while (n-- > 0) *p++ = v; }
+static void put (u8 *to, const void *from, int n) { const u8 *s = from;  while (n-- > 0) *to++ = *s++; }
+
+// ---- the "files" of /lib/firmware/brcm: not real firmware, only bytes that can be recognised again ----
+#define FW_SIZE  6000
+#define CLM_SIZE 3000
+static const char nvram_text[] =
+  "# NVRAM of the test (comments and empty lines are dropped)\r\n"
+  "sromrev=11\n"
+  "\n"
+  "boardtype=0x06e4\n"
+  "macaddr=00:90:4c:c5:12:38\n"
+  "ccode=ALL\n";
+
+static u8 file_byte (int which, int i) { return (u8)(i * 7 + which * 31 + (i >> 8)); }
+
+static int test_size (const char *name) {
+  if (same (name, "brcmfmac43455-sdio.bin")) return FW_SIZE;
+  if (same (name, "brcmfmac43455-sdio.clm_blob")) return CLM_SIZE;
+  if (same (name, "brcmfmac43455-sdio.txt")) return sizeof nvram_text - 1;
+  return -1;                                                          // (the other names the driver tries do not exist)
+}
+
+static int test_read (const char *name, u32 off, void *buf, int len) {
+  int size = test_size (name);
+  if (size < 0 || (int)off > size) return -1;
+  if ((int)off + len > size) len = size - off;
+  u8 *p = buf;
+  for (int i = 0; i < len; i++) {
+    if (same (name, "brcmfmac43455-sdio.txt")) p[i] = nvram_text[off + i];
+    else p[i] = file_byte (same (name, "brcmfmac43455-sdio.bin") ? 1 : 2, off + i);
+  }
+  return len;
+}
+
+static const struct bwfm_files test_files = { test_size, test_read };
+
+// ---- Ethernet frames, built by hand ----
+static const u8 my_mac[6] = { 0x02, 0, 0, 0x43, 0x55, 0x01 };        // (the chip's own address: the test uses the same)
+
+static int arp_frame (u8 *f) {
+  fill (f, 14, 0xff);  put (f + 6, my_mac, 6);  put_be16 (f + 12, 0x0806);
+  put_be16 (f + 14, 1);  put_be16 (f + 16, 0x0800);  f[18] = 6;  f[19] = 4;  put_be16 (f + 20, 1);
+  put (f + 22, my_mac, 6);  put_be32 (f + 28, FAKE_OFFER_IP);
+  fill (f + 32, 6, 0);  put_be32 (f + 38, FAKE_ROUTER_IP);
+  return 42;
+}
+
+static int ip_header (u8 *f, int total, int proto, u32 dst) {
+  put (f, fakechip_router_mac, 6);  put (f + 6, my_mac, 6);  put_be16 (f + 12, 0x0800);
+  f[14] = 0x45;  f[15] = 0;  put_be16 (f + 16, total);  put_be16 (f + 18, 1);  put_be16 (f + 20, 0);  f[22] = 64;  f[23] = proto;
+  put_be16 (f + 24, 0);  put_be32 (f + 26, FAKE_OFFER_IP);  put_be32 (f + 30, dst);
+  return 34;
+}
+
+static int echo_frame (u8 *f) {
+  int at = ip_header (f, 20 + 8 + 4, 1, FAKE_ROUTER_IP);
+  f[at] = 8;  f[at + 1] = 0;  put_be16 (f + at + 2, 0);  put_be16 (f + at + 4, 0x1234);  put_be16 (f + at + 6, 1);
+  put (f + at + 8, "ping", 4);
+  return at + 12;
+}
+
+static int dhcp_frame (u8 *f, int type) {
+  int bootp = 240 + 4;
+  int at = ip_header (f, 20 + 8 + bootp, 17, 0xffffffffu);
+  put (f, "\xff\xff\xff\xff\xff\xff", 6);
+  put_be16 (f + at, 68);  put_be16 (f + at + 2, 67);  put_be16 (f + at + 4, 8 + bootp);  put_be16 (f + at + 6, 0);
+  u8 *b = f + at + 8;
+  fill (b, bootp, 0);
+  b[0] = 1;  b[1] = 1;  b[2] = 6;  put_be32 (b + 4, 0xabcd1234u);  put (b + 28, my_mac, 6);
+  put_be32 (b + 236, 0x63825363u);
+  b[240] = 53;  b[241] = 1;  b[242] = type;  b[243] = 255;
+  return at + 8 + bootp;
+}
+
+// wait for a frame from the driver (the chip answers at once, but the driver only looks when it is asked)
+static int wait_frame (u8 *out, int max) {
+  for (int i = 0; i < 200; i++) {
+    int n = bwfm_net_driver.recv (out, max);
+    if (n > 0) return n;
+    delay_us (1000);
+  }
+  return 0;
+}
+
+static void test_data_path (void) {
+  static u8 f[600], r[1600];
+  const struct net_driver *d = &bwfm_net_driver;
+  CHECK (d->init () == 0, "net driver bwfm0: init");
+  CHECK (d->link () == 1, "net driver bwfm0: link is up after the join");
+  CHECK (same (d->name, "bwfm0"), "net driver is named bwfm0");
+  const u8 *m = d->mac ();
+  int mine = 1;
+  for (int i = 0; i < 6; i++) if (m[i] != my_mac[i]) mine = 0;
+  CHECK (mine, "the MAC address is the one of the chip (cur_etheraddr)");
+
+  int n = arp_frame (f);
+  CHECK (d->send (f, n) == 0, "ARP request sent");
+  n = wait_frame (r, sizeof r);
+  CHECK (n == 42 && get_be16 (r + 12) == 0x0806 && get_be16 (r + 20) == 2 && get_be32 (r + 28) == FAKE_ROUTER_IP, "ARP reply from 10.20.30.1 arrives");
+
+  n = echo_frame (f);
+  CHECK (d->send (f, n) == 0, "ping sent");
+  n = wait_frame (r, sizeof r);
+  CHECK (n == 46 && r[23] == 1 && r[34] == 0 && r[42] == 'p', "echo reply arrives (type 0, payload back)");
+
+  n = dhcp_frame (f, 1);
+  CHECK (d->send (f, n) == 0, "DHCPDISCOVER sent");
+  n = wait_frame (r, sizeof r);
+  CHECK (n > 282 && r[23] == 17 && r[42 + 240] == 53 && r[42 + 242] == 2 && get_be32 (r + 42 + 16) == FAKE_OFFER_IP, "DHCPOFFER with 10.20.30.50 arrives");
+
+  n = dhcp_frame (f, 3);
+  CHECK (d->send (f, n) == 0, "DHCPREQUEST sent");
+  n = wait_frame (r, sizeof r);
+  CHECK (n > 282 && r[42 + 242] == 5, "DHCPACK arrives");
+  CHECK (d->recv (r, sizeof r) == 0, "nothing else is waiting");
+  CHECK (fakechip.arp_replies == 1 && fakechip.echo_replies == 1 && fakechip.dhcp_offers == 1 && fakechip.dhcp_acks == 1, "the chip saw each of the four requests once");
+}
+
+static const struct wifi_ap *find (const struct wifi_ap *list, int n, const char *name) {
+  for (int i = 0; i < n; i++) if (same (list[i].ssid, name)) return &list[i];
+  return 0;
+}
+
+int wifi_selftest (void) {
+  static struct wifi_ap list[16];
+  struct wifi_state st;
+  fails = 0;
+  printf ("Wi-Fi driver against the fake chip:\n");
+  fakechip_power_on ();
+  bwfm_files = &test_files;
+  bwfm_board = "raspberrypi,4-model-b";
+  CHECK (wifi_boot () == 0, "wifi_boot: wifi=fake on the command line, the driver attaches");
+  CHECK (fakechip.booted && fakechip.errors == 0, "the chip started without a mistake of the driver");
+  CHECK (fakechip.nvram_ok, "NVRAM: converted, at the end of the RAM, with the check word");
+  CHECK (fakechip.reset_vector == get_le32 (fakechip_ram ()) && fakechip.reset_vector != 0, "the reset vector is the first word of the firmware");
+  int same_fw = 1;
+  for (int i = 0; i < FW_SIZE; i++) if (fakechip_ram ()[i] != file_byte (1, i)) { same_fw = 0;  break; }
+  CHECK (same_fw, "the whole firmware is in the RAM");
+  CHECK (fakechip.clm_pieces == 3 && fakechip.clm_bytes == CLM_SIZE && fakechip.clm_ok, "CLM blob: 3 pieces, begin and end marks");
+  CHECK (same (fakechip.country, "DE"), "country DE");
+  CHECK ((fakechip.event_mask[BWFM_E_LINK / 8] & (1 @<< (BWFM_E_LINK % 8))) && (fakechip.event_mask[BWFM_E_ESCAN_RESULT / 8] & (1 @<< (BWFM_E_ESCAN_RESULT % 8)))
+         && !(fakechip.event_mask[0] & 0x04), "event mask: link and scan results on, the rest off");
+  CHECK (fakechip.mpc == 1, "minimum power consumption on (the chip switches its radio off when not connected, as OpenBSD asks)");
+  const struct wifi_ops *w = wifi_driver ();
+  CHECK (w != 0 && same (w->name, "bwfm0"), "the interface is registered with the programs (bwfm0)");
+  if (!w) return fails + 1;
+  CHECK (w->status (&st) == 0 && st.present && !st.joined, "status: present, not joined");
+
+  // ---- scan ----
+  int n = w->scan (list, 16);
+  printf ("  scan found %d networks:\n", n);
+  for (int i = 0; i < n; i++) printf ("    %-10s %4d dBm  channel %3d  security %d\n", list[i].ssid[0] ? list[i].ssid : "(hidden)", list[i].rssi, list[i].channel, list[i].security);
+  CHECK (n == 6, "scan: 6 networks (the one with two access points once)");
+  int sorted = 1;
+  for (int i = 1; i < n; i++) if (list[i].rssi > list[i - 1].rssi) sorted = 0;
+  CHECK (sorted, "strongest first");
+  const struct wifi_ap *a;
+  CHECK ((a = find (list, n, "UlixOpen")) && a->security == WIFI_OPEN && a->channel == 6 && a->rssi == -48, "UlixOpen: open, channel 6, -48 dBm");
+  CHECK ((a = find (list, n, "UlixHome")) && a->security == WIFI_WPA2_PSK && a->channel == 36 && a->rssi == -55, "UlixHome: WPA2-PSK, from the stronger access point (channel 36)");
+  CHECK ((a = find (list, n, "Corp")) && a->security == WIFI_OTHER, "Corp: 802.1X, not supported");
+  CHECK ((a = find (list, n, "WpaThree")) && a->security == WIFI_OTHER, "WpaThree: SAE only, not supported");
+  CHECK ((a = find (list, n, "WepNet")) && a->security == WIFI_OTHER, "WepNet: WEP, not supported");
+  CHECK ((a = find (list, n, "")) && a->security == WIFI_WPA2_PSK, "a hidden network is listed without a name");
+
+  // ---- joins that fail ----
+  CHECK (w->join ("UlixHome", "wrong passphrase") == -1 && same (wifi_error (), "wrong key"), "join with the wrong key fails: \"wrong key\"");
+  CHECK (w->status (&st) == 0 && !st.joined, "status: not joined after that");
+  CHECK (w->join ("Nowhere", "whatever123") == -1 && same (wifi_error (), "network not found"), "join of a name that does not exist: \"network not found\"");
+  CHECK (w->join ("Corp", "whatever123") == -1 && same (wifi_error (), "this kind of network is not supported"), "enterprise network: refused by the driver");
+  CHECK (w->join ("UlixHome", "short") == -1 && same (wifi_error (), "the key must have 8 to 63 characters"), "a key that is too short is refused before the chip sees it");
+  CHECK (w->join ("UlixHome", 0) == -1 && same (wifi_error (), "this network needs a key"), "a protected network without a key");
+
+  // ---- the right key ----
+  CHECK (w->join ("UlixHome", "correct horse") == 0 && same (wifi_error (), ""), "join with the right key");
+  CHECK (same (fakechip.pmk, "correct horse") && fakechip.pmk_len == 13 && fakechip.pmk_flags == 1, "the chip got the passphrase as WSEC_PMK (record of 69 bytes, flag passphrase)");
+  CHECK (fakechip.wsec == 4 && fakechip.wpa_auth == 0x80 && fakechip.sup_wpa == 1 && fakechip.mfp == 0 && fakechip.auth == 0, "wsec AES, wpa_auth WPA2-PSK, sup_wpa on, mfp off, open system authentication");
+  CHECK (w->status (&st) == 0 && st.joined && same (st.ssid, "UlixHome") && st.rssi == -52 && st.channel == 36, "status: joined UlixHome, signal from the chip");
+  test_data_path ();
+
+  // ---- leave, then the open network ----
+  CHECK (w->leave () == 0 && w->status (&st) == 0 && !st.joined, "leave");
+  CHECK (bwfm_net_driver.link () == 0, "net driver: link is down");
+  u8 f[64];
+  CHECK (bwfm_net_driver.send (f, arp_frame (f)) == -1, "no frame is sent while not joined");
+  CHECK (w->join ("UlixOpen", 0) == 0, "join of the open network");
+  CHECK (fakechip.wsec == 0 && fakechip.wpa_auth == 0 && fakechip.sup_wpa == 0, "open: no cipher, no authentication, no supplicant");
+  CHECK (w->join ("HiddenNet", "hidden passphrase") == 0, "join of a hidden network by its name (replaces the connection to UlixOpen)");
+  CHECK (w->leave () == 0, "leave again");
+
+  CHECK (fakechip.unknown == 0, "the chip knew every command and variable of the driver");
+  CHECK (fakechip.errors == 0, "no mistake of the driver on the bus, in the whole test");
+  if (fakechip.unknown) printf ("  (unknown: %s)\n", fakechip.last_unknown);
+  return fails;
+}
 @
 
 \section{The SDIO bus (see \texttt{sdio.c}, \texttt{sdiocalc.h} and \texttt{wifibus.h}; issue \#80)}

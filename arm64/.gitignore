@@ -31,6 +31,7 @@ firmware/
 firmware-wifi/
 etc/ssh/
 ulix-net.elf
+ulix-wifi.elf
 
 # sources written from lit/*.nw by tools/tangle.sh (edit the chapters, not these files)
 start.S
@@ -196,3 +197,9 @@ sdhci.c
 sdiocalc.h
 wifibus.h
 sdio.c
+bwfmbus.h
+bwfmproto.h
+bwfm.c
+fakechip.h
+fakechip.c
+wifi_selftest.c

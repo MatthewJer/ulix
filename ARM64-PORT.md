@@ -1500,3 +1500,46 @@ The issues #80, #81 and #82 are the three the maintainer opened; their wording w
 * `sdio_irq_pending` depends on the controller reporting the card interrupt bit while no command runs; whether the Arasan does so (some need "interrupt at block gap" settings) is for the board.
 * Interrupt-driven SDIO (SPI 126 is shared with EMMC2) is left out; the control channel polls.
 * Licences: `third_party/LICENCE-CHECK-wifi.md` sections 4 and 5, `THIRD-PARTY.md`, `README.md` (third-party code). Nothing was copied; OpenBSD `sdmmc_io.c` (ISC) and FreeBSD `sdhci_bcm.c` (BSD-2-Clause) were the references for facts, Linux for facts only.
+
+## 83. The Wi-Fi driver `bwfm` and the fake chip (branch `m5-wifi-core`; chapter `lit/wifi.nw`; issues #81, #82; milestone M5)
+
+**Status: written and tested against a fake chip in qemu; NOT run on a real board.** The driver sits behind the interface of section 81/82 (`wifi.h`, `struct wifi_ops`) and the network stack (`struct net_driver` named `bwfm0`, like `genet0`). It is the part of M5 between the programs (`wifisetup`) and the SDIO bus (#80).
+
+### What exists
+
+| file (chunk of `lit/wifi.nw`) | content |
+|---|---|
+| `bwfmbus.h` | `struct wifi_bus` (the four functions the SDIO driver must offer: `read8`, `write8`, `read`, `write`, with function number, address, "increment" flag), `bwfm_attach (bus)`, `wifi_boot ()`, hooks `bwfm_files`, `bwfm_country`, `bwfm_board`, `bwfm_idle` |
+| `bwfmproto.h` | numbers and pure functions (NVRAM conversion, SDPCM/BCDC/BDC headers, event parser, scan record parser, security classification, merge by name); tested on the host |
+| `bwfm.c` | backplane window, chip start (EROM, clocks, ARM CR4 reset, RAM size), firmware + NVRAM + CLM download with read-back, SDPCM, control channel (ioctl/iovar), events, scan, join (open, WPA2-PSK through the chip's supplicant), `wifi_ops`, `bwfm_net_driver` |
+| `fakechip.c` | a fake CYW43455 behind `struct wifi_bus` (strict: every wrong bus access is counted), 7 access points, join/refusal, ARP/ping/DHCP answers |
+| `wifi_selftest.c` | the test that runs in qemu (`-DWIFI_MODE`, `ulix-wifi.bin`, command line `wifi=fake`) |
+| `tools/wifi_test.c`, `tools/wifi_test.py`, `make wifi-test` | host test of the pure functions, then the qemu test (52 checks) |
+
+### The "unchecked" facts of section 81, checked against OpenBSD (read only, ISC licence)
+
+* `WLC_SET_WSEC_PMK` (268): the record is `u16 key_len, u16 flags, u8 key[65]` (69 bytes), flag 1 = passphrase: **confirmed** by `bwfmreg.h` (`bwfm_wsec_pmk`, `BWFM_WSEC_PASSPHRASE`).
+* Escan parameters (`version`, `action`, `sync_id`, the 72 byte record with `scan_type` -1 defaults), the escan result and the `bss_info` v109 offsets (BSSID 8, capability 16, SSID length 18, SSID 19, chanspec 72, RSSI 78, ctl channel 88, IE offset 116, IE length 120), the 72 byte event header (big endian, code 28, status 32, reason 36, data length 44, address 48): **confirmed** by `bwfm.c`/`bwfmreg.h`.
+* NVRAM conversion (drop comments, empty lines and CR; one NUL per line; pad to 4; check word `words | ~words << 16`; written to the end of the RAM) and the order of the SDIO start (clock, passive CR4, firmware, NVRAM, reset vector, active, HT clock, mailbox, function 2, interrupt mask, watermark, save/restore): **confirmed** by `if_bwfm_sdio.c`. `tx_seq` starts at 0xff: confirmed.
+* Still **Linux facts only**: the firmware supplicant (`sup_wpa` = 1; OpenBSD sets 0 and does the handshake in the host), the numbers of the events `PSK_SUP` (46; "keyed" = status 6 ) and `LINK` (16; flags bit 0 = up). They are in the OpenBSD tables (event names) but the supplicant behaviour has not been seen on a real chip: **board test**.
+
+### What only a board can settle (not testable in qemu)
+
+* Power: `WL_ON` (the mailbox GPIO of the VideoCore), pin functions of GPIO 34 to 39, 4 bit SDIO clock (the SDIO driver, #80).
+* The real start: the ALP/HT clock waits, the `sr_capable` bits (`WAKEUPCTRL`, CMD14), whether the chip needs `KSO` handling, the sleep behaviour with `mpc` 1, the reaction of the chip to function 2 after the reset vector.
+* Fixed versus counting address for function 2 reads/writes (the driver follows OpenBSD: fixed for reads, counting for writes), block mode for transfers of 512 bytes and more.
+* The real firmware: `scan_ver` (the driver tries it and falls back to the old record), the `ver` string, whether `join` (iovar `join`, 68 bytes) is accepted or the fallback `WLC_SET_SSID` is used, the real answer to a wrong key (event `PSK_SUP` with a reason, or only `DEAUTH`; the driver accepts both), the MAC address (`cur_etheraddr` from the NVRAM/OTP).
+* Timeouts (15 s for a join), the length of a scan (the driver waits for the "done" event), roaming and loss of signal while joined (`LINK` down is only noted, no automatic rejoin).
+
+### Hooks the integrator needs
+
+* Call `wifi_boot ()` after the root file system is mounted (the firmware comes from `/lib/firmware/brcm`); today it attaches only `wifi=fake`. When #80 exists: `bwfm_attach (&sdio_wifi_bus)` instead. Set `bwfm_country` (default "DE") from `rc.conf` before.
+* `bwfm_net_driver` is not yet in the list of `netdev.c` (another part of M5): when `bwfm0` is joined, `link ()` is 1 and the stack can use it like `genet0`.
+* `bwfm_idle` (default: a short delay): a function that yields the CPU while the driver waits for the chip in a system call.
+* The driver is not re-entrant: a second caller gets "the Wi-Fi chip is not available".
+
+### Open points
+
+* No `net_driver` start of DHCP is done here (the stack does it on `link`).
+* WEP, WPA3 and enterprise networks are listed as "not supported"; a hidden network can be joined by name.
+* Firmware files are not in the repository (the user fetches them; #80).

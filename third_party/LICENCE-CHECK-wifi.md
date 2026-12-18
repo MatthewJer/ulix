@@ -88,3 +88,11 @@ Makefile copies them into the image only if the directory exists. The sizes agre
 ## Status
 
 Section 4 and 5 added for issues #80 and #156. Open: the first board run settles the facts marked unchecked; each of them is then entered here with its source.
+## Status (update, branch `m5-wifi-core`)
+The driver `arm64/lit/wifi.nw` (`bwfm.c`, `bwfmproto.h`, `bwfmbus.h`) is written **new** for Ulix, following the structure and numbers of the OpenBSD files named in section 2
+(register offsets, command, event and record layouts, the start sequence, NVRAM conversion, SDPCM framing). No text of OpenBSD was copied into a file without being rewritten; the
+ISC licence text with the notices of Broadcom Corporation (2010-2016) and Patrick Wildt (2016, 2017) is in the header of `bwfmproto.h` and `bwfm.c` and in `THIRD-PARTY.md`.
+The OpenBSD files were read for this only (`bwfm.c`, `bwfmreg.h`, `bwfmvar.h`, `if_bwfm_sdio.c`, `if_bwfm_sdio.h`). The unchecked facts of the Linux table were checked there: the
+`WSEC_PMK` record (69 bytes) and the escan, event and `bss_info` layouts are in OpenBSD; the supplicant (`sup_wpa` = 1) and the `PSK_SUP`/`LINK` event details remain Linux facts (numbers only,
+no code), to be confirmed on the board. `fakechip.c` and the tests are original work.
+Earlier status: report only. Open: the first board run settles the facts marked unchecked; each of them is then entered here with its source.

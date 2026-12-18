@@ -158,3 +158,9 @@ wifi.c
 sdiocalc.h
 wifibus.h
 sdio.c
+bwfmbus.h
+bwfmproto.h
+bwfm.c
+fakechip.h
+fakechip.c
+wifi_selftest.c
