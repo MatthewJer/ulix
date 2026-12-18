@@ -1221,3 +1221,32 @@ device. A system call that writes into the mapping goes through the kernel's cac
 3. `cat /dev/kmsg`: look for `audio: driver PWM1`, `audio: CM ctl ... div ...`, `PWM ctl ... sta ... dmac ...`, `DMA cs ... debug ...`, `first DMA interrupt` and `the output ran at about N Hz`. N should be near 48000 (44100); the value is rough for short sounds, because the time includes the silent periods at the end and the last, unfinished one.
 
 If it fails: `the PWM clock does not run` (clock manager); `no DMA interrupt for a second` followed by a register dump (DMA channel or interrupt number: `debug` non-zero is a bus address error, `conblk` unchanged with `cs` active means no DREQ, then check `PACTL` bit 23); interrupts and the right rate but silence (GPIO function: `GPFSEL4` ends in `24` hex, i.e. ALT0 twice); N far from the rate (PLLD is not 750 MHz); left and right swapped (exchange the two lines in `fill`).
+
+## 78. HDMI audio: researched, not implemented (branch `m4-hdmi-audio`; issue #74)
+
+**Decision: no driver was written.** Hardware code that cannot run anywhere before the first board test and has no licensed model to follow would be a guess, and the result of a wrong guess is silence without any message. The issue stays open; this section is the preparation.
+
+**Sources and licences (checked 2026-12-18).**
+
+| source | licence | result |
+|---|---|---|
+| FreeBSD | BSD-2-Clause | no vc4 HDMI driver. HDMI audio on the Pi 4 is only discussed as patches to the VCHIQ audio driver (`bcm2835_audio.c`, review D43399): it asks the GPU firmware, the way excluded by #71. |
+| NetBSD | BSD-2-Clause | `vcaudio(4)` offers `auto`, `headphones`, `hdmi`, but again through VCHIQ. No driver for the HDMI core itself. |
+| OpenBSD | ISC/BSD | nothing found for bcm2711 HDMI audio. |
+| Circle | GPL-3.0 | not read, not used (as in #71). |
+| Linux `drivers/gpu/drm/vc4/vc4_hdmi*.c` | GPL-2.0-only | the only complete model. Facts may be read, code not copied. |
+| Raspberry Pi firmware documentation | mixed | no mailbox tag for audio: the destination (auto, jack, HDMI) is chosen through VCHIQ (`vchi` audio service), not the property mailbox. I found none; this is not a proof that none exists. |
+| BCM2711 ARM Peripherals datasheet | documentation | the HDMI core is **not** documented there. |
+
+So there is no BSD or documentation source for the registers; the only source is the GPL-2.0-only Linux driver, and the project rule (PRINCIPLES.md) forbids copying it. Writing a driver "from facts" means re-deriving a sequence of about thirty register writes from reading that code, which is too close to copying and cannot be checked.
+
+**Facts read (for the later driver; offsets from Linux `vc4_hdmi_regs.h`, addresses from `bcm2711.dtsi`).** HDMI0 core at `0xfef00700`, HDMI1 at `0xfef05700` (bus `0x7ef...`); the HD block (audio FIFO "MAI") is shared at `0xfef20000`. In the HD block the audio registers of HDMI0 are `MAI_CTL` 0x10, `MAI_THR` 0x14, `MAI_FMT` 0x18, `MAI_DATA` 0x1c, `MAI_SMP` 0x20, those of HDMI1 start at 0x30. In the core: `MAI_CHANNEL_MAP` 0x9c, `MAI_CONFIG` 0xa0, `AUDIO_PACKET_CONFIG` 0xb8, `CRP_CFG` 0xc8, `CTS_0` 0xcc, `CTS_1` 0xd0. The audio DMA request (DREQ) is 10 for HDMI0 and 17 for HDMI1 (legacy DMA engine like the PWM driver). The audio clock regeneration (N and CTS), the channel status bits (IEC958) and the audio infoframe have to match the pixel clock of the mode, which the **firmware** set up for the frame buffer of #63.
+
+**Why it is blocked.**
+1. No licensed model (above), and the Linux driver is GPL-2.0-only.
+2. qemu `raspi4b` has no HDMI core: the probe can be made safe (`expect_fault` as in `pwmaudio.c`), but the register sequence, the DMA transfer and the sink's acceptance of the stream can only be tested on a board with a monitor or an HDMI-to-audio adapter.
+3. Unknown ownership: the firmware keeps the HDMI block running for the frame buffer. Whether it tolerates writes to the MAI and packet registers while it is active, or whether it sets the HDMI mode (not DVI) only when the monitor's EDID says it has audio, is unknown. A TV that does not receive an audio infoframe plays nothing, silently.
+
+**Next step.** (a) On the board, from Ulix's own kernel, only **read** the registers (`HD_MAI_CTL`, `HDMI_CRP_CFG`, `HDMI_CTS_0`, the audio packet config, with `expect_fault`) after the frame buffer is up, and print them to `/dev/kmsg`: it shows whether the firmware already enables audio (if `hdmi_drive=2` is in `config.txt`, the firmware sets the HDMI mode). (b) Ask the firmware route: check in the firmware's `config.txt` documentation whether `hdmi_force_edid_audio=1` / `hdmi_drive=2` makes the firmware send an audio infoframe, and whether a user-space register write is enough then. (c) Only then write the driver as `hdmiaudio.c` for the interface of `audio.c`, chosen by `audio=hdmi`, with the board checklist of section 77 (register dump, first DMA interrupt, measured rate). The register values would be written from one read of the Linux driver by a person who then closes it, and re-checked against the dump of step (a).
+
+**Experiment that unblocks it:** a Pi 4B with a monitor that has speakers, a kernel that prints the registers of (a), `config.txt` once with and once without `hdmi_drive=2`, and the output of `cat /dev/kmsg`.

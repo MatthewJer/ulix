@@ -19,6 +19,11 @@ samples to the firmware of the graphics processor (VCHIQ), which this project ex
 new code, written from the \emph{BCM2711 ARM Peripherals} datasheet (PWM, DMA, GPIO, [[PACTL_CS]]); the clock manager registers, which the
 datasheet leaves out, are the well-known ones of the BCM2835.
 
+\paragraph{HDMI audio.} The HDMI core of the BCM2711 (audio FIFO, clock regeneration, infoframe) can also take samples by DMA. Issue \#74 asked for a
+driver; it was not written. No BSD kernel has one (they use VCHIQ), Circle is GPL-3.0, the Linux driver is GPL-2.0-only, the datasheet leaves HDMI out, and
+qemu has no HDMI core. A driver would plug in like [[pwmaudio.c]], chosen by [[audio=hdmi]]; what is known and what the board has to show first is in
+section~78 of [[ARM64-PORT.md]].
+
 \section{The ring buffer}
 \label{src:audioring.h}
 
