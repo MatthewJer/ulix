@@ -61,6 +61,12 @@ A driver has three functions: [[start]] the output at a rate, [[stop]] it, and (
 calls [[audio_period]] whenever it wants the next period. When several periods in a row were empty, everything has been played and the
 output is stopped.
 
+There are two kinds of output. The \emph{board} output is fixed: the PWM driver of the Pi, or the null driver where there is no PWM.
+A \emph{USB} output comes and goes (chapter~\ref{ch:usb}, section~\ref{src:usbaudio.c}). Each sound picks its output when it starts: the USB device
+if one is plugged in, else the board. A device that is pulled out during a sound calls [[audio_driver_gone]], and the rest of the sound goes to
+the board. A USB device also wants to know the rate before the sound starts: [[audio_set_rate]] tells it ([[usbaudio_set_rate]]), because that takes a
+control transfer, which a process may wait for and the timer, where a sound often starts, may not.
+
 \label{src:audio.h}
 <<audio.h>>=
 #ifndef AUDIO_H
@@ -70,10 +76,15 @@ output is stopped.
 #define AUDIO_DRAIN    0x4102              // ioctl: wait until everything has been played
 #define AUDIO_GETSTAT  0x4103              // ioctl: struct audio_stat *
 
-struct audio_stat { unsigned int rate, played, underruns, running, pwm; };   // frames fetched, short periods, 1: output runs, 1: real PWM
+#define OUTPUT_NULL 0                      // what struct audio_stat says about the driver at work
+#define OUTPUT_PWM  1
+#define OUTPUT_USB  2
+
+struct audio_stat { unsigned int rate, played, underruns, running, output; };   // frames fetched, short periods, 1: output runs, OUTPUT_*
 
 struct audio_driver {
   const char *name;
+  int  kind;                               // OUTPUT_*
   int  (*start) (int rate);                // 0: running
   void (*stop) (void);
   void (*dump) (void);
@@ -84,11 +95,15 @@ void audio_open (void);
 int  audio_write (const void *buf, int n); // takes what fits, returns the bytes taken (0: full), -1: the output is broken
 int  audio_idle (void);                    // 1: nothing left to play
 void audio_set_rate (int rate);            // only while idle
+int  audio_get_rate (void);
 void audio_stat_get (struct audio_stat *s);
 void audio_tick (void);                    // from the timer, 100 times a second
 int  audio_period (unsigned int *frames);  // for the driver: the next period; 0: stop now
 void audio_pwm_irq (void);
+void audio_driver_gone (const struct audio_driver *d);   // the hardware of d was taken away (a USB headset)
 const struct audio_driver *pwm_probe (void);   // 0: this machine has no PWM audio
+const struct audio_driver *usbaudio_probe (void);   // 0: no USB audio device is plugged in now
+void usbaudio_set_rate (int rate);         // usbaudio.c: the rate for the next sound
 extern void pipe_wake (void);              // pipes.c: the writers that sleep look again
 #endif
 @
@@ -103,7 +118,8 @@ four periods, or, for a short sound, when nothing has been written for a few tim
 #include "audioring.h"
 
 static struct audio_ring ring;
-static const struct audio_driver *drv;
+static const struct audio_driver *board;   // the output of the machine itself (PWM or null)
+static const struct audio_driver *drv;     // the output of the sound that plays now (or played last)
 static struct audio_stat st = { 48000, 0, 0, 0, 0 };
 static int quiet_periods;                  // periods in a row without any frame
 static int ticks_since_write, ticks_since_period;
@@ -114,16 +130,20 @@ static int ncarry;
 <<the null driver>>
 
 void audio_open (void) {
-  if (!drv) {                              // the first open looks for the hardware
-    drv = pwm_probe ();
-    st.pwm = drv != 0;
-    if (!drv) drv = &null_driver;
+  if (!board) {                            // the first open looks for the hardware of the board
+    board = pwm_probe ();
+    if (!board) board = &null_driver;
+    drv = board;  st.output = drv->kind;
     printf ("audio: driver %s\n", drv->name);
   }
   broken = 0;  ncarry = 0;
 }
 
 static void start (void) {
+  const struct audio_driver *want = usbaudio_probe ();
+  if (!want) want = board;
+  if (want != drv) { drv = want;  printf ("audio: driver %s\n", drv->name); }
+  st.output = drv->kind;
   quiet_periods = 0;  ticks_since_period = 0;
   st.running = 1;
   printf ("audio: start, %u Hz, %u frames waiting\n", st.rate, ring_count (&ring));
@@ -181,7 +201,16 @@ void audio_tick (void) {
 }
 
 int audio_idle (void) { return !st.running && ring_count (&ring) == 0; }
-void audio_set_rate (int rate) { st.rate = rate; }
+void audio_set_rate (int rate) { st.rate = rate;  usbaudio_set_rate (rate); }
+int audio_get_rate (void) { return st.rate; }
+
+void audio_driver_gone (const struct audio_driver *d) {       // from the USB thread: the device of the sound is no more
+  if (d != drv) return;
+  if (st.running) { d->stop ();  st.running = 0; }
+  drv = board;  st.output = drv->kind;
+  printf ("audio: %s was taken out, now %s\n", d->name, drv->name);
+  if (ring_count (&ring) > 0) start ();                       // what is left of the sound plays on the board
+}
 void audio_stat_get (struct audio_stat *s) { *s = st; }
 @
 
@@ -194,7 +223,7 @@ static int null_due;                       // frames that "have been played" and
 static int  null_start (int rate) { null_due = 0;  return 0; }
 static void null_stop (void) { }
 static void null_dump (void) { }
-static const struct audio_driver null_driver = { "null (no PWM here: the samples are thrown away)", null_start, null_stop, null_dump };
+static const struct audio_driver null_driver = { "null (no PWM here: the samples are thrown away)", OUTPUT_NULL, null_start, null_stop, null_dump };
 
 static void null_tick (void) {
   static unsigned int scratch[AUDIO_PERIOD];
@@ -384,7 +413,7 @@ flag of the kernel tests with which the exception handler skips the faulting ins
 does not keep what is written to it, means: no PWM.
 
 <<pwmaudio.c>>=
-static const struct audio_driver pwm_driver = { "PWM1 on the 3.5 mm jack", pwm_start, pwm_stop, pwm_dump };
+static const struct audio_driver pwm_driver = { "PWM1 on the 3.5 mm jack", OUTPUT_PWM, pwm_start, pwm_stop, pwm_dump };
 extern volatile int expect_fault, faults;   // irq.c
 
 const struct audio_driver *pwm_probe (void) {
@@ -420,7 +449,7 @@ const struct audio_driver *pwm_probe (void) {
 #define AUDIO_SETRATE 0x4101
 #define AUDIO_DRAIN   0x4102
 #define AUDIO_GETSTAT 0x4103
-struct audio_stat { unsigned rate, played, underruns, running, pwm; };
+struct audio_stat { unsigned rate, played, underruns, running, output; };
 
 static int audio;
 
@@ -521,7 +550,8 @@ int main (int argc, char **argv) {
   ioctl (audio, AUDIO_DRAIN, 0);
   struct audio_stat st;
   if (ioctl (audio, AUDIO_GETSTAT, &st) == 0)
-    printf ("play: done, %u Hz, %u frames since boot, %u underruns, %s\n", st.rate, st.played, st.underruns, st.pwm ? "PWM" : "null driver");
+    printf ("play: done, %u Hz, %u frames since boot, %u underruns, %s\n", st.rate, st.played, st.underruns,
+            st.output == 2 ? "USB" : st.output == 1 ? "PWM" : "null driver");
   close (audio);
   return 0;
 }

@@ -66,7 +66,18 @@ eject usb0                     # always, before it is pulled out
 ```
 A CPU test that writes the load of the cores into a CSV file: copy `arm64/examples/cpu_test.py` onto the stick, then `cd /Volumes/LABEL` and `/musl/python cpu_test.py`.
 
+## 6. USB headset or speaker
+A USB headset, USB speaker or sound adapter (the common "USB audio class 1" devices; nothing to install) becomes the output of `/dev/audio` as soon as it is plugged in, and
+the 3.5 mm jack is used again when it is pulled out. Sounds must be 16 bit stereo, 44100 or 48000 Hz; the device can have any other rate in addition.
+```
+cat /dev/kmsg | grep -i 'usb\|audio'   # "sound output (...)" when it was found; "audio: driver USB audio device" when a sound starts
+/musl/play                             # a tone on the left, one on the right, one on both
+/musl/play -w /tmp/chord.wav           # four notes (44100 Hz); play FILE.wav plays a WAV file
+```
+There is no volume control (use the one of the device) and no recording (microphones are ignored). If a device is found but silent, `cat /dev/kmsg` after a sound says `audio: usb: N packets sent, U underruns, L lost`.
+
 ## If something does not work
 - **No sign of life, no network:** is the firmware in the boot partition (`start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb`, `overlays/disable-bt.dtbo`, `config.txt`, `cmdline.txt`, `kernel8.img`)? Look at the green LED and at the serial console.
 - **The stick does not appear:** `cat /dev/kmsg | grep -i usb` and `grep -i pci`: they say what the controller saw. A hub (a keyboard hub, a docking station) behind a stick is not supported if it is a SuperSpeed hub.
+- **A USB headset makes no sound or crackles:** see the lines `usb: ... sound output` and `audio: usb: ...` in `cat /dev/kmsg`; `debug=usb` on the kernel command line adds the setting, endpoint and rate that were chosen. Please report them with the vendor and product number.
 - **A reboot after a shutdown that hung** (`BKL: CPU 2 waits for the lock` at `poweroff`) can leave pid files of the services behind: `rm /var/run/*.pid` and `service -a start`.

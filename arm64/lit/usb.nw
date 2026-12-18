@@ -20,7 +20,10 @@ The driver polls: the timer calls [[usb_tick]] a hundred times a second, which r
 
 Work that takes long (setting up a device that was plugged in, looking at the ports) is done by a kernel thread, ``usbd'' ({\it section \ref{src:usbd.c}}).
 
-Not done: interrupts, isochronous transfers (audio), SuperSpeed hubs.
+A USB headset or speaker (\emph{audio class}) is the fourth kind of device: \emph{isochronous} transfers (a packet every millisecond, no repeats) carry the samples
+({\it sections \ref{src:xhci.c} and \ref{src:usbaudio.c}}).
+
+Not done: interrupts, SuperSpeed hubs, recording.
 
 @
 \section{PCI Express, the generic host (see \texttt{pci.c})}
@@ -248,6 +251,17 @@ int  usb_present (void);               // is there a controller?
 void usb_hotplug (void);               // from the thread usbd: devices that came, devices that went
 void usb_update_leds (void);           // from the thread usbd: the LEDs of the keyboards
 int  usb_keyboard_leds (void);         // usbhid.c: bit 0 Num Lock, bit 1 Caps Lock (the bits of the output report)
+int  usb_audio_present (void);         // a USB playback device is plugged in and set up
+int  usb_audio_rate (void);            // the rate it runs at (44100 or 48000), 0: none
+int  usb_audio_set_rate (int rate);    // from a process: the rate for the next sound; returns the rate that the device runs at (the nearest it has)
+int  usb_audio_queued (void);          // packets (milliseconds of sound) that wait to be sent
+int  usb_audio_send (const void *frames, int bytes);       // queue a packet of 16 bit stereo frames; 0: done
+void usb_audio_kick (void);            // tell the controller about new packets
+void usb_audio_dump (void);
+void usb_audio_report (void);          // one line: packets sent, underruns, lost packets
+void usbaudio_tick (void);             // usbaudio.c, from usb_tick: keep the packets coming
+void usbaudio_gone (void);             // usbaudio.c: the device was taken out
+int  usbaudio_wanted_rate (void);      // usbaudio.c: the rate that programs asked for last
 void usbd_start (void);                // usbd.c: start the thread
 void usbd_tick (void);                 // every timer tick: wakes the thread now and then
 unsigned usb_disk_changes (void);      // counts the sticks that came and went
@@ -290,6 +304,8 @@ There are three kinds: the \emph{command ring} (we produce commands, the control
 
 <<xhci.c: devices>>
 
+<<xhci.c: audio>>
+
 <<xhci.c: hubs>>
 
 <<xhci.c: init and poll>>
@@ -312,6 +328,7 @@ struct trb { u64 param; u32 status; u32 control; };            // 16 bytes
 #define TRB_SETUP   2
 #define TRB_DATA    3
 #define TRB_STATUS  4
+#define TRB_ISOCH   5
 #define TRB_LINK    6
 #define TRB_ENABLE_SLOT   9
 #define TRB_ADDRESS_DEV   11
@@ -425,7 +442,7 @@ A command is a TRB in the command ring; when it is done the controller writes a 
 transfer event to [[transfer_event]] and returns the completion event that [[cmd]] is waiting for. Having read events, we tell the controller where we are: the \emph{event ring dequeue pointer}.
 
 <<xhci.c: commands>>=
-static void transfer_event (int slot, int dci, int code, u32 residual);       // below
+static void transfer_event (int slot, int dci, int code, u32 residual, u64 trb);       // below
 
 static struct trb last_cmd_event;                              // the last command completion event
 static int cmd_event_seen;
@@ -441,7 +458,7 @@ static void ev_poll (void) {                                   // handles every 
     if ((e->control & 1) != ev_cycle) break;                   // not written yet
     int type = TRB_TYPE (e->control);
     if (type == TRB_EV_COMMAND) { last_cmd_event = *e;  cmd_event_seen = 1; }
-    else if (type == TRB_EV_TRANSFER) transfer_event ((e->control >> 24) & 255, (e->control >> 16) & 31, (e->status >> 24) & 255, e->status & 0xffffff);
+    else if (type == TRB_EV_TRANSFER) transfer_event ((e->control >> 24) & 255, (e->control >> 16) & 31, (e->status >> 24) & 255, e->status & 0xffffff, e->param);
     if (++ev_deq == 256) { ev_deq = 0; ev_cycle ^= 1; }
     any = 1;
   }
@@ -503,6 +520,7 @@ struct slot {
   struct ring ep0;
   struct hid_ep hid[2];
   struct msc msc;
+  int audio;                                                   // this device plays sound (see "Isochronous transfers: sound")
   volatile int bulk_done[2];  volatile int bulk_code[2];  volatile u32 bulk_resid[2];       // [0]: the in endpoint, [1]: the out endpoint
   volatile int ep0_done, ep0_code;                             // set by the event handler when a control transfer has ended
 };
@@ -514,13 +532,40 @@ static struct trb ep0_trbs[MAXDEV][EP_RING]      __attribute__ ((aligned (256)))
 static struct trb hid_trbs[MAXDEV][2][EP_RING]   __attribute__ ((aligned (256)));
 static struct trb msc_trbs[MAXDEV][2][64]        __attribute__ ((aligned (1024)));
 static u8  hid_buf[MAXDEV][2][64]                __attribute__ ((aligned (64)));
-static u8  xfer_buf[512]                         __attribute__ ((aligned (64)));  // descriptors and the like
+static u8  xfer_buf[1024]                        __attribute__ ((aligned (64)));  // descriptors and the like (a headset has a long one)
 
-static void transfer_event (int slot, int dci, int code, u32 residual) {
+#define AU_TRBS   64                                           // the ring of the audio endpoint: 63 packets and the link
+#define AU_PACKET 256                                          // bytes of a packet that we can send (48 frames of 4 bytes are 192)
+
+struct uac {                                                   // the playback endpoint of a USB audio device: one device at a time
+  int ready, slot;                                             // set up and working; the index in slots[]
+  int iface, alt, ep, dci, mps, binterval;                     // interface and alternate setting that play, the endpoint (address, context index, packet size, bInterval)
+  int rates, freq_ctl;                                         // RATE_44100 | RATE_48000 that the setting offers; may the rate be set (sampling frequency control)?
+  int rate;                                                    // the rate that the device runs at now
+  struct ring ring;
+  volatile int done;                                           // index of the packet that is sent next: all before it are gone
+  u32 packets, underruns, errors;                              // counted for the log: sent, rings that were empty, packets that failed
+};
+#define RATE_44100 1
+#define RATE_48000 2
+
+static struct uac au;
+static struct trb au_trbs[AU_TRBS]               __attribute__ ((aligned (1024)));
+static u8  au_buf[AU_TRBS][AU_PACKET]            __attribute__ ((aligned (64)));
+
+static void audio_event (int code, u64 trb) {                  // a packet was sent (or lost), or the ring was empty when the controller wanted a packet
+  if (code == 14 || code == 15) { au.underruns++;  return; }   // ring underrun, ring overrun: no packet of ours is meant
+  if (code != 1 && code != 13) au.errors++;                    // (a packet that was too late is lost, but it is done with)
+  u64 first = PA (au_trbs);
+  if (trb >= first && trb < first + (AU_TRBS - 1) * sizeof (struct trb)) au.done = ((trb - first) / sizeof (struct trb) + 1) % (AU_TRBS - 1);
+}
+
+static void transfer_event (int slot, int dci, int code, u32 residual, u64 trb) {
   struct slot *s = 0;
   for (int i = 0; i < MAXDEV; i++) if (slots[i].used && slots[i].id == slot) s = &slots[i];
   if (!s) return;
   if (dci == 1) { s->ep0_code = code;  s->ep0_done = 1;  return; }
+  if (s->audio && dci == au.dci) { audio_event (code, trb);  return; }
   if (s->msc.used && (dci == s->msc.in_dci || dci == s->msc.out_dci)) {         // a bulk transfer of the USB stick has ended
     int k = dci == s->msc.in_dci ? 0 : 1;
     s->bulk_code[k] = code;  s->bulk_resid[k] = residual;  s->bulk_done[k] = 1;
@@ -565,6 +610,9 @@ static int control (struct slot *s, int type, int req, int value, int index, int
 @
 
 <<xhci.c: devices>>=
+static int uac_parse (struct slot *s, int total);              // see "Isochronous transfers: sound"
+static int uac_start (struct slot *s, int vendor, int product);
+
 static u32 *ctx_at (u8 *ctx, int i) { return (u32 *) (ctx + i * ctx_size); }              // context i of an input context (0: control, 1: slot, 2: endpoint 0, ...)
 
 static int mps_of_speed (int speed) { return speed == 4 ? 512 : speed == 3 ? 64 : 8; }     // the first guess for endpoint 0 (full speed: read it from the device)
@@ -609,6 +657,11 @@ static int interval_of (int speed, int binterval) {            // xHCI wants an 
   return e;
 }
 
+static int iso_interval (int speed, int binterval) {           // xHCI wants an exponent of 125 microsecond units
+  if (binterval < 1) binterval = 1;
+  return speed >= 3 ? binterval - 1 : binterval + 2;           // high speed: 2^(bInterval-1) microframes; full speed: 2^(bInterval-1) milliseconds = 8 times as many
+}
+
 static int configure_endpoints (struct slot *s) {
   int n = s - slots, maxdci = 1;
   u8 *in = in_ctx[n];
@@ -640,6 +693,16 @@ static int configure_endpoints (struct slot *s) {
       ep[2] = (u32) deq;  ep[3] = (u32) (deq >> 32);
       ep[4] = mps;
     }
+  }
+  if (s->audio) {                                              // the isochronous out endpoint (type 1) of the sound
+    add |= 1u << au.dci;
+    if (au.dci > maxdci) maxdci = au.dci;
+    u32 *ep = ctx_at (in, 1 + au.dci);
+    ep[0] = iso_interval (s->speed, au.binterval) << 16;
+    ep[1] = (1 << 3) | (au.mps << 16);                          // error count 0 (a lost packet is not sent again), type isochronous out, max packet size
+    u64 deq = PA (au.ring.trb) | 1;
+    ep[2] = (u32) deq;  ep[3] = (u32) (deq >> 32);
+    ep[4] = au.mps | (au.mps << 16);                            // average TRB length, max ESIT payload (what the endpoint moves in one interval)
   }
   ctx_at (in, 0)[1] = add;
   fill_slot (s, ctx_at (in, 1), maxdci);
@@ -828,6 +891,7 @@ static void scan_hub (struct slot *h);
 static int hub_attach (struct slot *s, int config, int proto);
 
 static void disable_slot (struct slot *s) {                    // the slot goes back to the controller (it has only a few)
+  if (s->audio) { s->audio = 0;  au.ready = 0;  usbaudio_gone (); }
   s->hid[0].used = s->hid[1].used = 0;  s->msc.used = 0;
   cmd (0, 0, (10 << 10) | (s->id << 24), 0);                   // Disable Slot
   dcbaa[s->id] = 0;  cache_clean (&dcbaa[s->id], 8);
@@ -850,7 +914,7 @@ static void enumerate (int rootport, struct slot *hub, int hubport, int speed) {
     if (hub->speed == 3) { s->tt_slot = hub->id;  s->tt_port = hubport; }       // the high speed hub, at the port where the device is
     else { s->tt_slot = hub->tt_slot;  s->tt_port = hub->tt_port; }             // a full speed hub: the translator is further up (the same as for the hub itself, or none on a root port)
   }
-  s->hid[0].used = s->hid[1].used = 0;  s->msc.used = 0;
+  s->hid[0].used = s->hid[1].used = 0;  s->msc.used = 0;  s->audio = 0;
   ring_init (&s->ep0, ep0_trbs[sl], EP_RING);
   int r = address_device (s);
   if (r != 1) { printf ("usb: %s: the device did not get an address (completion code %d)\n", wh (s), r); disable_slot (s); return; }
@@ -881,7 +945,8 @@ static void enumerate (int rootport, struct slot *hub, int hubport, int speed) {
     }
   }
   if (got_in && got_out) { m->used = 1;  m->iface = msc_if;  ring_init (&m->in, msc_trbs[sl][0], 64);  ring_init (&m->out, msc_trbs[sl][1], 64);  m->tag = 0; }
-  if (nhid == 0 && !m->used) { printf ("usb: %s: device %04x:%04x is not a keyboard, a mouse or a stick (not supported)\n", wh (s), vendor, product); disable_slot (s); return; }
+  if (nhid == 0 && !m->used && !au.ready && uac_parse (s, total)) { s->audio = 1;  au.slot = s - slots;  ring_init (&au.ring, au_trbs, AU_TRBS);  au.done = 0;  au.packets = au.underruns = au.errors = 0;  au.rate = 0; }
+  if (nhid == 0 && !m->used && !s->audio) { printf ("usb: %s: device %04x:%04x is not a keyboard, a mouse, a stick or a sound device (not supported)\n", wh (s), vendor, product); disable_slot (s); return; }
   if (control (s, 0, 9, config, 0, 0, 0) != 1) { printf ("usb: %s: SET_CONFIGURATION failed\n", wh (s)); disable_slot (s); return; }
   for (int i = 0; i < nhid; i++) {
     control (s, 0x21, 0x0b, 0, s->hid[i].iface, 0, 0);         // SET_PROTOCOL: the boot protocol (a device in it already may stall: no matter)
@@ -889,6 +954,7 @@ static void enumerate (int rootport, struct slot *hub, int hubport, int speed) {
   }
   if (configure_endpoints (s) != 1) { printf ("usb: %s: Configure Endpoint failed\n", wh (s)); disable_slot (s); return; }
   if (m->used) msc_attach (s);
+  if (s->audio && uac_start (s, vendor, product) != 0) { disable_slot (s);  return; }
   for (int i = 0; i < nhid; i++) {
     struct hid_ep *h = &s->hid[i];
     ring_put (&h->ring, PA (h->buf), h->mps, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));    // the first report is asked for
@@ -899,6 +965,146 @@ static void enumerate (int rootport, struct slot *hub, int hubport, int speed) {
 }
 @
 
+
+\subsection{Isochronous transfers: sound}
+\label{src:xhci.c-audio}
+A USB headset or speaker follows the \emph{audio class} (version 1). Its configuration descriptor has an \emph{audio control} interface (volume, mute: not used here) and one or more
+\emph{audio streaming} interfaces (class 1, subclass 2) for the samples. A streaming interface has \emph{alternate settings}: setting 0 has no endpoint and uses no bandwidth, so an idle device costs
+the bus nothing; settings 1, 2, \dots{} each have an isochronous OUT endpoint and describe a format. After the standard descriptor of the interface come the class descriptors:
+the \emph{format type I} descriptor (number of channels, bytes per sample, bits, and the list of the sampling frequencies, 3 bytes each) and, after the endpoint, a descriptor that says whether
+the endpoint has a \emph{sampling frequency control}. The driver wants 16 bit stereo at 44100 or 48000~Hz, the format of [[/dev/audio]], and takes the first setting that offers 48000 (else 44100)
+with a packet size that is big enough. Settings for other formats (mono, 24 bit, 96\,kHz) are skipped. Audio class version 2 has other descriptors (protocol 0x20 of the interface) and is not supported.
+
+An \emph{isochronous} endpoint is for data that is useless when late: the controller sends the packet in its time slot and does not repeat it. For a full speed device that slot is every
+millisecond, so a packet holds the 48 frames (192 bytes) of 1\,ms of sound at 48000~Hz, at 44100~Hz 44 or 45. Each packet is one TD with a single \emph{Isoch TRB}. Compared with a bulk transfer the TRB has
+more: ``start isoch ASAP'' lets the controller choose the first frame itself (we do not know its frame number), and ``interrupt on completion'' tells us how far the controller has got.
+The endpoint context says type 1 (isochronous out), the packet size and the \emph{interval}: the exponent of the time between two packets in units of 125\,\textmu s, which for a full speed device is
+$\mathit{bInterval}+2$ (bInterval is itself an exponent of milliseconds).
+
+There is no handshake. If the ring is empty at the time of a slot, the controller reports a \emph{ring underrun} and the endpoint goes on as soon as there is a packet again, with a gap in the sound. So the
+driver must always be a few packets ahead (section~\ref{src:usbaudio.c}). The ring has 63 packets; [[au.done]] is the index of the next one that the controller has not finished, taken from the address of the TRB in the completion event
+(a TD that is lost and one that is sent both complete; underruns have no TD, they are only counted). The packets in the ring are [[usb_audio_queued]].
+
+The order of the commands is this (bandwidth is reserved when the endpoint is configured, so that comes before the device is told to use it): [[SET_CONFIGURATION]], \emph{Configure Endpoint} with the isochronous
+endpoint, [[SET_INTERFACE]] with the alternate setting, then the sampling frequency with [[SET_CUR]] to the endpoint (class request, three bytes). If a device does not take the frequency, the driver goes on at
+the rate the device has by default.
+
+<<xhci.c: audio>>=
+static int uac_rates (const u8 *d, int len) {                  // the rates of a format type I descriptor that we can play: RATE_44100 | RATE_48000
+  int n = d[7], mask = 0;
+  if (n == 0) {                                                // a continuous range: lower and upper limit
+    if (len < 14) return 0;
+    int lo = d[8] | d[9] << 8 | d[10] << 16, hi = d[11] | d[12] << 8 | d[13] << 16;
+    if (lo <= 44100 && hi >= 44100) mask |= RATE_44100;
+    if (lo <= 48000 && hi >= 48000) mask |= RATE_48000;
+    return mask;
+  }
+  for (int i = 0; i < n && 8 + 3 * i + 3 <= len; i++) {        // a list
+    int f = d[8 + 3 * i] | d[9 + 3 * i] << 8 | d[10 + 3 * i] << 16;
+    if (f == 44100) mask |= RATE_44100;
+    if (f == 48000) mask |= RATE_48000;
+  }
+  return mask;
+}
+
+static int uac_parse (struct slot *s, int total) {             // is there a setting that plays 16 bit stereo? Then it is in au (not yet ready)
+  int iface = -1, alt = 0, streaming = 0, format_ok = 0, rates = 0, best = 0, last_was_best = 0;
+  for (int p = 0; p + 2 <= total && xfer_buf[p] >= 2 && p + xfer_buf[p] <= total; p += xfer_buf[p]) {
+    u8 *d = xfer_buf + p;
+    int len = d[0];
+    if (d[1] == 4 && len >= 9) {                               // an interface: audio (1), streaming (2), version 1 (protocol 0)
+      iface = d[2];  alt = d[3];  streaming = d[5] == 1 && d[6] == 2 && d[7] == 0;
+      format_ok = 0;  rates = 0;  last_was_best = 0;
+    } else if (d[1] == 0x24 && streaming && len >= 8 && d[2] == 2 && d[3] == 1) {         // the class descriptor "format type I": channels, bytes and bits per sample, rates
+      format_ok = d[4] == 2 && d[5] == 2 && d[6] == 16;
+      rates = format_ok ? uac_rates (d, len) : 0;
+    } else if (d[1] == 5 && streaming && format_ok && alt > 0 && len >= 7 && (d[3] & 3) == 1 && !(d[2] & 0x80)) {   // an isochronous out endpoint
+      int mps = d[4] | d[5] << 8, score;
+      last_was_best = 0;
+      if (mps & 0x1800) continue;                              // (more than one packet per microframe: high speed only, not used)
+      mps &= 0x7ff;
+      int usable = rates;
+      if (mps < 192) usable &= ~RATE_48000;                    // a packet must hold the frames of one millisecond
+      if (mps < 180) usable &= ~RATE_44100;
+      score = (usable & RATE_48000) ? 2 : usable ? 1 : 0;
+      if (score <= best) continue;
+      best = score;  last_was_best = 1;
+      au.iface = iface;  au.alt = alt;  au.ep = d[2];  au.dci = (d[2] & 15) * 2;  au.mps = mps;  au.binterval = d[6];
+      au.rates = usable;  au.freq_ctl = 0;
+    } else if (d[1] == 0x25 && last_was_best && len >= 4 && d[2] == 1) au.freq_ctl = d[3] & 1;   // the class descriptor of the endpoint: bit 0, sampling frequency control
+  }
+  return best > 0;
+}
+
+static int uac_pick (int want) {                               // the rate that the device runs at when a program wants this one: the same, or else what it has
+  if (want == 44100 && (au.rates & RATE_44100)) return 44100;
+  return (au.rates & RATE_48000) ? 48000 : 44100;
+}
+
+static int uac_set_rate (struct slot *s, int want) {           // with the USB lock held; returns the rate of the device afterwards
+  int rate = uac_pick (want);
+  if (au.freq_ctl && rate != au.rate) {
+    xfer_buf[0] = rate;  xfer_buf[1] = rate >> 8;  xfer_buf[2] = rate >> 16;
+    int code = control (s, 0x22, 1, 0x0100, au.ep, 3, 0);       // SET_CUR, control 1 (sampling frequency) of the endpoint
+    DBG ("usb: %s: sampling frequency %d Hz (completion code %d)\n", wh (s), rate, code);
+    if (code != 1) printf ("usb: %s: the device does not take the rate %d\n", wh (s), rate);
+  }
+  au.rate = rate;
+  return rate;
+}
+
+static int uac_start (struct slot *s, int vendor, int product) {       // the device is configured: switch the setting on, set the rate, announce it
+  if (control (s, 0x01, 11, au.alt, au.iface, 0, 0) != 1) { printf ("usb: %s: SET_INTERFACE failed\n", wh (s));  return -1; }
+  DBG ("usb: %s: setting %d of interface %d, endpoint 0x%x, packets of up to %d bytes, bInterval %d, rates %d, rate control %d\n",
+       wh (s), au.alt, au.iface, au.ep, au.mps, au.binterval, au.rates, au.freq_ctl);
+  uac_set_rate (s, usbaudio_wanted_rate ());
+  au.ready = 1;
+  printf ("usb: %s: sound output (%04x:%04x, %s speed, %d Hz%s)\n", wh (s), vendor, product,
+          s->speed == 4 ? "super" : s->speed == 3 ? "high" : s->speed == 2 ? "low" : "full", au.rate, (au.rates == (RATE_44100 | RATE_48000)) ? ", 44100 and 48000 possible" : "");
+  return 0;
+}
+@
+
+Programs and the audio driver see only the functions below. A packet is copied into the buffer that belongs to its TRB, the buffer is written out of the cache, and the TRB follows;
+the doorbell of the endpoint is rung once for all the packets that were queued ([[usb_audio_kick]]).
+
+<<xhci.c: audio>>=
+int usb_audio_present (void) { return au.ready; }
+int usb_audio_rate (void) { return au.ready ? au.rate : 0; }
+
+int usb_audio_set_rate (int want) {                            // from a process, while nothing plays
+  if (!au.ready) return 0;
+  usb_lock ();
+  int rate = au.ready ? uac_set_rate (&slots[au.slot], want) : 0;      // (asked again with the lock held: the device may just have gone)
+  usb_unlock ();
+  return rate;
+}
+
+int usb_audio_queued (void) { return (au.ring.enq - au.done + AU_TRBS - 1) % (AU_TRBS - 1); }
+
+int usb_audio_send (const void *frames, int bytes) {
+  if (!au.ready || bytes > AU_PACKET || bytes > au.mps || usb_audio_queued () >= AU_TRBS - 3) return -1;
+  int i = au.ring.enq;
+  const u8 *src = frames;
+  for (int k = 0; k < bytes; k++) au_buf[i][k] = src[k];
+  cache_clean (au_buf[i], bytes);
+  ring_put (&au.ring, PA (au_buf[i]), bytes, (TRB_ISOCH << 10) | (1 << 5) | (1u << 31));     // interrupt on completion, start as soon as possible
+  au.packets++;
+  return 0;
+}
+
+void usb_audio_kick (void) { if (au.ready) wr32 (db, 4 * slots[au.slot].id, au.dci); }
+
+void usb_audio_report (void) {                                 // at the end of a sound: if the controller found the ring empty, the sound had gaps
+  printf ("audio: usb: %u packets sent, %u underruns, %u lost\n", au.packets, au.underruns, au.errors);
+}
+
+void usb_audio_dump (void) {
+  printf ("audio: usb: ready %d, rate %d, setting %d of interface %d, endpoint 0x%x (packet %d bytes, bInterval %d), %d packets queued\n",
+          au.ready, au.rate, au.alt, au.iface, au.ep, au.mps, au.binterval, usb_audio_queued ());
+  usb_audio_report ();
+}
+@
 
 \subsection{Hubs}
 The four sockets of the Raspberry Pi 4B are not connected to the controller one by one: the USB 2 side of all of them goes through a \emph{hub} on the board (VIA Labs 2109:3431), which sits on a port of the controller. Only the extra pairs of wires for SuperSpeed of the blue sockets
@@ -1176,6 +1382,7 @@ void usb_rescan (void) {                                       // from a process
 void usb_tick (void) {                                         // from the timer, 100 times a second
   if (!controller_up) return;
   ev_poll ();
+  usbaudio_tick ();                                            // (usbaudio.c: queue the next packets of a sound)
   usb_keys_tick ();
   usbd_tick ();                                                // (usbd.c: no long work here, the thread does it)
 }
@@ -1372,6 +1579,87 @@ void usb_mouse_report (const u8 *r, int n) {
   mouse_buttons = r[0] & 7;
   if (n >= 4 && (signed char) r[3]) { input_put (INPUT_WHEEL, 0, (signed char) r[3], 0);  if (usb_debug) printf ("mouse: wheel %d\n", (signed char) r[3]); }
 }
+@
+
+\section{Sound from a USB device (see \texttt{usbaudio.c})}
+\label{src:usbaudio.c}
+
+This is the audio driver of {\it chapter \ref{ch:sound}} for a USB headset or speaker. Like the PWM driver it has [[start]], [[stop]] and [[dump]], and it asks [[audio_period]] for frames. The difference is
+what happens to them: the PWM driver gives a buffer of a period to the DMA engine; here the frames are cut into \emph{packets of one millisecond} for the isochronous endpoint ({\it section \ref{src:xhci.c-audio}}).
+
+Nothing interrupts: the timer calls [[usbaudio_tick]] a hundred times a second (from [[usb_tick]], right after the event ring was read), and the function tops up the ring until \textbf{48 packets} are waiting.
+That is 48\,ms, enough to bridge the 10\,ms between two ticks and a pause of the USB thread, and not so much that stopping a sound takes long. The first packets are queued by [[start]] itself.
+
+A period of 1024 frames is not a whole number of packets, and the device may run at a rate that the program did not ask for (qemu's device has 48000 only, a program may play 44100). So frames are taken one by one:
+[[next_frame]] returns the next frame of the current period and fetches a new period when the old one is used up. If the device rate is higher, a frame is sent more than once; this is \emph{nearest neighbour} resampling,
+the simplest there is, and it is audible as a roughness at high notes. The fraction [[step]] counts it without division: every output frame adds the program's rate, and whenever the sum reaches the device's rate, the next input frame is due.
+A device that has the rate of the program (most headsets have both) is used at that rate, and [[step]] then moves on with every frame.
+
+A packet has [[rate / 1000]] frames; at 44100~Hz that is 44.1, so a fraction [[acc]] carries what is left over to the next packet (nine packets of 44 frames, then one of 45 are 441 frames in 10\,ms).
+
+When [[audio_period]] says that the sound is over (it stops the driver, [[stop]] here), the packets that are queued still play: that is the end of the sound. [[usbaudio_gone]] is called by [[xhci.c]] when the device
+is taken out; [[audio_driver_gone]] moves the sound that is playing to the board's output.
+
+<<usbaudio.c>>=
+#include "ulix.h"
+#include "usb.h"
+#include "audio.h"
+
+#define AHEAD 48                                               // packets (milliseconds) that are kept ready
+
+static unsigned int period[AUDIO_PERIOD];                      // the frames that audio.c gave us last
+static int pos = AUDIO_PERIOD;                                 // the next one of them; AUDIO_PERIOD: ask for a new period
+static int srcrate, devrate;                                   // the rate of the program, the rate of the device
+static unsigned step, acc;                                     // fractions: input frames per output frame, frames per millisecond
+static volatile int active, filling;                           // a sound is playing; somebody is queueing packets just now
+
+static int next_frame (unsigned int *f) {                      // 0: the sound is over
+  if (pos >= AUDIO_PERIOD) {
+    if (!audio_period (period)) return 0;
+    pos = 0;
+  }
+  *f = period[pos];
+  step += srcrate;
+  while (step >= (unsigned) devrate) { step -= devrate;  pos++; }       // (the next input frame is due)
+  return 1;
+}
+
+static int packet (void) {                                     // queue one millisecond of sound; 0: nothing more
+  unsigned int frames[64];
+  acc += devrate;
+  int n = acc / 1000, k = 0;
+  acc %= 1000;
+  while (k < n && next_frame (&frames[k])) k++;
+  if (k == 0) return 0;
+  usb_audio_send (frames, 4 * k);                              // (a short packet at the very end is all right)
+  return 1;
+}
+
+void usbaudio_tick (void) {                                    // from usb_tick, 100 times a second
+  if (!active || __sync_lock_test_and_set (&filling, 1)) return;
+  int sent = 0;
+  while (active && usb_audio_queued () < AHEAD && packet ()) sent++;
+  if (sent) usb_audio_kick ();
+  __sync_lock_release (&filling);
+}
+
+static int usb_start (int rate) {
+  if (!usb_audio_present ()) return -1;
+  srcrate = rate;  devrate = usb_audio_rate ();
+  step = acc = 0;  pos = AUDIO_PERIOD;
+  active = 1;
+  usbaudio_tick ();
+  return 0;
+}
+
+static void usb_stop (void) { active = 0;  usb_audio_report (); }       // (the packets in the ring play on)
+
+static const struct audio_driver usb_driver = { "USB audio device", OUTPUT_USB, usb_start, usb_stop, usb_audio_dump };
+
+const struct audio_driver *usbaudio_probe (void) { return usb_audio_present () ? &usb_driver : 0; }
+void usbaudio_set_rate (int rate) { if (usb_audio_present ()) usb_audio_set_rate (rate); }
+int  usbaudio_wanted_rate (void) { return audio_get_rate (); }
+void usbaudio_gone (void) { active = 0;  audio_driver_gone (&usb_driver); }
 @
 
 \section{The thread that watches the ports (see \texttt{usbd.c})}

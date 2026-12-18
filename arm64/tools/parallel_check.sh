@@ -43,6 +43,7 @@ JOBLIST=(
   "socket|sockets for programs: socket, connect, sendto, recvfrom, poll, select, non-blocking, getaddrinfo against servers of the host|socket|virt||128"
   "libc|C library conformance tests: libctest (strings, stdio, printf, math, time, malloc, setjmp, fork/exec/wait, signals), filetest, localetest, threadtest|libc|virt||128"
   "usbhot|USB hot plug: hub, keyboard, mouse and stick plugged and pulled through the monitor|usbhot|virt||128"
+  "usbaudio|sound from a USB device: qemu usb-audio plugged and pulled, the WAV file of qemu holds the frames of /dev/audio|usbaudio|virt||128"
   "input|/dev/input: key and mouse events with read, poll and select|input|virt||128"
   "audio|/dev/audio and the program play (null driver), the ring buffer on the host|audio|virt||128"
   "fbmap|frame buffer mapped into a process on raspi4b, screen dump|fbmap|raspi4b||128"
@@ -99,9 +100,10 @@ if [ "$1" = "--job" ]; then
       QEMU_BOARD=rpi4 HAVE_DISK2=1 HAVE_DISK3=1 QEMU_PORT=$port python3 tools/$script.py $img sd.img > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
       [ $rc -eq 0 ] && grep -q "all passed" <<< "$sum" && st=ok || st=FAILED ;;
-    usbhot|input|audio|fbmap|dtram)
+    usbhot|usbaudio|input|audio|fbmap|dtram)
       case $kind in
         usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        usbaudio) python3 tools/usbaudio_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         input) python3 tools/input_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         audio) { mkdir -p gen && cc -Wall -Werror -I. -o gen/audio_ring_test tools/audio_ring_test.c && gen/audio_ring_test && python3 tools/audio_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
         fbmap) python3 tools/fbmap_test.py kernel8-shell.img sd.img > "$log" 2>&1 ;;
