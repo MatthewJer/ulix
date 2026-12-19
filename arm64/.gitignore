@@ -237,3 +237,8 @@ libc/win.c
 libc/lvwin.h
 libc/lvwin.c
 libc/wintest.c
+libc/deskutil.h
+libc/desktop.c
+libc/panel.c
+libc/startx.c
+etc/startx.conf

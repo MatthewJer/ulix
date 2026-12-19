@@ -13,7 +13,7 @@ SYSROOT = $(abspath $(B)/sysroot)
 # the flags of the kernel's user space: no PIC, no outlined atomics (they need a run-time check of the CPU features)
 CFLAGS = -O1 -g0 -fno-pic -mno-outline-atomics -std=gnu11 -Wall
 
-PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv
+PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv startx
 ARCHIVE ?= 1
 ifeq ($(ARCHIVE),1)
 PROGS += bsdtar bsdunzip
@@ -33,7 +33,7 @@ LVGL = $(abspath ../../third_party/lvgl)
 BOOTSTRAP_ICONS = $(abspath ../../third_party/bootstrap-icons)
 GUI ?= $(if $(wildcard $(LVGL)/lvgl.h),1,0)
 ifeq ($(GUI),1)
-PROGS += lvtest wintest
+PROGS += lvtest wintest desktop panel
 endif
 
 # CPython (third_party/cpython, issue #59): make PYTHON=1 also builds build/python.elf. It is configured out of the tree for
@@ -290,12 +290,12 @@ $(B)/lvtest.elf: $(B)/lvtest.o $(B)/gui/lvport.o $(B)/gui/icons.o $(SYSROOT)/lib
 
 # The clients of the window server that use LVGL (libc/lvwin.c: a window with an LVGL display). Every program of WINCLIENTS is libc/<name>.c and links the
 # window library, the LVGL glue of the window system, the port layer, the icons and LVGL itself. Add the name here (and to PROGS above and MUSL_NAMES in ../Makefile).
-WINCLIENTS = wintest
+WINCLIENTS = wintest desktop panel
 LVWIN_OBJS = $(B)/win.o $(B)/lvwin.o $(B)/gui/lvport.o $(B)/gui/icons.o
 $(B)/lvwin.o: lvwin.c lvwin.h win.h winproto.h gui/lvport.h gui/guievent.h gui/lv_conf.h $(SYSROOT)/lib/libc.a
 	mkdir -p $(B)
 	$(CC) $(GUI_CFLAGS) -Wall -c -o $@ $<
-$(addprefix $(B)/,$(addsuffix .o,$(WINCLIENTS))): $(B)/%.o: %.c lvwin.h win.h winproto.h gui/lvport.h gui/guievent.h gui/icons.h gui/lv_conf.h $(SYSROOT)/lib/libc.a
+$(addprefix $(B)/,$(addsuffix .o,$(WINCLIENTS))): $(B)/%.o: %.c lvwin.h win.h winproto.h gui/lvport.h gui/guievent.h gui/icons.h gui/lv_conf.h deskutil.h ulixwifi.h mixer.h $(SYSROOT)/lib/libc.a
 	mkdir -p $(B)
 	$(CC) $(GUI_CFLAGS) -Wall -c -o $@ $<
 $(addprefix $(B)/,$(addsuffix .elf,$(WINCLIENTS))): $(B)/%.elf: $(B)/%.o $(LVWIN_OBJS) $(SYSROOT)/lib/liblvgl.a musl.ld ../tools/mark_musl.py

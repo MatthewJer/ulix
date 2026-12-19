@@ -1,0 +1,918 @@
+\chapter{The Desktop: startx, desktop and panel}
+\label{ch:desktop}
+
+The window server of chapter \ref{ch:winsrv} draws frames and a cursor and nothing else: an empty screen of one colour. This chapter makes it a desktop in the style of Windows~10 and
+KDE Plasma (section 91 of [[ARM64-PORT.md]], issues \#171 to \#173). There are three programs, and none of them is special: they are clients of the window server like [[wintest]].
+
+\begin{center}
+\begin{tabular}{ll}
+what & where \\ \hline
+[[startx]], the program that brings the session up and watches it & section \ref{sec:desktop:startx} \\
+[[/etc/startx.conf]], what it starts & section \ref{sec:desktop:conf} \\
+[[desktop]], the wallpaper and the icons (a window of kind \emph{desktop}) & section \ref{sec:desktop:desktop} \\
+[[panel]], the bar at the bottom (a window of kind \emph{dock}) with its menus (windows of kind \emph{popup}) & section \ref{sec:desktop:panel} \\
+the common parts: colours, starting a program & section \ref{sec:desktop:util} \\
+the test, [[make desktop-test]] & section \ref{sec:desktop:test} \\
+\end{tabular}
+\end{center}
+
+\section{What the session looks like, and who does what}
+\label{sec:desktop:design}
+
+A person types [[startx]] on the HDMI console (or in any terminal; the console is the only place where a screen shows the result). The text on the screen disappears and the desktop appears: a
+blue wallpaper with icons at the left, and at the bottom a dark panel of 40 pixels. At its left is the \emph{start button}; it opens a menu. In the middle there is one button for every window; the
+focused window's button is lit, a click on a button brings its window up, a click on the button of the focused window minimises it. At the right are the \emph{tray}
+(the Wi-Fi state, the sound, the clock with the date). Windows have the frames that the server draws.
+
+\begin{verbatim}
+  startx  (a normal program in the foreground of your terminal; it waits)
+     |-- winsrv      the window server: the screen, the keyboard, the mouse
+     |-- desktop     window kind DESKTOP: gradient and icons; double click starts a program
+     |-- panel       window kind DOCK: start button, tasks, tray, clock; menus are windows of kind POPUP
+     `-- more        whatever /etc/startx.conf lists
+\end{verbatim}
+
+\textbf{Why separate programs.} If the menu code has a bug and crashes, the screen stays (the server does not know the menu); [[startx]] starts the panel again. The server is a small program
+without a toolkit, and a student can replace the panel with their own. The price is that the three programs talk through the socket for everything, but they have to do that anyway.
+
+\textbf{Why [[startx]] is a program and not a script.} The shell has no job control that we want to rely on: [[startx]] has to wait for \emph{any} child, notice that one has died, and
+start it again. In C that is [[fork]], [[execv]] and [[waitpid (-1, ..., WNOHANG)]] in a loop with a nap of a tenth of a second (a signal handler for [[SIGCHLD]] would be faster, and
+harder to read: it must not interrupt the code that is just starting a child).
+
+\textbf{Log out.} The menu entry \emph{Log out} must end the session. The panel is not the parent of the server, so it cannot wait for it. Of the three ways (a pipe to [[startx]], a message to the server
+that makes it exit, a signal) the signal is the simplest: [[startx]] writes its process number to [[/var/run/startx.pid]], the panel reads the file and sends [[SIGTERM]]. [[startx]] then does what it
+does when the server ends: ends the clients, ends the server, removes the socket and returns. (The \emph{kernel} gives the console back when the server's process ends, chapter \ref{ch:guikernel}.)
+If the file is not there (the panel was started by hand), the panel sends the signal to the server through [[/var/run/winsrv.pid]], which [[startx]] also writes.
+
+\section{Shared parts (\texttt{deskutil.h})}
+\label{sec:desktop:util}
+
+The colours come from KDE's \emph{Breeze Dark} (the panel [[#232629]], the menus [[#31363b]], the blue [[#3daee9]] for what is selected or focused). [[desk_launch]] starts a program: it checks that the
+file can be run (a missing program is not an error of the desktop: the line goes to the log and nothing else happens), forks, closes every descriptor except 0 to 2 (the socket of the
+window server must not leak into the new program) and replaces the child by the program. The panel and the desktop do not wait for it; [[desk_reap]] collects the finished children once a second, so that no
+zombie is left. The programs that the desktop starts are fixed names; the terminal window ([[/musl/winterm]], called as [[winterm -e program]] to run a program in it) and the file manager ([[/musl/files]], called with the folder to show) are written
+by other chapters and may not exist in a build: then the start of one of them says so in the log.
+
+<<libc/deskutil.h>>=
+/* Shared by desktop.c and panel.c (chapter "The Desktop" of lit/desktop.nw): the colours, the list of programs, starting a program. */
+#ifndef DESKUTIL_H
+#define DESKUTIL_H
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "lvwin.h"
+
+/* the look: KDE Breeze Dark, flat */
+#define COL_WALL_TOP   0x1b2845          /* the wallpaper is a gradient from top to bottom */
+#define COL_WALL_BOT   0x3270b0
+#define COL_PANEL      0x232629
+#define COL_MENU       0x31363b
+#define COL_BORDER     0x4d5257
+#define COL_HOVER      0x3b4045
+#define COL_ACCENT     0x3daee9
+#define COL_TEXT       0xeff0f1
+#define COL_DIM        0x7f8c8d
+#define PANEL_H        40
+
+/* the programs the desktop knows by name */
+#define PROG_TERMINAL  "/musl/winterm"
+#define PROG_FILES     "/musl/files"
+#define PROG_WIFISETUP "/musl/wifisetup"
+#define PROG_POWEROFF  "/bin/poweroff"
+#define PROG_REBOOT    "/bin/reboot"
+
+static const char *desk_who = "desk";                   /* the name in front of a line of the log */
+
+static inline void desk_say (const char *fmt, ...) {
+  char line[200];
+  va_list ap;
+  va_start (ap, fmt);
+  vsnprintf (line, sizeof line, fmt, ap);
+  va_end (ap);
+  printf ("%s: %s\n", desk_who, line);
+  fflush (stdout);                                      /* stdout is a file when startx started us: write it now */
+}
+
+static inline int desk_launch (const char *path, const char *arg1, const char *arg2) {
+  if (access (path, X_OK) != 0) { desk_say ("cannot start %s: no such program", path);  return -1; }
+  pid_t pid = fork ();
+  if (pid < 0) { desk_say ("cannot start %s: fork failed", path);  return -1; }
+  if (pid == 0) {
+    for (int fd = 3; fd < 64; fd++) close (fd);         /* the socket to the window server is not for the new program */
+    char *argv[4] = { (char *) path, (char *) arg1, (char *) arg2, 0 };   /* a missing argument ends the list early */
+    execv (path, argv);
+    _exit (127);
+  }
+  desk_say ("started %s (pid %d)", path, (int) pid);
+  return 0;
+}
+
+static inline void desk_reap (void) { while (waitpid (-1, 0, WNOHANG) > 0) ; }
+
+static inline lv_font_t *desk_font (int px, int bold) {
+  lv_font_t *f = lvwin_font (px, bold);
+  return f ? f : (lv_font_t *) lv_font_get_default ();      /* no font file: LVGL's own small font */
+}
+
+static inline lv_obj_t *desk_plain (lv_obj_t *parent) {     /* a rectangle without any style of the theme and without scroll bars */
+  lv_obj_t *o = lv_obj_create (parent);
+  lv_obj_remove_style_all (o);
+  lv_obj_set_scrollable (o, false);
+  return o;
+}
+
+static inline lv_obj_t *desk_icon (lv_obj_t *parent, const char *name, int px, uint32_t rgb) {
+  lv_obj_t *img = lv_image_create (parent);
+  const lv_image_dsc_t *dsc = lvicon (name, px);
+  if (!dsc) dsc = lvicon ("window", px);
+  if (dsc) lv_image_set_src (img, dsc);
+  lvport_icon_color (img, lv_color_hex (rgb));
+  lv_obj_set_clickable (img, false);      /* the click goes to the button behind it */
+  return img;
+}
+
+static void desk_close_cb (lv_timer_t *t) { lvwin_close (lv_timer_get_user_data (t)); }
+
+/* A window must not be closed from inside an event of one of its own widgets (LVGL would go on using the deleted display): do it a moment later. */
+static inline void desk_close_later (struct lvwin *lw) {
+  lv_timer_t *t = lv_timer_create (desk_close_cb, 10, lw);
+  lv_timer_set_repeat_count (t, 1);                     /* the timer deletes itself after the run */
+}
+#endif
+@
+
+\section{The wallpaper and the icons (\texttt{desktop})}
+\label{sec:desktop:desktop}
+
+The server gives a window of kind [[WP_K_DESKTOP]] the whole screen, below everything. The wallpaper of version 1 is not a picture file (there is no image decoder in the system yet) but a
+\emph{gradient} that LVGL draws as the background of the screen object: two colours, vertically. The icons are at the left in a column (a second column when the screen is low): a rounded square of
+88$\times$88 pixels with the 48-pixel Bootstrap icon above the name. One click \emph{selects} an icon (a light blue background with a border), a click on an empty place of the desktop selects nothing,
+a second click on the same icon within 400 ms starts its program. LVGL has a double-click event, but the time stamps of our events are the ones of the window server: counting the two clicks with [[lv_tick_get]] is
+four lines and does not depend on the details of the input device.
+
+The four icons: \emph{Computer} (the file manager at [[/]]), \emph{Home} (the file manager at the home folder; [[HOME]] or [[/]]), \emph{File Manager} (the same, without a folder) and \emph{Terminal}.
+A trash can is not there: nothing in the system could fill it.
+
+<<libc/desktop.c>>=
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "deskutil.h"
+
+#define CELL_W 88
+#define CELL_H 88
+#define DOUBLE_MS 400
+
+struct icon { const char *icon, *label, *prog, *arg; lv_obj_t *cell; };
+static struct icon icons[] = {
+  { "hdd-fill",      "Computer",     PROG_FILES,    "/",  0 },
+  { "house-fill",    "Home",         PROG_FILES,    0,    0 },     /* arg 0: $HOME, filled in by main */
+  { "folder2-open",  "File Manager", PROG_FILES,    0,    0 },
+  { "terminal-fill", "Terminal",     PROG_TERMINAL, 0,    0 },
+};
+#define NICONS ((int) (sizeof icons / sizeof icons[0]))
+static int selected = -1;
+static int last_clicked = -1;
+static uint32_t last_click_ms;
+
+static void show_selection (void) {
+  for (int i = 0; i < NICONS; i++) {
+    int on = i == selected;
+    lv_obj_set_style_bg_opa (icons[i].cell, on ? 110 : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_opa (icons[i].cell, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+  }
+}
+
+static void on_icon (lv_event_t *e) {
+  int i = (int) (intptr_t) lv_event_get_user_data (e);
+  uint32_t now = lv_tick_get ();
+  selected = i;
+  show_selection ();
+  if (last_clicked == i && now - last_click_ms < DOUBLE_MS) {            /* the second click of a double click */
+    desk_say ("open %s", icons[i].label);
+    desk_launch (icons[i].prog, icons[i].arg, 0);
+    last_clicked = -1;
+    return;
+  }
+  last_clicked = i;
+  last_click_ms = now;
+}
+
+static void on_background (lv_event_t *e) {
+  if (lv_event_get_target_obj (e) != lv_event_get_current_target_obj (e)) return;   /* a click on an icon is handled there */
+  selected = -1;
+  last_clicked = -1;
+  show_selection ();
+}
+
+static void on_tick (lv_timer_t *t) { desk_reap (); }
+
+int main (int argc, char **argv) {
+  desk_who = "desktop";
+  struct lvwin *lw = lvwin_create_kind (WP_K_DESKTOP, 0, 0, 1, 1, "Desktop");        /* the server makes it as big as the screen */
+  if (!lw) { desk_say ("cannot create the window (is winsrv running?)");  return 1; }
+  int sw = lw->win->width, sh = lw->win->height;
+  icons[1].arg = getenv ("HOME") ? getenv ("HOME") : "/";
+
+  lv_obj_t *scr = lw->screen;                           /* the wallpaper: a vertical gradient */
+  lv_obj_set_style_bg_color (scr, lv_color_hex (COL_WALL_TOP), 0);
+  lv_obj_set_style_bg_grad_color (scr, lv_color_hex (COL_WALL_BOT), 0);
+  lv_obj_set_style_bg_grad_dir (scr, LV_GRAD_DIR_VER, 0);
+  lv_obj_set_style_bg_opa (scr, LV_OPA_COVER, 0);
+  lv_obj_add_event_cb (scr, on_background, LV_EVENT_CLICKED, 0);
+
+  int rows = (sh - PANEL_H - 16) / (CELL_H + 8);        /* icons per column: the panel is not covered */
+  if (rows < 1) rows = 1;
+  for (int i = 0; i < NICONS; i++) {
+    lv_obj_t *c = desk_plain (scr);
+    lv_obj_set_size (c, CELL_W, CELL_H);
+    lv_obj_set_pos (c, 12 + (i / rows) * (CELL_W + 8), 12 + (i % rows) * (CELL_H + 8));
+    lv_obj_set_style_radius (c, 4, 0);
+    lv_obj_set_style_bg_color (c, lv_color_hex (COL_ACCENT), 0);
+    lv_obj_set_style_border_color (c, lv_color_hex (COL_ACCENT), 0);
+    lv_obj_set_style_border_width (c, 1, 0);
+    lv_obj_set_style_bg_opa (c, 50, LV_STATE_HOVERED);   /* a faint light under the pointer */
+    lv_obj_add_event_cb (c, on_icon, LV_EVENT_CLICKED, (void *) (intptr_t) i);
+    lv_obj_t *img = desk_icon (c, icons[i].icon, 48, 0xffffff);
+    lv_obj_align (img, LV_ALIGN_TOP_MID, 0, 8);
+    lv_obj_t *name = lv_label_create (c);
+    lv_obj_set_clickable (name, false);
+    lv_obj_set_width (name, CELL_W - 6);
+    lv_label_set_long_mode (name, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align (name, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font (name, desk_font (13, 0), 0);
+    lv_obj_set_style_text_color (name, lv_color_white (), 0);
+    lv_label_set_text (name, icons[i].label);
+    lv_obj_align (name, LV_ALIGN_TOP_MID, 0, 62);
+    icons[i].cell = c;
+  }
+  show_selection ();
+  lv_timer_create (on_tick, 1000, 0);
+  desk_say ("running: %d x %d, %d icons", sw, sh, NICONS);
+  int r = lvwin_loop ();
+  desk_say ("the server has gone (%d)", r);
+  return r < 0;
+}
+@
+
+\section{The panel (\texttt{panel})}
+\label{sec:desktop:panel}
+
+The panel is a window of kind [[WP_K_DOCK]] as wide as the screen and 40 pixels high; the server puts it at the bottom edge and keeps the other windows out of that strip (the \emph{work area}). Its parts,
+from the left: the \textbf{start button} (48 pixels wide; also opened by the Super key, which the server sends to the first dock), the \textbf{task buttons}
+(a flex row: one button per normal window, icon and title, all of the same width, narrower when there are many), the \textbf{tray} (three buttons of 32 pixels: network, sound; and the clock of 78).
+
+\textbf{The task list} is the window list of the server. At the start the panel sends [[SUBSCRIBE]] and [[LIST]]; [[WIN_ADDED]], [[WIN_CHANGED]] (title, state, focus) and [[WIN_REMOVED]] then arrive as messages, which
+[[lvwin_on_message]] hands to [[on_message]] before LVGL sees anything. A button is made for a new id, changed for a known id and deleted when the window goes (an added message for an id that
+exists is treated as a change, because [[LIST]] and [[SUBSCRIBE]] may both report a window). The look follows Windows~10 and Plasma: the button of the window that has the focus is lighter and has a blue line at its lower edge; the button of a minimised window has dim text.
+A click sends [[ACTIVATE]], or [[MINIMISE]] when the window is the focused one and not minimised.
+
+\textbf{Menus are windows.} LVGL draws inside a window, so a menu that reaches above the panel has to be a window of its own: kind [[WP_K_POPUP]], at the position next to the button, closed by the server's
+rule (a press outside every popup sends a close request to it). A popup is made from a list of items (icon, text, what to do, a separator before it or not); there is one function for the start menu, the
+network and clock \emph{tooltips} (a popup with text lines, hover tooltips would need a window that follows the pointer) and the question \emph{Really shut down?}. At most one popup exists. A press on the start button while its menu is open
+first closes the menu (the server's rule) and then reaches the button as a click, which would open the menu again; so a click within 400 ms after the close request of \emph{that} button's popup is ignored: the button toggles.
+
+\textbf{The tray.} Once in three seconds the panel asks the kernel [[wifi_status]] (chapter \ref{ch:wifisetup}): the cable with a link shows the Ethernet icon, a joined Wi-Fi the Wi-Fi icon, anything else the struck-out Wi-Fi icon.
+A click opens a popup with the facts (network name and signal, or ``not connected''; the address) and the entry \emph{Wi-Fi setup}. The volume icon is only an indicator in version 1: its popup says whether the mixer [[mixd]] runs. The clock
+shows [[HH:MM]] and below it the date, from [[time ()]] (the system clock, which SNTP sets; a Ulix without a network and without a battery clock starts in 1970, and says so). A click on the clock shows the date in words.
+
+\textbf{The start menu} has: File Manager, Terminal, Wi-Fi setup (a terminal window that runs [[wifisetup]]), then below a line Log out, Restart and Shut down. Restart and Shut down ask first
+(a popup of 340$\times$120 in the middle of the screen); the programs are [[/bin/reboot]] and [[/bin/poweroff]], which write the disks and stop the machine (chapter \ref{ch:processes}).
+
+<<libc/panel.c>>=
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "deskutil.h"
+#include "ulixwifi.h"
+#include "mixer.h"
+
+#define START_W   48
+#define TRAY_W    32
+#define CLOCK_W   78
+#define ITEM_H    40
+#define SEP_H     9
+#define PAD       4
+#define MAXTASK   24
+#define MAXITEM   10
+
+/* ------------------------------------------------------------------ the parts of the panel */
+static struct lvwin *panel;
+static int sw, sh, pw;                                  /* the screen and the panel */
+static lv_obj_t *start_btn, *taskbar, *net_img, *vol_img, *clock_time, *clock_date;
+static lv_obj_t *net_btn, *vol_btn, *clock_btn;
+static int tray_x;                                      /* where the tray starts: the task buttons end before it */
+static char net_icon[24] = "wifi-off";
+static struct wifi_status_args wifi;
+
+/* ------------------------------------------------------------------ popups: one at a time */
+struct item { const char *icon;  char text[64];  void (*action)(void);  int separator; };
+static struct item shown[MAXITEM];
+static struct lvwin *popup;
+static const void *popup_owner, *closed_owner;          /* who opened it; whose popup the server closed last, and when */
+static uint32_t closed_at;
+
+static int popup_on_close (struct lvwin *lw) {          /* the server's rule: a press outside */
+  if (lw == popup) { closed_owner = popup_owner;  closed_at = lv_tick_get ();  popup = 0; }
+  return 1;
+}
+
+static void popup_dismiss (void) { if (popup) { desk_close_later (popup);  popup = 0; } }
+
+static void on_item (lv_event_t *e) {
+  int i = (int) (intptr_t) lv_event_get_user_data (e);
+  void (*action)(void) = shown[i].action;
+  popup_dismiss ();
+  if (action) action ();
+}
+
+/* x: the left edge (moved to fit on the screen); the popup stands on the panel. An item without an action is a line of text. */
+static void popup_open (const void *owner, int x, int w, const struct item *items, int n) {
+  popup_dismiss ();
+  int h = 2 * PAD + 2, y;
+  for (int i = 0; i < n; i++) { shown[i] = items[i];  h += ITEM_H + (items[i].separator ? SEP_H : 0); }
+  if (x + w > sw) x = sw - w;
+  y = sh - PANEL_H - h;
+  struct lvwin *lw = lvwin_create_kind (WP_K_POPUP, x, y, w, h, "Menu");
+  if (!lw) { desk_say ("cannot create a popup");  return; }
+  lw->on_close = popup_on_close;
+  popup = lw;  popup_owner = owner;
+  lv_obj_t *frame = lw->screen;                         /* a border of 1 pixel in front of the menu */
+  lv_obj_set_style_bg_color (frame, lv_color_hex (COL_BORDER), 0);
+  lv_obj_set_style_bg_opa (frame, LV_OPA_COVER, 0);
+  lv_obj_t *box = desk_plain (frame);
+  lv_obj_set_size (box, w - 2, h - 2);
+  lv_obj_set_pos (box, 1, 1);
+  lv_obj_set_style_bg_color (box, lv_color_hex (COL_MENU), 0);
+  lv_obj_set_style_bg_opa (box, LV_OPA_COVER, 0);
+  int yy = PAD;
+  for (int i = 0; i < n; i++) {
+    if (items[i].separator) {
+      lv_obj_t *line = desk_plain (box);
+      lv_obj_set_size (line, w - 2 - 2 * PAD - 8, 1);
+      lv_obj_set_pos (line, PAD + 4, yy + SEP_H / 2);
+      lv_obj_set_style_bg_color (line, lv_color_hex (COL_BORDER), 0);
+      lv_obj_set_style_bg_opa (line, LV_OPA_COVER, 0);
+      yy += SEP_H;
+    }
+    lv_obj_t *row = desk_plain (box);
+    lv_obj_set_size (row, w - 2 - 2 * PAD, ITEM_H);
+    lv_obj_set_pos (row, PAD, yy);
+    lv_obj_set_style_radius (row, 3, 0);
+    lv_obj_set_style_bg_color (row, lv_color_hex (COL_ACCENT), 0);
+    lv_obj_set_style_bg_opa (row, 70, LV_STATE_HOVERED);
+    if (items[i].action) lv_obj_add_event_cb (row, on_item, LV_EVENT_CLICKED, (void *) (intptr_t) i);
+    else lv_obj_set_clickable (row, false);
+    uint32_t colour = items[i].action ? COL_TEXT : COL_DIM;
+    if (items[i].icon) {
+      lv_obj_t *img = desk_icon (row, items[i].icon, 24, colour);
+      lv_obj_align (img, LV_ALIGN_LEFT_MID, 8, 0);
+    }
+    lv_obj_t *label = lv_label_create (row);
+    lv_obj_set_clickable (label, false);
+    lv_obj_set_width (label, w - 2 - 2 * PAD - 48);
+    lv_label_set_long_mode (label, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font (label, desk_font (15, 0), 0);
+    lv_obj_set_style_text_color (label, lv_color_hex (colour), 0);
+    lv_label_set_text (label, items[i].text);
+    lv_obj_align (label, LV_ALIGN_LEFT_MID, 44, 0);
+    yy += ITEM_H;
+  }
+  lvwin_activate (panel);                               /* the next widgets belong to the panel again */
+}
+
+static struct item make_item (const char *icon, const char *text, void (*action)(void), int separator) {
+  struct item it = { icon, "", action, separator };
+  snprintf (it.text, sizeof it.text, "%s", text);
+  return it;
+}
+
+/* a click on a button that has just had its popup closed by the server is the second half of "close the menu" */
+static int reopen_blocked (const void *owner) { return closed_owner == owner && lv_tick_get () - closed_at < 400; }
+
+/* ------------------------------------------------------------------ what the entries do */
+static void act_files (void)      { desk_launch (PROG_FILES, 0, 0); }
+static void act_terminal (void)   { desk_launch (PROG_TERMINAL, 0, 0); }
+static void act_wifisetup (void)  { desk_launch (PROG_TERMINAL, "-e", PROG_WIFISETUP); }
+
+static void act_logout (void) {                         /* see section "What the session looks like": a signal to startx */
+  static const char *files[2] = { "/var/run/startx.pid", "/var/run/winsrv.pid" };
+  for (int i = 0; i < 2; i++) {
+    FILE *f = fopen (files[i], "r");
+    int pid = 0;
+    if (f) { if (fscanf (f, "%d", &pid) != 1) pid = 0;  fclose (f); }
+    if (pid > 1 && kill (pid, SIGTERM) == 0) { desk_say ("log out: SIGTERM to %d (%s)", pid, files[i]);  return; }
+  }
+  desk_say ("log out: neither startx nor winsrv could be reached");
+}
+
+static const char *pending_prog;                        /* what the confirmation will run */
+static void act_confirmed (void) { desk_say ("running %s", pending_prog);  desk_launch (pending_prog, 0, 0); }
+static void act_cancel (void) { }
+
+static void ask (const char *question, const char *button, const char *prog) {
+  pending_prog = prog;
+  int w = 340, h = 2 * PAD + 2 + 3 * ITEM_H;
+  struct item items[3] = { make_item (0, question, 0, 0), make_item ("check-lg", button, act_confirmed, 0), make_item ("x-lg", "Cancel", act_cancel, 0) };
+  popup_open (0, (sw - w) / 2, w, items, 3);
+  (void) h;
+  /* the popup stands on the panel; the question belongs in the middle of the screen */
+  if (popup) win_move (popup->win, (sw - w) / 2, (sh - PANEL_H) / 2 - 60);
+}
+static void act_shutdown (void) { ask ("Shut down the computer?", "Shut down", PROG_POWEROFF); }
+static void act_restart (void)  { ask ("Restart the computer?", "Restart", PROG_REBOOT); }
+
+static void open_start_menu (void) {
+  struct item items[6] = {
+    make_item ("folder2-open", "File Manager", act_files, 0),
+    make_item ("terminal-fill", "Terminal", act_terminal, 0),
+    make_item ("wifi", "Wi-Fi setup", act_wifisetup, 0),
+    make_item ("box-arrow-right", "Log out", act_logout, 1),
+    make_item ("arrow-clockwise", "Restart", act_restart, 0),
+    make_item ("power", "Shut down", act_shutdown, 0),
+  };
+  popup_open (start_btn, 0, 250, items, 6);
+}
+static void on_start (lv_event_t *e) { if (!reopen_blocked (start_btn)) open_start_menu (); }
+
+/* ------------------------------------------------------------------ the tray */
+static void open_net_popup (lv_event_t *e) {
+  if (reopen_blocked (net_btn)) return;
+  struct item items[4];
+  int n = 0;
+  char text[64];
+  if (wifi.wired_link) items[n++] = make_item ("ethernet", "Ethernet: cable connected", 0, 0);
+  else if (wifi.joined) { snprintf (text, sizeof text, "Wi-Fi: %s (%d dBm)", wifi.ssid, wifi.rssi);  items[n++] = make_item ("wifi", text, 0, 0); }
+  else items[n++] = make_item ("wifi-off", wifi.present ? "Wi-Fi: not connected" : "No network card", 0, 0);
+  if (wifi.address) {
+    snprintf (text, sizeof text, "Address %u.%u.%u.%u", wifi.address >> 24, (wifi.address >> 16) & 255, (wifi.address >> 8) & 255, wifi.address & 255);
+    items[n++] = make_item ("info-circle", text, 0, 0);
+  }
+  items[n++] = make_item ("gear", "Wi-Fi setup", act_wifisetup, 1);
+  popup_open (net_btn, lv_obj_get_x (net_btn), 270, items, n);
+}
+
+static void open_vol_popup (lv_event_t *e) {
+  if (reopen_blocked (vol_btn)) return;
+  int fd = mix_connect ();                              /* the mixer is a daemon with a socket: is anybody there? */
+  if (fd >= 0) close (fd);
+  struct item items[1] = { make_item (fd >= 0 ? "volume-up" : "volume-mute", fd >= 0 ? "Sound mixer is running" : "Sound mixer is not running", 0, 0) };
+  popup_open (vol_btn, lv_obj_get_x (vol_btn), 250, items, 1);
+}
+
+static void open_clock_popup (lv_event_t *e) {
+  if (reopen_blocked (clock_btn)) return;
+  static const char *days[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+  static const char *months[12] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+  time_t now = time (0);
+  struct tm *tm = localtime (&now);
+  char text[64];
+  snprintf (text, sizeof text, "%s, %d %s %d", days[tm->tm_wday], tm->tm_mday, months[tm->tm_mon], 1900 + tm->tm_year);
+  struct item items[1] = { make_item ("calendar3", text, 0, 0) };
+  popup_open (clock_btn, lv_obj_get_x (clock_btn) - 120, 250, items, 1);
+}
+
+static void update_clock (void) {
+  char text[24], date[24];
+  time_t now = time (0);
+  struct tm *tm = localtime (&now);
+  snprintf (text, sizeof text, "%02d:%02d", tm->tm_hour, tm->tm_min);
+  snprintf (date, sizeof date, "%02d.%02d.%04d", tm->tm_mday, tm->tm_mon + 1, 1900 + tm->tm_year);
+  if (strcmp (lv_label_get_text (clock_time), text)) lv_label_set_text (clock_time, text);
+  if (strcmp (lv_label_get_text (clock_date), date)) lv_label_set_text (clock_date, date);
+}
+
+static void update_network (void) {
+  memset (&wifi, 0, sizeof wifi);
+  wifi_status (&wifi);
+  const char *want = wifi.wired_link ? "ethernet" : wifi.joined ? "wifi" : "wifi-off";
+  if (strcmp (want, net_icon)) {
+    snprintf (net_icon, sizeof net_icon, "%s", want);
+    lv_image_set_src (net_img, lvicon (want, 24));
+  }
+}
+
+static void on_tick (lv_timer_t *t) {                   /* once a second */
+  static int count;
+  update_clock ();
+  if (count++ % 3 == 0) update_network ();
+  desk_reap ();
+}
+
+/* ------------------------------------------------------------------ the task list */
+struct task { int used;  uint32_t id;  int state, focused;  lv_obj_t *btn, *img, *label;  char icon[24]; };
+static struct task tasks[MAXTASK];
+
+static struct task *task_find (uint32_t id) {
+  for (int i = 0; i < MAXTASK; i++) if (tasks[i].used && tasks[i].id == id) return &tasks[i];
+  return 0;
+}
+
+static void task_layout (void) {                        /* all buttons of one width: at most 176 pixels, narrower when the row is full */
+  int n = 0;
+  for (int i = 0; i < MAXTASK; i++) n += tasks[i].used;
+  if (!n) return;
+  int avail = tray_x - START_W - 8, bw = avail / n - 4;
+  if (bw > 176) bw = 176;
+  if (bw < 48) bw = 48;
+  for (int i = 0; i < MAXTASK; i++) {
+    if (!tasks[i].used) continue;
+    lv_obj_set_width (tasks[i].btn, bw);
+    lv_obj_set_width (tasks[i].label, bw - 44);
+  }
+}
+
+static void task_look (struct task *t) {
+  int lit = t->focused && t->state != WP_S_MINIMISED;
+  lv_obj_set_style_bg_color (t->btn, lv_color_hex (COL_HOVER), 0);
+  lv_obj_set_style_bg_opa (t->btn, lit ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_opa (t->btn, lit ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+  lv_obj_set_style_text_color (t->label, lv_color_hex (t->state == WP_S_MINIMISED ? COL_DIM : COL_TEXT), 0);
+}
+
+static void on_task (lv_event_t *e) {
+  struct task *t = task_find ((uint32_t) (uintptr_t) lv_event_get_user_data (e));
+  if (!t) return;
+  if (t->focused && t->state != WP_S_MINIMISED) win_send (WP_MINIMISE, t->id);
+  else win_send (WP_ACTIVATE, t->id);
+}
+
+static void task_update (const struct wp_wininfo *wi) {
+  struct task *t = task_find (wi->id);
+  if (!t) {
+    for (int i = 0; i < MAXTASK && !t; i++) if (!tasks[i].used) t = &tasks[i];
+    if (!t) return;                                     /* more windows than buttons: the rest has none */
+    memset (t, 0, sizeof *t);
+    t->used = 1;  t->id = wi->id;
+    t->btn = desk_plain (taskbar);
+    lv_obj_set_size (t->btn, 150, 34);
+    lv_obj_set_style_radius (t->btn, 3, 0);
+    lv_obj_set_style_border_side (t->btn, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_width (t->btn, 3, 0);
+    lv_obj_set_style_border_color (t->btn, lv_color_hex (COL_ACCENT), 0);
+    lv_obj_set_style_bg_opa (t->btn, LV_OPA_COVER, LV_STATE_HOVERED);
+    lv_obj_set_clickable (t->btn, true);
+    lv_obj_add_event_cb (t->btn, on_task, LV_EVENT_CLICKED, (void *) (uintptr_t) wi->id);
+    t->img = desk_icon (t->btn, "window", 16, COL_TEXT);
+    lv_obj_align (t->img, LV_ALIGN_LEFT_MID, 8, 0);
+    t->label = lv_label_create (t->btn);
+    lv_obj_set_clickable (t->label, false);
+    lv_label_set_long_mode (t->label, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font (t->label, desk_font (13, 0), 0);
+    lv_obj_align (t->label, LV_ALIGN_LEFT_MID, 32, 0);
+    task_layout ();
+  }
+  t->state = wi->state;  t->focused = wi->focused;
+  if (wi->icon[0] && strcmp (t->icon, wi->icon)) {
+    snprintf (t->icon, sizeof t->icon, "%s", wi->icon);
+    const lv_image_dsc_t *dsc = lvicon (t->icon, 16);
+    if (dsc) lv_image_set_src (t->img, dsc);
+  }
+  lv_label_set_text (t->label, wi->title);
+  task_look (t);
+}
+
+static void task_remove (uint32_t id) {
+  struct task *t = task_find (id);
+  if (!t) return;
+  lv_obj_delete (t->btn);
+  t->used = 0;
+  task_layout ();
+}
+
+static int on_message (struct lvwin *lw, const struct wp_msg *m) {
+  switch (m->h.type) {
+  case WP_E_WIN_ADDED: case WP_E_WIN_CHANGED:  task_update (&m->p.info);  return 1;
+  case WP_E_WIN_REMOVED:                       task_remove (m->p.info.id);  return 1;
+  case WP_E_INPUT:                                      /* the Super key: the server sends it to the first dock */
+    if (lw == panel && m->p.input.usage && (m->p.input.usage == 0xe3 || m->p.input.usage == 0xe7)) {
+      if (m->p.input.ev.pressed && !m->p.input.repeat) { if (popup) popup_dismiss ();  else open_start_menu (); }
+      return 1;
+    }
+    break;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ main */
+static lv_obj_t *tray_button (int x, int w) {
+  lv_obj_t *b = desk_plain (panel->screen);
+  lv_obj_set_size (b, w, PANEL_H);
+  lv_obj_set_pos (b, x, 0);
+  lv_obj_set_style_bg_color (b, lv_color_hex (COL_HOVER), 0);
+  lv_obj_set_style_bg_opa (b, LV_OPA_COVER, LV_STATE_HOVERED);
+  lv_obj_set_clickable (b, true);
+  return b;
+}
+
+int main (int argc, char **argv) {
+  desk_who = "panel";
+  panel = lvwin_create_kind (WP_K_DOCK, WP_AUTO, WP_AUTO, 0, PANEL_H, "Panel");      /* width 0: the whole screen */
+  if (!panel) { desk_say ("cannot create the window (is winsrv running?)");  return 1; }
+  sw = win_screen ()->width;  sh = win_screen ()->height;  pw = panel->win->width;
+  panel->on_close = 0;
+  lv_obj_t *scr = panel->screen;
+  lv_obj_set_style_bg_color (scr, lv_color_hex (COL_PANEL), 0);
+  lv_obj_set_style_bg_opa (scr, LV_OPA_COVER, 0);
+
+  start_btn = tray_button (0, START_W);
+  lv_obj_add_event_cb (start_btn, on_start, LV_EVENT_CLICKED, 0);
+  lv_obj_t *grid = desk_icon (start_btn, "grid-3x3-gap-fill", 24, COL_ACCENT);
+  lv_obj_center (grid);
+
+  int x = pw - CLOCK_W - 4;                             /* the tray, from the right */
+  clock_btn = tray_button (x, CLOCK_W);
+  lv_obj_add_event_cb (clock_btn, open_clock_popup, LV_EVENT_CLICKED, 0);
+  clock_time = lv_label_create (clock_btn);
+  lv_obj_set_clickable (clock_time, false);
+  lv_obj_set_style_text_font (clock_time, desk_font (14, 1), 0);
+  lv_obj_set_style_text_color (clock_time, lv_color_hex (COL_TEXT), 0);
+  lv_label_set_text (clock_time, "00:00");
+  lv_obj_align (clock_time, LV_ALIGN_TOP_MID, 0, 3);
+  clock_date = lv_label_create (clock_btn);
+  lv_obj_set_clickable (clock_date, false);
+  lv_obj_set_style_text_font (clock_date, desk_font (12, 0), 0);
+  lv_obj_set_style_text_color (clock_date, lv_color_hex (COL_DIM), 0);
+  lv_label_set_text (clock_date, "00.00.0000");
+  lv_obj_align (clock_date, LV_ALIGN_TOP_MID, 0, 21);
+  x -= TRAY_W;
+  vol_btn = tray_button (x, TRAY_W);
+  lv_obj_add_event_cb (vol_btn, open_vol_popup, LV_EVENT_CLICKED, 0);
+  vol_img = desk_icon (vol_btn, "volume-up", 24, COL_TEXT);
+  lv_obj_center (vol_img);
+  x -= TRAY_W;
+  net_btn = tray_button (x, TRAY_W);
+  lv_obj_add_event_cb (net_btn, open_net_popup, LV_EVENT_CLICKED, 0);
+  net_img = desk_icon (net_btn, "wifi-off", 24, COL_TEXT);
+  lv_obj_center (net_img);
+  tray_x = x;
+
+  taskbar = desk_plain (scr);                           /* the row of task buttons between the start button and the tray */
+  lv_obj_set_size (taskbar, tray_x - START_W - 4, PANEL_H);
+  lv_obj_set_pos (taskbar, START_W + 4, 0);
+  lv_obj_set_flex_flow (taskbar, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align (taskbar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column (taskbar, 4, 0);
+
+  lvwin_on_message (on_message);
+  update_clock ();
+  update_network ();
+  lv_timer_create (on_tick, 1000, 0);
+  win_subscribe ();
+  win_list ();
+  desk_say ("running: %d x %d at the bottom of a screen of %d x %d", pw, PANEL_H, sw, sh);
+  int r = lvwin_loop ();
+  desk_say ("the server has gone (%d)", r);
+  return r < 0;
+}
+@
+
+\section{\texttt{startx} and \texttt{/etc/startx.conf}}
+\label{sec:desktop:startx}
+\label{sec:desktop:conf}
+
+[[startx [-f file]]] reads the configuration (default [[/etc/startx.conf]]), starts the server and waits until the socket answers, starts the clients, and then does nothing but
+watch. The file has one setting per line; a [[#]] starts a comment:
+
+\begin{verbatim}
+winsrv = /musl/winsrv -l /var/log/winsrv.log     # the server and its options
+autostart = desktop                              # a program to start after the server; a name without / is looked up in /musl
+autostart = panel
+\end{verbatim}
+
+A missing file, or a missing [[winsrv]] line, gives the server above; a configuration without any [[autostart]] line starts [[desktop]] and [[panel]]. (To start a program \emph{in addition}, list all three.)
+At most eight clients. A command line is cut at blanks; there are no quotes.
+
+\textbf{Order of events.} (1) If the socket already answers, a session is running and [[startx]] says so and stops. (2) The server is started with its output in [[/var/log/startx.log]] (the clients write there too, so that the text
+console behind the desktop is not disturbed). (3) The socket is tried every 100 ms for five seconds; if the server dies meanwhile, [[startx]] says so and points at the log. (4) The clients are started. A line says what runs.
+(5) The loop: [[waitpid (-1, ..., WNOHANG)]]; a dead \emph{server} ends the session; a dead \emph{client} is started again, \emph{unless} it ended with status 0 (it chose to go), or it has already been
+restarted three times in the last ten seconds (then it is given up with a message: a program that crashes at once would otherwise eat the machine). (6) A [[SIGTERM]], [[SIGINT]] or [[SIGHUP]]
+(the menu entry \emph{Log out}) ends the loop as well. (7) The end: [[SIGTERM]] to the clients, then to the server; after two seconds [[SIGKILL]] for what is left; the socket and
+the process number files are removed; one line says why the session ended. The kernel has already given the console back, because the server has gone.
+
+<<libc/startx.c>>=
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CONF      "/etc/startx.conf"
+#define SOCKET    "/var/run/winsrv.sock"
+#define LOGFILE   "/var/log/startx.log"
+#define MAXPROG   9                                     /* the server and eight clients */
+#define MAXARG    16
+#define RESTARTS  3                                     /* a client may be restarted this often ... */
+#define WINDOW_MS 10000                                 /* ... within this time */
+
+struct prog {
+  char *argv[MAXARG + 1];                               /* argv[0] is the full path */
+  pid_t pid;                                            /* 0: not running */
+  int gaveup;
+  long restarts[RESTARTS];                               /* the times of the last restarts, in ms */
+  int nrestarts;
+};
+static struct prog progs[MAXPROG];                       /* progs[0] is the server */
+static int nprogs;
+static volatile sig_atomic_t stop;
+static int logfd = -1;
+
+static void say (const char *fmt, ...) {                 /* to the terminal and to the log file */
+  char line[200];
+  va_list ap;
+  va_start (ap, fmt);
+  vsnprintf (line, sizeof line, fmt, ap);
+  va_end (ap);
+  printf ("startx: %s\n", line);
+  fflush (stdout);
+  if (logfd >= 0) { char buf[220];  int n = snprintf (buf, sizeof buf, "startx: %s\n", line);  write (logfd, buf, n); }
+}
+
+static long now_ms (void) { struct timespec ts;  clock_gettime (CLOCK_MONOTONIC, &ts);  return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L; }
+static void nap (int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };  nanosleep (&t, 0); }
+static void on_signal (int sig) { stop = sig; }
+
+/* ---------------------------------------------------------------- the configuration */
+static void add_prog (const char *line) {                /* a command line: words cut at blanks; a name without / is a program of /musl */
+  if (nprogs >= MAXPROG) { say ("too many programs, ignoring: %s", line);  return; }
+  struct prog *p = &progs[nprogs];
+  char *copy = strdup (line), *save = 0;
+  int n = 0;
+  for (char *w = strtok_r (copy, " \t", &save); w && n < MAXARG; w = strtok_r (0, " \t", &save)) {
+    if (n == 0 && !strchr (w, '/')) { char path[80];  snprintf (path, sizeof path, "/musl/%s", w);  p->argv[n++] = strdup (path); }
+    else p->argv[n++] = strdup (w);
+  }
+  if (n == 0) return;
+  p->argv[n] = 0;
+  nprogs++;
+}
+
+static void read_conf (const char *file) {
+  const char *server = "/musl/winsrv -l /var/log/winsrv.log";
+  char autostart[8][120];
+  int nauto = 0;
+  FILE *f = fopen (file, "r");
+  char line[160];
+  while (f && fgets (line, sizeof line, f)) {
+    char *hash = strchr (line, '#');
+    if (hash) *hash = 0;
+    char *eq = strchr (line, '=');
+    if (!eq) continue;
+    *eq = 0;
+    char *key = line, *value = eq + 1;
+    while (*key == ' ' || *key == '\t') key++;
+    for (char *e = key + strlen (key); e > key && (e[-1] == ' ' || e[-1] == '\t'); ) *--e = 0;
+    while (*value == ' ' || *value == '\t') value++;
+    for (char *e = value + strlen (value); e > value && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r'); ) *--e = 0;
+    if (!*value) continue;
+    if (!strcmp (key, "winsrv")) { static char own[160];  snprintf (own, sizeof own, "%s", value);  server = own; }
+    else if (!strcmp (key, "autostart") && nauto < 8) snprintf (autostart[nauto++], sizeof autostart[0], "%s", value);
+    else say ("%s: ignoring the line for '%s'", file, key);
+  }
+  if (f) fclose (f);
+  else say ("no %s, using the defaults", file);
+  add_prog (server);
+  if (nauto == 0) { add_prog ("desktop");  add_prog ("panel"); }
+  for (int i = 0; i < nauto; i++) add_prog (autostart[i]);
+}
+
+/* ---------------------------------------------------------------- starting and ending programs */
+static pid_t start (struct prog *p) {
+  pid_t pid = fork ();
+  if (pid != 0) return pid;
+  int null = open ("/dev/null", O_RDONLY), out = open (LOGFILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (null >= 0) dup2 (null, 0);
+  if (out >= 0) { dup2 (out, 1);  dup2 (out, 2); }       /* the screen belongs to the window server now: no text for the console */
+  for (int fd = 3; fd < 64; fd++) close (fd);
+  signal (SIGTERM, SIG_DFL);  signal (SIGINT, SIG_DFL);  signal (SIGHUP, SIG_DFL);
+  execv (p->argv[0], p->argv);
+  dprintf (2, "startx: cannot run %s\n", p->argv[0]);
+  _exit (127);
+}
+
+static int server_answers (void) {                      /* does anybody listen on the socket? (the server drops a client that says nothing) */
+  struct sockaddr_un name;
+  memset (&name, 0, sizeof name);
+  name.sun_family = AF_UNIX;
+  strcpy (name.sun_path, SOCKET);
+  int fd = socket (AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return 0;
+  int ok = connect (fd, (struct sockaddr *) &name, sizeof name) == 0;
+  close (fd);
+  return ok;
+}
+
+static void write_pid (const char *file, pid_t pid) {
+  FILE *f = fopen (file, "w");
+  if (f) { fprintf (f, "%d\n", (int) pid);  fclose (f); }
+}
+
+static int alive (pid_t pid, int *status) { return waitpid (pid, status, WNOHANG) == 0; }
+
+static void end_all (void) {                            /* clients first, then the server; whoever ignores SIGTERM gets SIGKILL */
+  for (int round = 0; round < 2; round++) {
+    for (int i = nprogs - 1; i >= 0; i--) {
+      struct prog *p = &progs[i];
+      if (p->pid <= 0) continue;
+      kill (p->pid, round == 0 ? SIGTERM : SIGKILL);
+      for (int t = 0; t < (round == 0 ? 20 : 10) && p->pid > 0; t++) {   /* two seconds, then one */
+        if (waitpid (p->pid, 0, WNOHANG) != 0) p->pid = 0;
+        else nap (100);
+        if (i != 0 && p->pid > 0 && t >= 4) break;       /* a client gets half a second before the server is asked */
+      }
+      if (p->pid > 0 && waitpid (p->pid, 0, WNOHANG) != 0) p->pid = 0;
+    }
+  }
+}
+
+int main (int argc, char **argv) {
+  const char *conf = CONF;
+  if (argc == 3 && !strcmp (argv[1], "-f")) conf = argv[2];
+  else if (argc != 1) { fprintf (stderr, "usage: startx [-f configuration]\n");  return 2; }
+  mkdir ("/var/log", 0755);
+  logfd = open (LOGFILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (server_answers ()) { say ("a window server is already running (a session in another terminal?)");  return 1; }
+  unlink (SOCKET);                                      /* a socket name that nobody listens on is left over from a crash */
+  read_conf (conf);
+  if (nprogs == 0) return 1;
+
+  struct sigaction sa;                                  /* no SA_RESTART: a signal ends the nap */
+  memset (&sa, 0, sizeof sa);
+  sa.sa_handler = on_signal;
+  sigaction (SIGTERM, &sa, 0);  sigaction (SIGINT, &sa, 0);  sigaction (SIGHUP, &sa, 0);
+  write_pid ("/var/run/startx.pid", getpid ());
+
+  progs[0].pid = start (&progs[0]);
+  if (progs[0].pid < 0) { say ("fork failed");  return 1; }
+  write_pid ("/var/run/winsrv.pid", progs[0].pid);
+  say ("%s started (pid %d), waiting for %s", progs[0].argv[0], (int) progs[0].pid, SOCKET);
+  int ready = 0, status = 0;
+  for (int i = 0; i < 50 && !ready && !stop; i++) {
+    if (!alive (progs[0].pid, &status)) break;
+    if (server_answers ()) ready = 1;
+    else nap (100);
+  }
+  const char *why = "the server ended";
+  if (!ready) { why = stop ? "interrupted" : "the window server does not start (see " LOGFILE ")";  progs[0].pid = alive (progs[0].pid, &status) ? progs[0].pid : 0; }
+  for (int i = 1; ready && i < nprogs; i++) {
+    progs[i].pid = start (&progs[i]);
+    say ("%s started (pid %d)", progs[i].argv[0], (int) progs[i].pid);
+  }
+  if (ready) say ("the session is running: Log out in the menu, or Ctrl+Alt+Backspace, ends it");
+
+  while (ready && !stop) {
+    pid_t pid = waitpid (-1, &status, WNOHANG);
+    if (pid <= 0) { nap (100);  continue; }
+    int which = -1;
+    for (int i = 0; i < nprogs; i++) if (progs[i].pid == pid) which = i;
+    if (which < 0) continue;                             /* a grandchild that was handed to us */
+    struct prog *p = &progs[which];
+    p->pid = 0;
+    if (which == 0) { say ("the window server has ended (status %d%s)", WIFEXITED (status) ? WEXITSTATUS (status) : WTERMSIG (status), WIFEXITED (status) ? "" : ", a signal");  break; }
+    if (WIFEXITED (status) && WEXITSTATUS (status) == 0) { say ("%s has ended", p->argv[0]);  continue; }
+    long t = now_ms ();
+    int n = 0;                                           /* the restarts of the last ten seconds */
+    for (int i = 0; i < p->nrestarts; i++) if (t - p->restarts[i] < WINDOW_MS) p->restarts[n++] = p->restarts[i];
+    p->nrestarts = n;
+    if (n >= RESTARTS) { say ("%s keeps crashing, not started again", p->argv[0]);  p->gaveup = 1;  continue; }
+    p->restarts[p->nrestarts++] = t;
+    say ("%s ended (status %d), starting it again", p->argv[0], WIFEXITED (status) ? WEXITSTATUS (status) : 128 + WTERMSIG (status));
+    p->pid = start (p);
+    say ("%s started (pid %d)", p->argv[0], (int) p->pid);
+  }
+  if (stop) why = "log out";
+  end_all ();
+  unlink (SOCKET);  unlink ("/var/run/winsrv.pid");  unlink ("/var/run/startx.pid");
+  say ("the session has ended (%s)", why);
+  return ready ? 0 : 1;
+}
+@
+
+<<etc/startx.conf>>=
+# /etc/startx.conf: what the program startx starts (see chapter "The Desktop"). A # starts a comment.
+# winsrv    the window server with its options; a name without a / is looked up in /musl
+# autostart one program after the server, in this order; without any autostart line startx starts desktop and panel
+winsrv = /musl/winsrv -l /var/log/winsrv.log
+autostart = desktop
+autostart = panel
+@
+
+\section{Tests}
+\label{sec:desktop:test}
+
+[[make desktop-test]] ([[tools/desktop_test.py]], serial port 47820, monitor 47821) runs the whole session in qemu [[virt]] with [[ramfb]] and a USB keyboard and mouse, as [[gui-test]] does. There is no terminal window
+and no file manager in this chapter's branch, so the test copies [[wintest]] to [[/musl/winterm]]: a click on \emph{Terminal} then opens a window that the panel must list. The test types [[startx]] as the user would,
+and the screen dumps and the log are the evidence.
