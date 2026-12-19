@@ -238,8 +238,9 @@ try:
     click(*START); time.sleep(1)
     click(*entry(1)); time.sleep(4)                                # Terminal = /musl/winterm
     d = dump('3-terminal')
+    sx, sy = window_shift()                                        # new windows cascade: look for the title bar, not for a fixed pixel
     check(not near(at(d, 200, MENU_Y + 20), MENU, 3), 'the menu closed after the click')
-    check(near(at(d, 190, 38), ACTIVE), 'the entry Terminal started a program: its window is there with the blue title bar of the focused window')
+    check(near(at(d, 190 + sx, 38 + sy), ACTIVE), 'the entry Terminal started a program: its window is there with the blue title bar of the focused window')
     check(count_colour(d, 52, SH - PH, 230, SH, HOVER) > 800 and count_colour(d, 52, SH - PH, 230, SH, ACCENT) > 100, 'the task list has a lit button with the blue line for it')
     wait_window_text(r'root@ulix\[\d+\]:\S*#', 'root: the window shows the prompt of root\'s shell')
     goto(600, 300)
@@ -247,19 +248,20 @@ try:
     # ---------------------------------------------------------------------------------------------------------- 4. the task button
     click(100, SH - 20); goto(600, 300); time.sleep(1.5)
     d = dump('4-minimised')
-    check(not near(at(d, 190, 38), ACTIVE) and not near(at(d, 190, 38), INACTIVE), 'a click on the button of the focused window minimises it')
+    check(not near(at(d, 190 + sx, 38 + sy), ACTIVE) and not near(at(d, 190 + sx, 38 + sy), INACTIVE), 'a click on the button of the focused window minimises it')
     check(count_colour(d, 52, SH - PH, 230, SH, HOVER) < 300, 'its button is not lit any more')
     click(100, SH - 20); goto(600, 300); time.sleep(1.5)
     d = dump('4-restored')
-    check(near(at(d, 190, 38), ACTIVE), 'a second click brings the window back, focused')
+    check(near(at(d, 190 + sx, 38 + sy), ACTIVE), 'a second click brings the window back, focused')
     key('alt-f4', 1.0); time.sleep(2.5)
     d = dump('4-closed')
-    check(not near(at(d, 190, 38), ACTIVE) and count_colour(d, 52, SH - PH, 230, SH, HOVER) < 100, 'Alt+F4 closes the window and its task button goes')
+    check(not near(at(d, 190 + sx, 38 + sy), ACTIVE) and count_colour(d, 52, SH - PH, 230, SH, HOVER) < 100, 'Alt+F4 closes the window and its task button goes')
 
     # ---------------------------------------------------------------------------------------------------------- 5. icon: Terminal; the clock popup
     double_click(*icon_cell(3)); time.sleep(4)
+    sx, sy = window_shift()
     d = dump('5-icon-terminal')
-    check(near(at(d, 190, 38), ACTIVE) or near(at(d, 218, 66), ACTIVE), 'a double click on the desktop icon Terminal starts the program too')
+    check(near(at(d, 190 + sx, 38 + sy), ACTIVE) or near(at(d, 218 + sx, 66 + sy), ACTIVE), 'a double click on the desktop icon Terminal starts the program too')
     key('alt-f4', 1.0); time.sleep(2.5)
     click(960, SH - 20); time.sleep(1.2)
     d = dump('5-clock')
