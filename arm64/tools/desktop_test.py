@@ -192,6 +192,7 @@ try:
     out = logfile('/var/log/startx.log')
     check('run /musl/winterm -e' in out and 'this needs a terminal' not in out and 'cannot' not in out, 'esser: startx.log has no complaint (no "needs a terminal", no "cannot")')
 
+    pos[0], pos[1] = 512, 384                                        # (a new server puts the mouse in the middle again)
     for c in b'su\r': s.send(bytes([c])); time.sleep(0.03)             # /musl belongs to root: become root with the password of the test system
     expect(rb'Enter root password: ', 'su asks for the root password')
     for c in b'xyz\r': s.send(bytes([c])); time.sleep(0.03)
