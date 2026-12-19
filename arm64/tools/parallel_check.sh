@@ -109,7 +109,7 @@ if [ "$1" = "--job" ]; then
       QEMU_BOARD=rpi4 HAVE_DISK2=1 HAVE_DISK3=1 QEMU_PORT=$port python3 tools/$script.py $img sd.img > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
       [ $rc -eq 0 ] && grep -q "all passed" <<< "$sum" && st=ok || st=FAILED ;;
-    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|gui|winterm|guikernel)
+    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|gui|winterm|guikernel|desktop|files)
       case $kind in
         usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbaudio) python3 tools/usbaudio_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
