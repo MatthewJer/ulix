@@ -520,6 +520,8 @@ foreground and bits 20 to 23 the background colour (0 to 15). What comes out is 
 \item [[scrolled (user, top, bot, n, up)]]: the lines [[top]] to [[bot]] moved by [[n]] lines, up or down; the grid has moved already, and the lines that became free are reported afterwards with [[cell_changed]]. A screen
   moves its \emph{pixels} with one copy, which is much faster than drawing every cell again (a screen scrolls all the time). An owner that sets this to zero is told about every cell that
   moved, one by one.
+\item [[scrolling (user, top, n)]]: the first $n$ lines of the scroll region (from line [[top]]) are about to leave it at the top, and the cells have \emph{not} moved yet. A terminal window copies them into its scroll-back
+  buffer here. Zero (the console): the lines are simply lost.
 \item [[repaint (user)]]: everything changed (the program has gone back from the second screen). Zero: all cells are reported one by one.
 \item [[reply (user, bytes, n)]]: the program has asked a question (where is the cursor? what are you?) and these are the bytes that the terminal sends back as if somebody had typed them. Zero: questions are not answered.
   The console of the kernel has no way to put keys into the keyboard buffer of a terminal \emph{from the screen}, and none of our programs asks, so it answers nothing, as before.
@@ -557,6 +559,7 @@ typedef struct termcore {
   void *user;                            // given to every callback
   void (*cell_changed) (void *user, int x, int y, tc_u32 v);
   void (*scrolled) (void *user, int top, int bot, int n, int up);
+  void (*scrolling) (void *user, int top, int n);        // optional: the n lines top..top+n-1 are about to leave the screen at the top (the cells have not moved yet): for a scroll-back buffer
   void (*repaint) (void *user);
   void (*reply) (void *user, const char *bytes, int n);
   void (*bell) (void *user);
@@ -609,6 +612,7 @@ static void tc_scroll_up (termcore *t, int n) {                         // the l
   int lines = t->bot - t->top + 1;
   if (n > lines) n = lines;
   if (n <= 0) return;
+  if (t->scrolling) t->scrolling (t->user, t->top, n);                  // (the owner may keep the lines that are lost)
   if (n < lines) {
     tc_move (t->cell + t->top * t->cols, t->cell + (t->top + n) * t->cols, (unsigned long) (lines - n) * t->cols * sizeof (tc_u32));
     if (t->scrolled) t->scrolled (t->user, t->top, t->bot, n, 1);
@@ -808,7 +812,7 @@ static void tc_init (termcore *t, tc_u32 *cell, tc_u32 *saved_cell, int cols, in
   t->saved_valid = 0;  t->saved_cx = t->saved_cy = 0;
   t->state = 0;  t->nparam = 0;  t->private_mode = 0;  t->utf_left = 0;  t->utf_val = 0;
   for (int i = 0; i < 8; i++) t->param[i] = 0;
-  t->cell_changed = 0;  t->scrolled = 0;  t->repaint = 0;  t->reply = 0;  t->bell = 0;
+  t->cell_changed = 0;  t->scrolled = 0;  t->scrolling = 0;  t->repaint = 0;  t->reply = 0;  t->bell = 0;
   tc_u32 b = tc_blank (t);
   for (int i = 0; i < rows * cols; i++) cell[i] = b;
 }

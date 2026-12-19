@@ -203,3 +203,4 @@ libc/desktop.c
 libc/panel.c
 libc/startx.c
 etc/startx.conf
+libc/winterm.c

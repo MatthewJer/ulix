@@ -12,7 +12,7 @@ OBJCOPY = $(CROSS)objcopy
 CFLAGS = -I$(GENDIR) -mno-outline-atomics -O0 -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
 
 # the programs linked with musl besides /muslhello64: they live in the directory /musl of the disk (see lit/libc.nw)
-MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv startx
+MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv startx winterm
 
 # the Python interpreter (third_party/cpython, chapter "Python" of lit/libc.nw, issue #59): make PYTHON=0 leaves it out. It is part of the
 # system when the submodule is checked out (git submodule update --init third_party/cpython) and a Python 3.12 is on the host.
@@ -553,6 +553,11 @@ ramfb-test: ulix-shell.bin $(DISK)
 .PHONY: gui-test
 gui-test: ulix-shell.bin $(DISK)
 	QEMU_PORT=$${QEMU_PORT:-47800} python3 tools/gui_test.py ulix-shell.bin $(DISK)
+
+# The terminal window (chapter "The Terminal Window" of lit/winterm.nw): winsrv and winterm in qemu, text read off the screen dumps
+.PHONY: winterm-test
+winterm-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-47840} python3 tools/winterm_test.py ulix-shell.bin $(DISK)
 
 # the pool of pseudo terminals (chapter "Servers as programs"): two shells at once on pairs, sizes, SIGWINCH, hang-up (qemu virt, an ordinary user)
 pty-test: ulix-shell.bin $(DISK)

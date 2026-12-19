@@ -367,6 +367,7 @@ extern int  pty_held (int vt);                  // pty.c: does a session (telnet
 extern int  pty_rows_of (int vt), pty_cols_of (int vt);    // pty.c: the size of the client's window (0: it has not said)
 extern void pty_select (int vt);                // pty.c: the terminal that pty_putch sends to
 extern void pty_putch (char c);
+#define PTY_FIRST_POOL 10                        // the first terminal of the pool of pairs (PTY_FIRST_VT of pty.c)
 
 static void (*out) (char) = putch;                 // where the host_... functions send their characters: the UART, or (for a moment) the remote session
 
@@ -525,6 +526,8 @@ void kputch (byte c) {
   if (t < 0 || t > MAX_VT) t = cur_vt;
   term_buffer *term = &vt[t];
   int wrapped = 0;
+  int pool = t >= PTY_FIRST_POOL && pty_held (t) && pty_cols_of (t) > 0;   // a window of the desktop on a pair of the pool: its terminal emulator wraps lines at the width of the window
+  int width = pool ? pty_cols_of (t) : VT_WIDTH;                        // (the model below is only 80 cells wide; it counts further and stores nothing beyond its end)
 
   switch (c) {
     case '\b': if (term->x != 0) term->x--; break;
@@ -532,10 +535,10 @@ void kputch (byte c) {
     case '\n': term->x = 0; term->y++; break;
   }
   if (c >= ' ') {                                  // normal character
-    ((word *)term->mem)[term->y * VT_WIDTH + term->x] = c | VT_NORMAL_BACKGROUND;
+    if (term->x < VT_WIDTH) ((word *)term->mem)[term->y * VT_WIDTH + term->x] = c | VT_NORMAL_BACKGROUND;
     term->x++;
   }
-  if (term->x >= VT_WIDTH) { term->x = 0; term->y++; wrapped = 1; }     // end of line reached
+  if (term->x >= width) { term->x = 0; term->y++; wrapped = 1; }     // end of line reached
   if (term->y >= VT_HEIGHT) {                      // scroll if necessary
     vt_scroll_mem ((word *)term->mem);
     term->y = VT_HEIGHT - 1;
@@ -549,7 +552,7 @@ void kputch (byte c) {
   if (pty_held (t)) {                           // a remote session shows this terminal, too
     pty_select (t);
     pty_putch ((char)c);
-    if (wrapped) pty_putch ('\n');
+    if (wrapped && !pool) pty_putch ('\n');          // (a window of the pool does the wrap itself, and a program that fills a line exactly and then sends a line feed gets no empty line)
   }
 }
 
