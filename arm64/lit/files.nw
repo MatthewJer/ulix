@@ -1360,10 +1360,16 @@ static void on_view (lv_event_t *e) {
   lv_obj_scroll_to_y (view, 0, LV_ANIM_OFF);
   make_pool ();  toolbar_update ();
 }
+static void pathbar_begin_later (void *unused) {            /* outside of the event: see below */
+  (void) unused;
+  if (!edit_ta) text_begin (pathbar, EDIT_PATH);
+}
 static void on_pathbar_click (lv_event_t *e) {             /* only a mouse press: LVGL also sends PRESSED to the focused field when Return is typed */
   (void) e;
   lv_indev_t *in = lv_indev_active ();
-  if (!edit_ta && in && lv_indev_get_type (in) == LV_INDEV_TYPE_POINTER) text_begin (pathbar, EDIT_PATH);
+  /* The field must not be focused inside its own PRESSED event: the focus change resets the mouse and LVGL then reads the pressed object, which is gone
+     (a crash at address 0x1c). So the work is done a moment later, by the timer loop. */
+  if (!edit_ta && in && lv_indev_get_type (in) == LV_INDEV_TYPE_POINTER) lv_async_call (pathbar_begin_later, 0);
 }
 
 static void on_edit_ready (lv_event_t *e) {                    /* Return in the path bar or the rename field */
