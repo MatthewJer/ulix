@@ -49,7 +49,7 @@ GUI ?= $(if $(wildcard ../third_party/lvgl/lvgl.h),1,0)
 ifeq ($(GUI),1)
 MUSL_NAMES += lvtest wintest desktop panel files
 GUI_LINKS = --link=/bin/startx=/musl/startx
-GUI_DISK_FILES = --mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/fonts --mkdir=/usr/share/licenses \ /etc/openwith.conf=etc/openwith.conf
+GUI_DISK_FILES = --mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/fonts --mkdir=/usr/share/licenses /etc/openwith.conf=etc/openwith.conf \
                  /usr/share/fonts/OpenSans-Regular.ttf=../third_party/opensans/OpenSans-Regular.ttf /usr/share/fonts/OpenSans-Bold.ttf=../third_party/opensans/OpenSans-Bold.ttf \
                  /usr/share/licenses/OpenSans-OFL.txt=../third_party/opensans/OFL.txt /usr/share/licenses/lvgl-LICENCE.txt=../third_party/lvgl/LICENCE.txt \
                  $(if $(wildcard ../third_party/bootstrap-icons/LICENSE),/usr/share/licenses/bootstrap-icons-LICENSE=../third_party/bootstrap-icons/LICENSE)
