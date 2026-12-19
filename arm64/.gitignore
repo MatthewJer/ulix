@@ -237,3 +237,4 @@ libc/win.c
 libc/lvwin.h
 libc/lvwin.c
 libc/wintest.c
+libc/winterm.c

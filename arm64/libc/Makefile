@@ -13,7 +13,7 @@ SYSROOT = $(abspath $(B)/sysroot)
 # the flags of the kernel's user space: no PIC, no outlined atomics (they need a run-time check of the CPU features)
 CFLAGS = -O1 -g0 -fno-pic -mno-outline-atomics -std=gnu11 -Wall
 
-PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv
+PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv winterm
 ARCHIVE ?= 1
 ifeq ($(ARCHIVE),1)
 PROGS += bsdtar bsdunzip
@@ -69,6 +69,15 @@ $(B)/winfont.h: ../tools/winfont.py ../../third_party/terminus/ter-u16n.bdf
 	python3 ../tools/winfont.py ../../third_party/terminus/ter-u16n.bdf > $@
 $(B)/winsrv.o: winsrv.c winproto.h gui/guievent.h ushm.h ../input.h ../keymap.h $(B)/winfont.h
 $(B)/win.o: win.c win.h winproto.h gui/guievent.h ushm.h
+# the terminal window (chapter "The Terminal Window", lit/winterm.nw): no LVGL, only libwin; the fonts are made from the BDF files of Terminus at build time
+$(B)/termfont.h: ../tools/termfont.py ../../third_party/terminus/ter-u16n.bdf ../../third_party/terminus/ter-u32n.bdf
+	mkdir -p $(B)
+	python3 ../tools/termfont.py ../../third_party/terminus/ter-u16n.bdf ../../third_party/terminus/ter-u32n.bdf > $@
+$(B)/winterm.o: winterm.c win.h winproto.h termcore.h ulixpty.h ../keymap.h $(B)/termfont.h
+$(B)/winterm.elf: $(B)/winterm.o $(B)/win.o musl.ld ../tools/mark_musl.py
+	$(CC) -static -nostdlib -nostartfiles -mno-outline-atomics -z max-page-size=4096 -z noexecstack -T musl.ld -o $@ \
+	  $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(B)/winterm.o $(B)/win.o $(SYSROOT)/lib/libc.a -lgcc $(SYSROOT)/lib/crtn.o
+	python3 ../tools/mark_musl.py $@
 
 # C++ (issue #43, section "C++ without a C++ library" of lit/libc.nw): no exceptions and no RTTI, because there is no C++ ABI library yet. The
 # program is linked with the compiler's crtbegin.o/crtend.o, which register the call-frame tables (.eh_frame) with the unwinder of libgcc.
