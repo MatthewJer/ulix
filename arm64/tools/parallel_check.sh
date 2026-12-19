@@ -54,6 +54,7 @@ JOBLIST=(
   "gui|the window server winsrv and the LVGL client wintest on a screen with a USB mouse and keyboard: frames, move, resize, click, German umlauts, focus, Alt+Tab, Alt+F4, the console back (TCP ports 47800, 47801)|gui|virt||256"
   "desktop|the desktop: startx starts winsrv, desktop and panel; start menu, task buttons, desktop icons, Log out, a crashed panel is restarted (TCP ports 47820, 47821)|desktop|virt||256"
   "winterm|the terminal window winterm: text read off the screen dump, ls, Ctrl+C, history, resize to 100x30, nano, scroll-back, two windows, closing ends the shell (TCP ports 47840, 47841)|winterm|virt||256"
+  "files|the file manager /musl/files: operations on the host, then in qemu with a USB mouse, keyboard and stick: listing, folders, new folder, copy, paste, delete, rename, menu, move to a stick, eject, pulled stick (TCP ports 47860, 47861)|files|virt||256"
   "guikernel|kernel parts of the window server: shared memory, 64 sockets, owner of keyboard and screen, keymap (virt and raspi4b)|guikernel|virt||128"
   "dtram|memory banks of the device trees of 1 to 8 GByte Pis (on the host)|dtram|host||128"
   "daemon|services: service and daemon, /etc/rc.d, pid file, a daemon on its own terminal, started at boot by rc.conf|daemon|virt||128"
@@ -122,6 +123,7 @@ if [ "$1" = "--job" ]; then
         gui) python3 tools/gui_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         desktop) python3 tools/desktop_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         winterm) python3 tools/winterm_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        files) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/files_test tools/files_test.c && gen/files_test && python3 tools/files_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
         guikernel) { mkdir -p gen && cc -Wall -Werror -o gen/keymap_test tools/keymap_test.c && gen/keymap_test && python3 tools/gui_kernel_test.py ulix-shell.bin $DISK kernel8-shell.img sd.img; } > "$log" 2>&1 ;;
         dtram) sh tools/dt_host_test.sh > "$log" 2>&1 ;;
       esac

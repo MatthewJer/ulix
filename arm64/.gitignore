@@ -243,3 +243,5 @@ libc/panel.c
 libc/startx.c
 etc/startx.conf
 libc/winterm.c
+libc/files.c
+libc/files_ops.h

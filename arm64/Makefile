@@ -47,9 +47,9 @@ endif
 # under /usr/share. make GUI=0 leaves it out; the default is GUI=1 when the submodule lvgl is checked out, GUI=0 when it is not (so a clone without it still builds)
 GUI ?= $(if $(wildcard ../third_party/lvgl/lvgl.h),1,0)
 ifeq ($(GUI),1)
-MUSL_NAMES += lvtest wintest desktop panel
+MUSL_NAMES += lvtest wintest desktop panel files
 GUI_LINKS = --link=/bin/startx=/musl/startx
-GUI_DISK_FILES = --mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/fonts --mkdir=/usr/share/licenses \
+GUI_DISK_FILES = --mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/fonts --mkdir=/usr/share/licenses \ /etc/openwith.conf=etc/openwith.conf
                  /usr/share/fonts/OpenSans-Regular.ttf=../third_party/opensans/OpenSans-Regular.ttf /usr/share/fonts/OpenSans-Bold.ttf=../third_party/opensans/OpenSans-Bold.ttf \
                  /usr/share/licenses/OpenSans-OFL.txt=../third_party/opensans/OFL.txt /usr/share/licenses/lvgl-LICENCE.txt=../third_party/lvgl/LICENCE.txt \
                  $(if $(wildcard ../third_party/bootstrap-icons/LICENSE),/usr/share/licenses/bootstrap-icons-LICENSE=../third_party/bootstrap-icons/LICENSE)
@@ -558,6 +558,12 @@ gui-test: ulix-shell.bin $(DISK)
 .PHONY: winterm-test
 winterm-test: ulix-shell.bin $(DISK)
 	QEMU_PORT=$${QEMU_PORT:-47840} python3 tools/winterm_test.py ulix-shell.bin $(DISK)
+# The file manager (chapter "The File Manager" of lit/files.nw): the operations of libc/files_ops.h on the host, then /musl/files in qemu with screen dumps
+.PHONY: files-test
+files-test: ulix-shell.bin $(DISK)
+	mkdir -p $(GENDIR)
+	cc -Wall -Werror -Ilibc -o $(GENDIR)/files_test tools/files_test.c && $(GENDIR)/files_test
+	QEMU_PORT=$${QEMU_PORT:-47860} python3 tools/files_test.py ulix-shell.bin $(DISK)
 
 # the pool of pseudo terminals (chapter "Servers as programs"): two shells at once on pairs, sizes, SIGWINCH, hang-up (qemu virt, an ordinary user)
 pty-test: ulix-shell.bin $(DISK)

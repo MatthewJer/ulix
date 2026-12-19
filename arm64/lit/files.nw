@@ -1,0 +1,1579 @@
+\chapter{The File Manager}
+\label{ch:files}
+
+The desktop of milestone M6 needs a program that shows directories, the sticks under [[/Volumes]], and lets the user copy, move, rename and delete (section 85.6 of [[ARM64-PORT.md]] is the design,
+issue \#90). [[/musl/files]] is an LVGL client of the window server (chapters \ref{ch:gui} and \ref{ch:winsrv}). It is split in two so that the interesting part can be tested without a screen:
+
+\begin{itemize}
+\item \textbf{[[files_ops.h]]} is plain C and the standard library only: paths, human readable sizes, reading and sorting a directory, the icon of a file, the table of programs for suffixes
+([[/etc/openwith.conf]]), and the \emph{job}, the way to copy, move and delete trees in small steps. [[tools/files_test.c]] (\texttt{make files-test}) includes it and runs it on the host.
+\item \textbf{[[files.c]]} is the window: it only shows what the header computes and calls the header when the user acts.
+\end{itemize}
+
+\section{Operations without a screen}
+\label{sec:files:ops}
+
+\textbf{Jobs.} A copy of a directory can take minutes on a USB stick, and a client has one thread. A \emph{job} therefore is a list of small items made \emph{first} (make a directory, copy a file,
+remove a file, remove a directory); [[fo_job_step]] does one item, or one 64~KByte block of a file, and says whether there is more. The window calls it from a timer and stays alive between the steps;
+the test calls it in a loop. A \emph{move} tries [[rename]] first. The root file system (Minix) cannot rename across to a FAT stick and cannot rename directories at all, so any failure except
+``no such file'' falls back to copy items followed by delete items of the same source. Nothing is overwritten: an existing target is an error (\texttt{EEXIST}), except for a paste into the
+\emph{same} directory, which makes a new name (\texttt{a (copy).txt}).
+
+<<libc/files_ops.h>>=
+/* The file operations of the file manager (chapter "The File Manager", lit/files.nw): plain C, so that tools/files_test.c runs the same code on the host. */
+#ifndef FILES_OPS_H
+#define FILES_OPS_H
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <unistd.h>
+
+#define FO_PATH 1024
+#define FO_NAME 256
+
+/* --- paths --- */
+
+static void fo_join (char *out, size_t size, const char *dir, const char *name) {
+  snprintf (out, size, "%s%s%s", dir, (dir[0] == 0 || strcmp (dir, "/") == 0) ? "" : "/", name);
+}
+
+static void fo_normalize (char *path) {                  /* in place: no //, no ., .. resolved; the result is "/" at least */
+  char out[FO_PATH];  size_t n = 0;  const char *p = path;
+  out[0] = 0;
+  while (*p) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    const char *end = p;
+    while (*end && *end != '/') end++;
+    size_t len = end - p;
+    if (len == 1 && p[0] == '.') { }
+    else if (len == 2 && p[0] == '.' && p[1] == '.') { while (n > 0 && out[n - 1] != '/') n--;  if (n > 0) n--;  out[n] = 0; }
+    else if (n + 1 + len < sizeof out) { out[n++] = '/';  memcpy (out + n, p, len);  n += len;  out[n] = 0; }
+    p = end;
+  }
+  strcpy (path, n ? out : "/");
+}
+
+static void fo_absolute (char *out, size_t size, const char *cwd, const char *path) {
+  if (path[0] == '/') snprintf (out, size, "%s", path);
+  else fo_join (out, size, cwd, path);
+  fo_normalize (out);
+}
+
+static const char *fo_basename (const char *path) { const char *s = strrchr (path, '/');  return s ? s + 1 : path; }
+
+static void fo_parent (const char *path, char *out, size_t size) {
+  snprintf (out, size, "%s", path);
+  fo_normalize (out);
+  char *s = strrchr (out, '/');
+  if (s == out) out[1] = 0; else if (s) *s = 0;
+}
+
+static int fo_is_inside (const char *path, const char *dir) {      /* path is dir or below it */
+  size_t n = strlen (dir);
+  if (strcmp (dir, "/") == 0) return 1;
+  return strncmp (path, dir, n) == 0 && (path[n] == 0 || path[n] == '/');
+}
+
+static int fo_valid_name (const char *name) {
+  return name[0] && !strchr (name, '/') && strcmp (name, ".") && strcmp (name, "..") && strlen (name) < FO_NAME - 1;
+}
+
+/* --- sizes and times --- */
+
+static void fo_human_size (char *out, size_t size, unsigned long long bytes) {
+  static const char *unit[] = { "B", "KB", "MB", "GB", "TB" };
+  int u = 0;  unsigned long long div = 1;
+  while (u < 4 && bytes / div >= 1024) { div *= 1024;  u++; }
+  if (u == 0) snprintf (out, size, "%llu B", bytes);
+  else snprintf (out, size, "%llu.%llu %s", bytes / div, (bytes * 10 / div) % 10, unit[u]);
+}
+
+static void fo_format_time (char *out, size_t size, time_t t) {   /* UTC: the system has no time zones */
+  struct tm tm;
+  if (t == 0 || !gmtime_r (&t, &tm)) { snprintf (out, size, "-");  return; }
+  snprintf (out, size, "%04d-%02d-%02d %02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+}
+
+/* --- reading and sorting a directory --- */
+
+struct fo_entry { char name[FO_NAME]; int is_dir, is_link, is_exec; unsigned long long size; time_t mtime; mode_t mode; };
+struct fo_list { struct fo_entry *e; int n, cap; };
+
+static void fo_list_free (struct fo_list *l) { free (l->e);  l->e = 0;  l->n = l->cap = 0; }
+
+static int fo_read_dir (struct fo_list *l, const char *path, int show_hidden) {   /* 0, or -1 with errno */
+  DIR *d = opendir (path);
+  if (!d) return -1;
+  l->n = 0;
+  struct dirent *de;
+  while ((de = readdir (d))) {
+    if (!strcmp (de->d_name, ".") || !strcmp (de->d_name, "..")) continue;
+    if (!show_hidden && de->d_name[0] == '.') continue;
+    if (l->n == l->cap) {
+      int cap = l->cap ? l->cap * 2 : 64;
+      struct fo_entry *e = realloc (l->e, cap * sizeof *e);
+      if (!e) { closedir (d);  errno = ENOMEM;  return -1; }
+      l->e = e;  l->cap = cap;
+    }
+    struct fo_entry *e = &l->e[l->n];
+    memset (e, 0, sizeof *e);
+    snprintf (e->name, sizeof e->name, "%s", de->d_name);
+    char full[FO_PATH];  struct stat st;
+    fo_join (full, sizeof full, path, e->name);
+    if (lstat (full, &st) != 0) continue;                   /* gone meanwhile */
+    e->is_link = S_ISLNK (st.st_mode);
+    if (e->is_link && stat (full, &st) != 0) memset (&st, 0, sizeof st);
+    e->is_dir = S_ISDIR (st.st_mode);
+    e->size = e->is_dir ? 0 : (unsigned long long) st.st_size;
+    e->mtime = st.st_mtime;  e->mode = st.st_mode;
+    e->is_exec = S_ISREG (st.st_mode) && (st.st_mode & 0111);
+    l->n++;
+  }
+  closedir (d);
+  return 0;
+}
+
+static int fo_namecmp (const char *a, const char *b) {    /* case-blind, and file2 comes before file10 */
+  while (*a && *b) {
+    if (isdigit ((unsigned char) *a) && isdigit ((unsigned char) *b)) {
+      const char *x = a, *y = b;
+      while (*x == '0') x++;
+      while (*y == '0') y++;
+      const char *ex = x, *ey = y;
+      while (isdigit ((unsigned char) *ex)) ex++;
+      while (isdigit ((unsigned char) *ey)) ey++;
+      if (ex - x != ey - y) return (ex - x) < (ey - y) ? -1 : 1;
+      int c = strncmp (x, y, ex - x);
+      if (c) return c < 0 ? -1 : 1;
+      a = ex;  b = ey;
+      continue;
+    }
+    int ca = tolower ((unsigned char) *a), cb = tolower ((unsigned char) *b);
+    if (ca != cb) return ca < cb ? -1 : 1;
+    a++;  b++;
+  }
+  if (*a || *b) return *a ? 1 : -1;
+  return 0;
+}
+
+static int fo_compare (const void *pa, const void *pb) {  /* folders first, then by name */
+  const struct fo_entry *x = pa, *y = pb;
+  if (x->is_dir != y->is_dir) return y->is_dir - x->is_dir;
+  int c = fo_namecmp (x->name, y->name);
+  return c ? c : strcmp (x->name, y->name);
+}
+
+static void fo_sort (struct fo_list *l) { if (l->n > 1) qsort (l->e, l->n, sizeof *l->e, fo_compare); }
+
+/* --- the icon of a file --- */
+
+enum { FO_FILE, FO_DIR, FO_TEXT, FO_IMAGE, FO_AUDIO, FO_ARCHIVE, FO_CODE, FO_EXEC };
+
+static void fo_suffix (const char *name, char *out, size_t size) {   /* lower case, without the dot; "" if none */
+  const char *dot = strrchr (name, '.');
+  size_t i = 0;
+  out[0] = 0;
+  if (!dot || dot == name || !dot[1]) return;
+  for (dot++; *dot && i + 1 < size; dot++) out[i++] = tolower ((unsigned char) *dot);
+  out[i] = 0;
+}
+
+static int fo_in_list (const char *s, const char *list) {            /* list: " txt c h " */
+  char key[32];
+  snprintf (key, sizeof key, " %s ", s);
+  return s[0] && strstr (list, key) != 0;
+}
+
+static int fo_kind (const struct fo_entry *e) {
+  char s[24];
+  if (e->is_dir) return FO_DIR;
+  fo_suffix (e->name, s, sizeof s);
+  if (fo_in_list (s, " txt c h py md nw conf log cfg ini csv tex rc "))      return FO_TEXT;
+  if (fo_in_list (s, " ppm png jpg jpeg bmp gif "))                          return FO_IMAGE;
+  if (fo_in_list (s, " wav mp3 ogg flac "))                                  return FO_AUDIO;
+  if (fo_in_list (s, " tar gz tgz zip bz2 xz zst "))                         return FO_ARCHIVE;
+  if (fo_in_list (s, " sh js html css cc cpp S ld mk "))                     return FO_CODE;
+  if (e->is_exec) return FO_EXEC;
+  return FO_FILE;
+}
+
+static const char *fo_icon_name (int kind, int is_volume) {
+  switch (kind) {
+  case FO_DIR:     return is_volume ? "usb-drive" : "folder";
+  case FO_TEXT:    return "file-earmark-text";
+  case FO_IMAGE:   return "file-earmark-image";
+  case FO_AUDIO:   return "file-earmark-music";
+  case FO_ARCHIVE: return "file-earmark-zip";
+  case FO_CODE:    return "file-earmark-code";
+  case FO_EXEC:    return "terminal";
+  default:         return "file-earmark";
+  }
+}
+
+/* --- /etc/openwith.conf: lines "suffix command args"; "suffix none" is no program; # starts a comment --- */
+
+struct fo_openwith { struct { char suffix[16]; char cmd[200]; } rule[64]; int n; };
+
+static void fo_openwith_parse (struct fo_openwith *o, const char *text) {
+  o->n = 0;
+  while (*text && o->n < 64) {
+    char line[256];  size_t n = 0;
+    while (*text && *text != '\n') { if (n < sizeof line - 1) line[n++] = *text;  text++; }
+    if (*text) text++;
+    line[n] = 0;
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '#' || !*p) continue;
+    char *sp = p;
+    while (*sp && *sp != ' ' && *sp != '\t') sp++;
+    if (!*sp) continue;
+    *sp++ = 0;
+    while (*sp == ' ' || *sp == '\t') sp++;
+    char *end = sp + strlen (sp);
+    while (end > sp && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) *--end = 0;
+    if (!*sp) continue;
+    for (char *c = p; *c; c++) *c = tolower ((unsigned char) *c);
+    snprintf (o->rule[o->n].suffix, sizeof o->rule[0].suffix, "%s", p);
+    snprintf (o->rule[o->n].cmd, sizeof o->rule[0].cmd, "%s", strcmp (sp, "none") ? sp : "");
+    o->n++;
+  }
+}
+
+static int fo_openwith_load (struct fo_openwith *o, const char *path) {
+  char text[4096];
+  int fd = open (path, O_RDONLY);
+  o->n = 0;
+  if (fd < 0) return -1;
+  ssize_t r = read (fd, text, sizeof text - 1);
+  close (fd);
+  if (r < 0) return -1;
+  text[r] = 0;
+  fo_openwith_parse (o, text);
+  return 0;
+}
+
+static const char *fo_openwith_find (const struct fo_openwith *o, const char *filename) {   /* NULL: no program */
+  char s[24];
+  fo_suffix (filename, s, sizeof s);
+  for (int i = 0; i < o->n; i++)
+    if (s[0] && !strcmp (o->rule[i].suffix, s)) return o->rule[i].cmd[0] ? o->rule[i].cmd : 0;
+  return 0;
+}
+
+/* --- names that do not exist yet --- */
+
+static void fo_unique_name (const char *dir, const char *name, int copy, char *out, size_t size) {
+  char stem[FO_NAME], ext[FO_NAME], full[FO_PATH];  struct stat st;
+  const char *dot = strrchr (name, '.');
+  if (dot && dot != name) { snprintf (stem, sizeof stem, "%.*s", (int) (dot - name), name);  snprintf (ext, sizeof ext, "%s", dot); }
+  else { snprintf (stem, sizeof stem, "%s", name);  ext[0] = 0; }
+  snprintf (out, size, "%s", name);
+  for (int i = 1; i < 1000; i++) {
+    fo_join (full, sizeof full, dir, out);
+    if (lstat (full, &st) != 0) return;
+    if (copy) { if (i == 1) snprintf (out, size, "%s (copy)%s", stem, ext);  else snprintf (out, size, "%s (copy %d)%s", stem, i, ext); }
+    else snprintf (out, size, "%s (%d)%s", stem, i + 1, ext);
+  }
+}
+
+/* --- jobs --- */
+
+enum { FO_MKDIR = 1, FO_COPYFILE, FO_UNLINK, FO_RMDIR };
+#define FO_CHUNK 65536
+
+struct fo_item { int kind; char *src, *dst; unsigned long long size; mode_t mode; };
+struct fo_job {
+  struct fo_item *item;  int n, cap, cur;
+  int in, out;                                       /* the files of the copy in progress */
+  unsigned long long done, total;                    /* bytes copied, bytes to copy */
+  int error;  char error_path[FO_PATH];              /* errno and the path it is about */
+  int moved;                                         /* sources that rename did at once */
+  char *buf;
+};
+
+static int fo_no_rename;                             /* the tests set it: pretend that rename never works (another file system) */
+
+static void fo_job_init (struct fo_job *j) { memset (j, 0, sizeof *j);  j->in = j->out = -1; }
+
+static int fo_fail (struct fo_job *j, int err, const char *path) {
+  j->error = err;  snprintf (j->error_path, sizeof j->error_path, "%s", path);  errno = err;  return -1;
+}
+
+static int fo_add (struct fo_job *j, int kind, const char *src, const char *dst, unsigned long long size, mode_t mode) {
+  if (j->n == j->cap) {
+    int cap = j->cap ? j->cap * 2 : 64;
+    struct fo_item *p = realloc (j->item, cap * sizeof *p);
+    if (!p) return fo_fail (j, ENOMEM, src ? src : dst);
+    j->item = p;  j->cap = cap;
+  }
+  struct fo_item *it = &j->item[j->n++];
+  it->kind = kind;  it->src = src ? strdup (src) : 0;  it->dst = dst ? strdup (dst) : 0;  it->size = size;  it->mode = mode;
+  if (kind == FO_COPYFILE) j->total += size;
+  return 0;
+}
+
+static void fo_job_free (struct fo_job *j) {
+  if (j->in >= 0) close (j->in);
+  if (j->out >= 0) close (j->out);
+  for (int i = 0; i < j->n; i++) { free (j->item[i].src);  free (j->item[i].dst); }
+  free (j->item);  free (j->buf);
+  fo_job_init (j);
+}
+
+static void fo_job_cancel (struct fo_job *j) {        /* the half written file goes away */
+  if (j->out >= 0 && j->cur < j->n) { close (j->out);  j->out = -1;  unlink (j->item[j->cur].dst); }
+  fo_job_free (j);
+}
+
+static int fo_walk_copy (struct fo_job *j, const char *src, const char *dst) {      /* folders before what is in them */
+  struct stat st;
+  if (lstat (src, &st) != 0) return fo_fail (j, errno, src);
+  if (S_ISDIR (st.st_mode)) {
+    if (fo_add (j, FO_MKDIR, src, dst, 0, st.st_mode) != 0) return -1;
+    DIR *d = opendir (src);
+    if (!d) return fo_fail (j, errno, src);
+    struct dirent *de;
+    while ((de = readdir (d))) {
+      char s[FO_PATH], t[FO_PATH];
+      if (!strcmp (de->d_name, ".") || !strcmp (de->d_name, "..")) continue;
+      fo_join (s, sizeof s, src, de->d_name);  fo_join (t, sizeof t, dst, de->d_name);
+      if (fo_walk_copy (j, s, t) != 0) { closedir (d);  return -1; }
+    }
+    closedir (d);
+  } else if (S_ISREG (st.st_mode)) return fo_add (j, FO_COPYFILE, src, dst, st.st_size, st.st_mode);
+  return 0;                                          /* devices, sockets, links: not copied */
+}
+
+static int fo_walk_delete (struct fo_job *j, const char *path) {                    /* what is in a folder before the folder */
+  struct stat st;
+  if (lstat (path, &st) != 0) return fo_fail (j, errno, path);
+  if (S_ISDIR (st.st_mode)) {
+    DIR *d = opendir (path);
+    if (!d) return fo_fail (j, errno, path);
+    struct dirent *de;
+    while ((de = readdir (d))) {
+      char s[FO_PATH];
+      if (!strcmp (de->d_name, ".") || !strcmp (de->d_name, "..")) continue;
+      fo_join (s, sizeof s, path, de->d_name);
+      if (fo_walk_delete (j, s) != 0) { closedir (d);  return -1; }
+    }
+    closedir (d);
+    return fo_add (j, FO_RMDIR, path, 0, 0, 0);
+  }
+  return fo_add (j, FO_UNLINK, path, 0, 0, 0);
+}
+
+static int fo_job_delete (struct fo_job *j, const char *path) { return fo_walk_delete (j, path); }
+
+/* where does src go in dstdir? A name that exists is an error, except in the folder of the source itself */
+static int fo_target (struct fo_job *j, const char *src, const char *dstdir, int same_dir_copy, char *dst, size_t size) {
+  struct stat st;
+  char parent[FO_PATH];
+  const char *base = fo_basename (src);
+  fo_parent (src, parent, sizeof parent);
+  fo_join (dst, size, dstdir, base);
+  if (lstat (src, &st) != 0) return fo_fail (j, errno, src);
+  if (S_ISDIR (st.st_mode) && fo_is_inside (dstdir, src)) return fo_fail (j, EINVAL, src);   /* a folder into itself */
+  if (lstat (dst, &st) == 0) {
+    if (same_dir_copy && strcmp (parent, dstdir) == 0) { char n[FO_NAME]; fo_unique_name (dstdir, base, 1, n, sizeof n);  fo_join (dst, size, dstdir, n);  return 0; }
+    return fo_fail (j, EEXIST, dst);
+  }
+  return 0;
+}
+
+static int fo_job_copy (struct fo_job *j, const char *src, const char *dstdir) {
+  char dst[FO_PATH];
+  if (fo_target (j, src, dstdir, 1, dst, sizeof dst) != 0) return -1;
+  return fo_walk_copy (j, src, dst);
+}
+
+/* rename or move src to the exact name dst: rename if the file system can, else copy and delete (the Minix disk cannot rename a folder, and nothing crosses to a stick) */
+static int fo_job_relocate (struct fo_job *j, const char *src, const char *dst) {
+  int r = fo_no_rename ? (errno = EXDEV, -1) : rename (src, dst);
+  if (r == 0) { j->moved++;  return 0; }
+  if (errno == ENOENT) return fo_fail (j, ENOENT, src);
+  if (fo_walk_copy (j, src, dst) != 0) return -1;                                   /* another file system, or a folder on the Minix disk */
+  return fo_walk_delete (j, src);
+}
+
+static int fo_job_move (struct fo_job *j, const char *src, const char *dstdir) {
+  char dst[FO_PATH], parent[FO_PATH];
+  fo_parent (src, parent, sizeof parent);
+  if (strcmp (parent, dstdir) == 0) return 0;                                       /* moved to where it is */
+  if (fo_target (j, src, dstdir, 0, dst, sizeof dst) != 0) return -1;
+  return fo_job_relocate (j, src, dst);
+}
+
+static int fo_job_step (struct fo_job *j) {           /* 1: more to do, 0: finished, -1: error (j->error) */
+  if (j->error) return -1;
+  if (j->cur >= j->n) return 0;
+  struct fo_item *it = &j->item[j->cur];
+  switch (it->kind) {
+  case FO_MKDIR:
+    if (mkdir (it->dst, (it->mode & 0777) | 0700) != 0 && errno != EEXIST) return fo_fail (j, errno, it->dst);
+    j->cur++;
+    break;
+  case FO_UNLINK:
+    if (unlink (it->src) != 0) return fo_fail (j, errno, it->src);
+    j->cur++;
+    break;
+  case FO_RMDIR:
+    if (rmdir (it->src) != 0) return fo_fail (j, errno, it->src);
+    j->cur++;
+    break;
+  case FO_COPYFILE: {
+    if (!j->buf && !(j->buf = malloc (FO_CHUNK))) return fo_fail (j, ENOMEM, it->src);
+    if (j->in < 0) {
+      j->in = open (it->src, O_RDONLY);
+      if (j->in < 0) return fo_fail (j, errno, it->src);
+      j->out = open (it->dst, O_WRONLY | O_CREAT | O_EXCL, (it->mode & 0777) | 0600);
+      if (j->out < 0) { int e = errno;  close (j->in);  j->in = -1;  return fo_fail (j, e, it->dst); }
+    }
+    ssize_t r = read (j->in, j->buf, FO_CHUNK);
+    if (r < 0) { int e = errno;  close (j->in);  close (j->out);  j->in = j->out = -1;  unlink (it->dst);  return fo_fail (j, e, it->src); }
+    if (r == 0) {
+      close (j->in);  j->in = -1;
+      int c = close (j->out);  j->out = -1;
+      if (c != 0) { int e = errno;  unlink (it->dst);  return fo_fail (j, e, it->dst); }
+      j->cur++;
+      break;
+    }
+    for (ssize_t off = 0; off < r; ) {
+      ssize_t w = write (j->out, j->buf + off, r - off);
+      if (w <= 0) { int e = errno ? errno : ENOSPC;  close (j->in);  close (j->out);  j->in = j->out = -1;  unlink (it->dst);  return fo_fail (j, e, it->dst); }
+      off += w;
+    }
+    j->done += r;
+    break; }
+  }
+  return (j->cur < j->n || j->in >= 0) ? 1 : 0;
+}
+
+static const char *fo_error_text (int err) {
+  switch (err) {
+  case EACCES: case EPERM: return "Permission denied";
+  case ENOSPC:             return "No space left on the device";
+  case EEXIST:             return "A file with this name already exists";
+  case ENOENT:             return "No such file or folder";
+  case EINVAL:             return "A folder cannot be copied into itself";
+  case ENAMETOOLONG:       return "The name is too long";
+  case ENOTEMPTY:          return "The folder is not empty";
+  case EROFS:              return "The disk is read-only";
+  default:                 return strerror (err);
+  }
+}
+
+static void fo_job_message (const struct fo_job *j, char *out, size_t size) {
+  snprintf (out, size, "%s: %s", fo_basename (j->error_path), fo_error_text (j->error));
+}
+#endif
+@
+
+\section{The window}
+\label{sec:files:window}
+
+[[files [-l logfile] [folder]]] opens a window of 820$\times$560 pixels (client area). Everything is laid out from a few constants, so that the test can compute where to click:
+the toolbar is 44 pixels high (buttons of 34$\times$34 at $x = 8, 46, 84, 122$: back, forward, up, home; at the right end the view switch, new folder and delete, each 38 pixels wide),
+the sidebar is 180 pixels wide, a row of the list is 28 pixels high, a cell of the icon view is 100$\times$92, and the status bar is 26 pixels high.
+
+\textbf{A long list stays cheap.} The list does \emph{not} make a widget per entry. It makes enough \emph{slots} for the visible part (plus two rows), and a slot is moved and filled again
+whenever the list scrolls ([[bind]]); an invisible \emph{spacer} gives the scroll area its full height. 500 entries cost the same as 20. List view and icon view are the same code: the list view
+has one column and cells as wide as the window.
+
+\textbf{Keys.} The window has no widget that takes the keyboard except the path bar and the rename field, which join LVGL's focus group only while they are edited ([[text_begin]]). All other keys
+arrive in the message hook of [[lvwin]] before LVGL sees them; the hook knows the shortcuts. A click outside the field being edited ends the edit.
+
+\textbf{Opening a file.} [[/etc/openwith.conf]] maps a suffix to a command. The command runs in a terminal window ([[/musl/winterm -e command file]]) unless it starts with [[@]] (a program with a window of its own).
+If [[winterm]] does not exist (yet), the command is started directly. A file without an entry says ``No program for this file''.
+
+\textbf{Sticks.} Once a second the program reads [[/Volumes]]; a change rebuilds the \emph{Devices} part of the sidebar. The eject button asks the kernel the same question as the program [[eject]]
+(system call 640, operation~4, with the source name that operation~1 gives for the mount point). A folder that vanishes (a stick pulled out) sends the window back to [[/]].
+
+<<libc/files.c>>=
+#include <signal.h>
+#include <stdarg.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
+#include "lvwin.h"
+#include "files_ops.h"
+
+#define TB_H 44
+#define SIDE_W 180
+#define STATUS_H 26
+#define ROW_H 28
+#define CELL_W 100
+#define CELL_H 92
+
+#define C_BG       lv_color_hex (0x1e1f22)
+#define C_PANEL    lv_color_hex (0x2b2d31)
+#define C_LINE     lv_color_hex (0x3a3d42)
+#define C_TEXT     lv_color_hex (0xe1e3e6)
+#define C_DIM      lv_color_hex (0x8e939b)
+#define C_ACCENT   lv_color_hex (0x2d6cdf)
+#define C_PRESS    lv_color_hex (0x44474e)
+
+struct mount_args { int op, index; char a[64], b[256], out[256]; };       /* the same as in userland/arm64-extra.h */
+
+static struct lvwin *lw;
+static FILE *logfile;
+static char cwd[FO_PATH];
+static struct fo_list list;
+static unsigned char *sel;                                  /* one flag per entry */
+static int anchor = -1, last_click = -1;
+static uint32_t last_click_ms;
+static time_t dir_mtime;
+static char hist[32][FO_PATH];
+static int hist_n, hist_pos;
+static int icon_view, show_hidden;
+static struct fo_openwith ow;
+static char **clip;  static int nclip, clip_cut;
+static unsigned mods;                                       /* the modifier keys of the last input event */
+
+#define KM_CTRL  0x11
+#define KM_SHIFT 0x22
+#define KM_ALT   0x04
+
+static void say (const char *fmt, ...) {
+  va_list ap;  char line[400];
+  va_start (ap, fmt);  vsnprintf (line, sizeof line, fmt, ap);  va_end (ap);
+  printf ("files: %s\n", line);  fflush (stdout);
+  if (logfile) { fprintf (logfile, "files: %s\n", line);  fflush (logfile); }
+}
+
+/* --- widgets that several parts use --- */
+
+struct slot { lv_obj_t *obj, *icon, *name, *size, *date; int index; };
+static struct slot *pool;  static int npool, cols = 1, cellw, cellh = ROW_H;
+static lv_obj_t *view, *spacer, *header, *pathbar, *side, *status_l, *status_r, *tb_back, *tb_fwd, *tb_up, *tb_home, *tb_view, *tb_icon_view;
+static lv_obj_t *back_icon, *fwd_icon;
+static const lv_font_t *ui_font;                                /* the layers above the window do not get the font of the theme */
+static lv_obj_t *menu_back, *dlg_back, *dlg_bar, *dlg_text, *edit_ta;
+static void (*dlg_ok) (void);
+
+static lv_obj_t *plain (lv_obj_t *parent) {
+  lv_obj_t *o = lv_obj_create (parent);
+  lv_obj_remove_style_all (o);
+  lv_obj_remove_flag (o, LV_OBJ_FLAG_SCROLLABLE);
+  return o;
+}
+static lv_obj_t *text (lv_obj_t *parent, const char *s, lv_color_t c) {
+  lv_obj_t *l = lv_label_create (parent);
+  lv_label_set_text (l, s);
+  lv_obj_set_style_text_color (l, c, 0);
+  return l;
+}
+static lv_obj_t *icon (lv_obj_t *parent, const char *name, int px, lv_color_t c) {
+  lv_obj_t *img = lv_image_create (parent);
+  lv_image_set_src (img, lvicon (name, px));
+  lvport_icon_color (img, c);
+  return img;
+}
+static lv_color_t kind_color (int kind, int vol) {
+  if (vol) return lv_color_hex (0x5ab0f0);
+  switch (kind) {
+  case FO_DIR: return lv_color_hex (0xf0b84a);   case FO_EXEC: return lv_color_hex (0x6fcf97);   case FO_IMAGE: return lv_color_hex (0xc58af9);
+  case FO_AUDIO: return lv_color_hex (0xf28b82); case FO_ARCHIVE: return lv_color_hex (0xe8a05c);  case FO_CODE: return lv_color_hex (0x7cc4f0);
+  default: return lv_color_hex (0xaab4c4);
+  }
+}
+/* a flat button: a square with an icon, which is a little lighter while it is pressed */
+static lv_obj_t *flat (lv_obj_t *parent, int w, int h, lv_event_cb_t cb, void *user) {
+  lv_obj_t *b = plain (parent);
+  lv_obj_set_size (b, w, h);
+  lv_obj_set_style_radius (b, 4, 0);
+  lv_obj_set_style_bg_color (b, C_PRESS, LV_STATE_PRESSED);
+  lv_obj_set_style_bg_opa (b, LV_OPA_COVER, LV_STATE_PRESSED);
+  lv_obj_add_flag (b, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb (b, cb, LV_EVENT_CLICKED, user);
+  return b;
+}
+static lv_obj_t *tool (lv_obj_t *parent, const char *name, lv_event_cb_t cb, void *user, lv_obj_t **img) {
+  lv_obj_t *b = flat (parent, 34, 34, cb, user);
+  lv_obj_t *i = icon (b, name, 20, C_TEXT);
+  lv_obj_center (i);
+  if (img) *img = i;
+  return b;
+}
+
+/* --- selection --- */
+
+static int sel_count (void) { int n = 0;  for (int i = 0; i < list.n; i++) n += sel[i];  return n; }
+static int first_selected (void) { for (int i = 0; i < list.n; i++) if (sel[i]) return i;  return -1; }
+static void path_of (int i, char *out, size_t size) { fo_join (out, size, cwd, list.e[i].name); }
+
+/* --- the list: slots --- */
+
+static void bind (void) {
+  if (!pool) return;
+  int row0 = lv_obj_get_scroll_y (view) / cellh;
+  if (row0 < 0) row0 = 0;
+  int in_volumes = strcmp (cwd, "/Volumes") == 0;
+  for (int k = 0; k < npool; k++) {
+    struct slot *s = &pool[k];
+    int i = row0 * cols + k;
+    s->index = i;
+    if (i >= list.n) { lv_obj_add_flag (s->obj, LV_OBJ_FLAG_HIDDEN);  continue; }
+    struct fo_entry *e = &list.e[i];
+    char buf[64];  int kind = fo_kind (e);
+    lv_obj_remove_flag (s->obj, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos (s->obj, (i % cols) * cellw, (i / cols) * cellh);
+    lv_obj_set_style_bg_opa (s->obj, sel[i] ? 110 : 0, 0);
+    lv_image_set_src (s->icon, lvicon (fo_icon_name (kind, in_volumes && e->is_dir), icon_view ? 48 : 24));
+    lvport_icon_color (s->icon, kind_color (kind, in_volumes && e->is_dir));
+    lv_label_set_text (s->name, e->name);
+    if (!icon_view) {
+      if (e->is_dir) buf[0] = 0; else fo_human_size (buf, sizeof buf, e->size);
+      lv_label_set_text (s->size, buf);
+      fo_format_time (buf, sizeof buf, e->mtime);
+      lv_label_set_text (s->date, buf);
+    }
+  }
+}
+
+static void status_update (void);
+static void open_entry (int i);
+static void select_only (int i);
+static void select_toggle (int i);
+static void select_range (int a, int b);
+
+static void on_item_click (lv_event_t *e) {
+  struct slot *s = lv_event_get_user_data (e);
+  int i = s->index;
+  if (i < 0 || i >= list.n) return;
+  uint32_t now = lv_tick_get ();
+  if (mods & KM_CTRL) { select_toggle (i);  anchor = i; }
+  else if ((mods & KM_SHIFT) && anchor >= 0) select_range (anchor, i);
+  else {
+    if (i == last_click && now - last_click_ms < 500) { last_click = -1;  select_only (i);  open_entry (i);  return; }
+    select_only (i);
+    anchor = i;
+  }
+  last_click = i;  last_click_ms = now;
+}
+
+static void on_view_click (lv_event_t *e) {                     /* empty space: nothing selected */
+  if (lv_event_get_target (e) != view) return;
+  memset (sel, 0, list.n);  anchor = -1;
+  bind ();
+  status_update ();
+}
+
+static void status_update (void);
+static void scroll_visible (int i);
+
+static void on_scroll (lv_event_t *e) { (void) e;  bind (); }
+
+static void make_pool (void) {
+  if (pool) { for (int k = 0; k < npool; k++) lv_obj_delete (pool[k].obj);  free (pool);  pool = 0;  npool = 0; }
+  int vw = lv_obj_get_content_width (view), vh = lv_obj_get_content_height (view);
+  if (vw < 50 || vh < 20) return;
+  cols = icon_view ? (vw / CELL_W > 0 ? vw / CELL_W : 1) : 1;
+  cellw = vw / cols;  cellh = icon_view ? CELL_H : ROW_H;
+  npool = (vh / cellh + 3) * cols;
+  pool = calloc (npool, sizeof *pool);
+  for (int k = 0; k < npool; k++) {
+    struct slot *s = &pool[k];
+    s->index = -1;
+    s->obj = plain (view);
+    lv_obj_set_size (s->obj, cellw, cellh);
+    lv_obj_set_style_bg_color (s->obj, C_ACCENT, 0);
+    lv_obj_set_style_radius (s->obj, 4, 0);
+    lv_obj_add_flag (s->obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb (s->obj, on_item_click, LV_EVENT_CLICKED, s);
+    if (icon_view) {
+      s->icon = icon (s->obj, "file-earmark", 48, C_TEXT);
+      lv_obj_set_pos (s->icon, (cellw - 48) / 2, 6);
+      s->name = text (s->obj, "", C_TEXT);
+      lv_label_set_long_mode (s->name, LV_LABEL_LONG_MODE_DOTS);
+      lv_obj_set_size (s->name, cellw - 8, 20);
+      lv_obj_set_pos (s->name, 4, 62);
+      lv_obj_set_style_text_align (s->name, LV_TEXT_ALIGN_CENTER, 0);
+    } else {
+      int name_w = cellw - 42 - 250;
+      s->icon = icon (s->obj, "file-earmark", 24, C_TEXT);
+      lv_obj_set_pos (s->icon, 10, 2);
+      s->name = text (s->obj, "", C_TEXT);
+      lv_label_set_long_mode (s->name, LV_LABEL_LONG_MODE_DOTS);
+      lv_obj_set_size (s->name, name_w, 20);
+      lv_obj_set_pos (s->name, 42, 4);
+      s->size = text (s->obj, "", C_DIM);
+      lv_obj_set_size (s->size, 80, 20);
+      lv_obj_set_pos (s->size, cellw - 250, 4);
+      lv_obj_set_style_text_align (s->size, LV_TEXT_ALIGN_RIGHT, 0);
+      s->date = text (s->obj, "", C_DIM);
+      lv_obj_set_pos (s->date, cellw - 150, 4);
+    }
+  }
+  int rows = (list.n + cols - 1) / cols;
+  lv_obj_set_size (spacer, 1, rows * cellh > 1 ? rows * cellh : 1);
+  bind ();
+}
+
+static void on_view_size (lv_event_t *e) {
+  static int w, h;
+  (void) e;
+  if (lv_obj_get_content_width (view) == w && lv_obj_get_content_height (view) == h) return;
+  w = lv_obj_get_content_width (view);  h = lv_obj_get_content_height (view);
+  make_pool ();
+}
+
+static void item_pos (int i, int *x, int *y) { *x = (i % cols) * cellw;  *y = (i / cols) * cellh; }
+
+static void scroll_visible (int i) {
+  int top = (i / cols) * cellh, vh = lv_obj_get_content_height (view), cur = lv_obj_get_scroll_y (view);
+  if (top < cur) lv_obj_scroll_to_y (view, top, LV_ANIM_OFF);
+  else if (top + cellh > cur + vh) lv_obj_scroll_to_y (view, top + cellh - vh, LV_ANIM_OFF);
+  bind ();
+}
+
+static void select_only (int i) {
+  memset (sel, 0, list.n);  sel[i] = 1;  bind ();  status_update ();
+  say ("select %s", list.e[i].name);
+}
+static void select_toggle (int i) { sel[i] ^= 1;  bind ();  status_update ();  say ("%s %s", sel[i] ? "select" : "unselect", list.e[i].name); }
+static void select_range (int a, int b) {
+  if (a > b) { int t = a; a = b; b = t; }
+  memset (sel, 0, list.n);
+  for (int i = a; i <= b; i++) sel[i] = 1;
+  bind ();  status_update ();
+  say ("select range %d", b - a + 1);
+}
+
+/* --- messages, questions, progress --- */
+
+static lv_obj_t *button (lv_obj_t *parent, const char *label, lv_event_cb_t cb) {
+  lv_obj_t *b = flat (parent, 90, 32, cb, 0);
+  lv_obj_set_style_bg_color (b, C_PANEL, 0);
+  lv_obj_set_style_bg_opa (b, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width (b, 1, 0);
+  lv_obj_set_style_border_color (b, C_LINE, 0);
+  lv_obj_t *l = text (b, label, C_TEXT);
+  lv_obj_center (l);
+  return b;
+}
+
+static void dialog_close (void) {
+  if (dlg_back) lv_obj_delete_async (dlg_back);
+  dlg_back = dlg_bar = dlg_text = 0;  dlg_ok = 0;
+}
+static void on_dlg_ok (lv_event_t *e) { (void) e;  void (*f) (void) = dlg_ok;  dialog_close ();  if (f) f (); }
+static void on_dlg_cancel (lv_event_t *e) { (void) e;  dialog_close (); }
+static void job_cancel_clicked (lv_event_t *e);
+
+/* a dark veil over the window that takes all clicks, and a panel in the middle */
+static lv_obj_t *dialog_open (const char *title, const char *msg, int h) {
+  dialog_close ();
+  lv_obj_t *top = lv_display_get_layer_top (lw->port.disp);
+  dlg_back = plain (top);
+  lv_obj_set_size (dlg_back, lv_pct (100), lv_pct (100));
+  lv_obj_set_style_bg_color (dlg_back, lv_color_black (), 0);
+  lv_obj_set_style_bg_opa (dlg_back, 120, 0);
+  lv_obj_add_flag (dlg_back, LV_OBJ_FLAG_CLICKABLE);
+  if (ui_font) lv_obj_set_style_text_font (dlg_back, ui_font, 0);
+  lv_obj_t *p = plain (dlg_back);
+  lv_obj_set_size (p, 400, h);
+  lv_obj_center (p);
+  lv_obj_set_style_bg_color (p, C_PANEL, 0);
+  lv_obj_set_style_bg_opa (p, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width (p, 1, 0);
+  lv_obj_set_style_border_color (p, C_LINE, 0);
+  lv_obj_set_style_radius (p, 6, 0);
+  lv_obj_t *t = text (p, title, C_TEXT);
+  const lv_font_t *bold = lvwin_font (16, 1);
+  if (bold) lv_obj_set_style_text_font (t, bold, 0);
+  lv_obj_set_pos (t, 16, 12);
+  dlg_text = text (p, msg, C_TEXT);
+  lv_label_set_long_mode (dlg_text, LV_LABEL_LONG_MODE_WRAP);
+  lv_obj_set_width (dlg_text, 368);
+  lv_obj_set_pos (dlg_text, 16, 44);
+  return p;
+}
+
+static void message (const char *fmt, ...) {
+  char s[400];
+  va_list ap;
+  va_start (ap, fmt);  vsnprintf (s, sizeof s, fmt, ap);  va_end (ap);
+  say ("message %s", s);
+  lv_obj_t *p = dialog_open ("Files", s, 150);
+  lv_obj_t *b = button (p, "OK", on_dlg_ok);
+  lv_obj_align (b, LV_ALIGN_BOTTOM_RIGHT, -16, -12);
+}
+
+static void ask (const char *title, const char *msg, const char *ok, void (*fn) (void)) {
+  say ("ask %s", title);
+  lv_obj_t *p = dialog_open (title, msg, 170);
+  lv_obj_t *b = button (p, ok, on_dlg_ok);
+  lv_obj_align (b, LV_ALIGN_BOTTOM_RIGHT, -16, -12);
+  lv_obj_t *c = button (p, "Cancel", on_dlg_cancel);
+  lv_obj_align (c, LV_ALIGN_BOTTOM_RIGHT, -116, -12);
+  dlg_ok = fn;
+}
+
+/* --- reading the folder --- */
+
+static void sidebar_update (void);
+static void toolbar_update (void);
+
+static void clear_list (void) { fo_list_free (&list);  free (sel);  sel = 0; }
+
+static int read_cwd (const char *path) {                        /* list and sort path into `list`; 0 or -1 with errno */
+  struct fo_list fresh = { 0 };
+  if (fo_read_dir (&fresh, path, show_hidden) != 0) { int e = errno;  fo_list_free (&fresh);  errno = e;  return -1; }
+  fo_sort (&fresh);
+  clear_list ();
+  list = fresh;
+  sel = calloc (list.n + 1, 1);
+  struct stat st;
+  dir_mtime = stat (path, &st) == 0 ? st.st_mtime : 0;
+  return 0;
+}
+
+static void show_folder (void) {
+  lv_textarea_set_text (pathbar, cwd);
+  char title[FO_PATH + 16];
+  snprintf (title, sizeof title, "%s - Files", strcmp (cwd, "/") ? fo_basename (cwd) : "/");
+  win_set_title (lw->win, title);
+  lv_obj_scroll_to_y (view, 0, LV_ANIM_OFF);
+  anchor = last_click = -1;
+  make_pool ();
+  status_update ();  toolbar_update ();  sidebar_update ();
+}
+
+static int load_dir (const char *path, int push) {
+  char abs[FO_PATH];  struct stat st;
+  fo_absolute (abs, sizeof abs, cwd[0] ? cwd : "/", path);
+  if (stat (abs, &st) != 0 || !S_ISDIR (st.st_mode)) { message ("Cannot open '%s': %s", abs, fo_error_text (errno ? errno : ENOTDIR));  return -1; }
+  if (read_cwd (abs) != 0) { message ("Cannot open '%s': %s", abs, fo_error_text (errno));  return -1; }
+  snprintf (cwd, sizeof cwd, "%s", abs);
+  if (push) {
+    if (hist_pos + 1 < 32) hist_pos++; else { memmove (hist[0], hist[1], 31 * FO_PATH);  }
+    snprintf (hist[hist_pos], FO_PATH, "%s", cwd);
+    hist_n = hist_pos + 1;
+  }
+  say ("dir %s %d", cwd, list.n);
+  show_folder ();
+  return 0;
+}
+
+static void reload_keep (void) {                                 /* the same folder again; the selected names stay selected */
+  int n = sel_count (), k = 0;
+  char (*names)[FO_NAME] = n ? malloc (n * FO_NAME) : 0;
+  for (int i = 0; i < list.n && names; i++) if (sel[i]) snprintf (names[k++], FO_NAME, "%s", list.e[i].name);
+  int scroll = lv_obj_get_scroll_y (view);
+  if (read_cwd (cwd) != 0) { free (names);  return; }
+  for (int i = 0; i < list.n; i++) for (int m = 0; m < k; m++) if (!strcmp (list.e[i].name, names[m])) sel[i] = 1;
+  free (names);
+  make_pool ();
+  lv_obj_scroll_to_y (view, scroll, LV_ANIM_OFF);
+  bind ();  status_update ();
+}
+
+static void go_history (int step) {
+  int p = hist_pos + step;
+  if (p < 0 || p >= hist_n) return;
+  hist_pos = p;
+  char path[FO_PATH];  snprintf (path, sizeof path, "%s", hist[p]);
+  if (load_dir (path, 0) != 0) hist_pos -= step;
+  toolbar_update ();
+}
+static void go_up (void) { char p[FO_PATH];  fo_parent (cwd, p, sizeof p);  if (strcmp (p, cwd)) load_dir (p, 1); }
+static void go_home (void) { const char *h = getenv ("HOME");  load_dir (h && *h ? h : "/", 1); }
+
+static void status_update (void) {
+  char a[160], b[80], s1[32], s2[32];
+  int n = sel_count ();
+  if (n == 0) snprintf (a, sizeof a, "%d items", list.n);
+  else if (n == 1) { int i = first_selected ();  fo_human_size (s1, sizeof s1, list.e[i].size);  snprintf (a, sizeof a, "%d items   |   '%s' selected (%s)", list.n, list.e[i].name, list.e[i].is_dir ? "folder" : s1); }
+  else snprintf (a, sizeof a, "%d items   |   %d selected", list.n, n);
+  lv_label_set_text (status_l, a);
+  struct statvfs sv;
+  b[0] = 0;
+  if (statvfs (cwd, &sv) == 0 && sv.f_blocks) {
+    fo_human_size (s1, sizeof s1, (unsigned long long) sv.f_bavail * sv.f_frsize);
+    fo_human_size (s2, sizeof s2, (unsigned long long) sv.f_blocks * sv.f_frsize);
+    snprintf (b, sizeof b, "%s free of %s", s1, s2);
+  }
+  lv_label_set_text (status_r, b);
+}
+
+static void toolbar_update (void) {
+  lvport_icon_color (back_icon, hist_pos > 0 ? C_TEXT : C_PRESS);
+  lvport_icon_color (fwd_icon, hist_pos + 1 < hist_n ? C_TEXT : C_PRESS);
+  lv_image_set_src (tb_icon_view, lvicon (icon_view ? "list-ul" : "grid-3x3-gap", 20));
+}
+
+/* --- text fields: the path bar and the name of a file being renamed --- */
+
+enum { EDIT_NONE, EDIT_PATH, EDIT_RENAME };
+static int edit_kind, edit_new;
+static char edit_old[FO_NAME];
+
+static void text_begin (lv_obj_t *ta, int kind) {
+  edit_ta = ta;  edit_kind = kind;
+  lv_group_add_obj (lw->port.group, ta);
+  lv_group_focus_obj (ta);
+  struct guievent idle = { GEV_KEY, 0, 0, 0, 0, 0, 0, 0 };            /* a key release first: otherwise LVGL drops the first typed letter of a field that was just focused */
+  lvport_event (&lw->port, &idle);
+}
+static void rename_finish (int commit);
+static void text_end (int commit) {
+  if (!edit_ta) return;
+  if (edit_kind == EDIT_RENAME) { rename_finish (commit);  return; }
+  lv_group_remove_obj (edit_ta);
+  lv_textarea_set_text (edit_ta, cwd);
+  edit_ta = 0;  edit_kind = EDIT_NONE;
+}
+
+static struct fo_job job;
+static char rename_target[FO_NAME];                              /* after the job: select this name */
+static void job_begin (const char *what);
+
+static void rename_finish (int commit) {                          /* commit: do the rename (as a job: a folder on the Minix disk is copied and deleted); the field goes in every case */
+  char nw[FO_NAME];
+  lv_obj_t *ta = edit_ta;
+  snprintf (nw, sizeof nw, "%s", lv_textarea_get_text (ta));
+  lv_group_remove_obj (ta);
+  lv_obj_delete_async (ta);
+  edit_ta = 0;  edit_kind = EDIT_NONE;
+  int was_new = edit_new;  edit_new = 0;
+  if (!commit || !nw[0] || !strcmp (nw, edit_old)) { reload_keep ();  return; }
+  if (!fo_valid_name (nw)) { message ("'%s' is not a valid name.", nw);  reload_keep ();  return; }
+  char from[FO_PATH], to[FO_PATH];  struct stat st;
+  fo_join (from, sizeof from, cwd, edit_old);  fo_join (to, sizeof to, cwd, nw);
+  if (lstat (to, &st) == 0) { message ("%s: %s", nw, fo_error_text (EEXIST));  reload_keep ();  return; }
+  fo_job_init (&job);
+  if (fo_job_relocate (&job, from, to) != 0) { char m[FO_PATH + 100];  fo_job_message (&job, m, sizeof m);  message ("%s", m);  fo_job_free (&job);  reload_keep ();  return; }
+  say ("%s %s %s", was_new ? "mkdir" : "rename", edit_old, nw);
+  snprintf (rename_target, sizeof rename_target, "%s", nw);
+  job_begin ("Renaming");
+}
+
+static void on_edit_ready (lv_event_t *e);
+
+static void rename_begin (int i, int is_new) {
+  if (i < 0 || edit_ta) return;
+  scroll_visible (i);
+  int x, y;  item_pos (i, &x, &y);
+  lv_obj_t *ta = lv_textarea_create (view);
+  lv_textarea_set_one_line (ta, true);
+  if (is_new) { lv_textarea_set_text (ta, "");  lv_textarea_set_placeholder_text (ta, list.e[i].name); }      /* typing replaces the default name; Return keeps it */
+  else lv_textarea_set_text (ta, list.e[i].name);
+  snprintf (edit_old, sizeof edit_old, "%s", list.e[i].name);
+  edit_new = is_new;
+  if (icon_view) { lv_obj_set_size (ta, cellw - 4, 30);  lv_obj_set_pos (ta, x + 2, y + 56); }
+  else { lv_obj_set_size (ta, cellw - 42 - 250, 34);  lv_obj_set_pos (ta, x + 38, y - 3); }
+  lv_obj_add_event_cb (ta, on_edit_ready, LV_EVENT_READY, 0);
+  text_begin (ta, EDIT_RENAME);
+  say ("rename start %s", edit_old);
+}
+@
+
+\section{Jobs, programs and sticks}
+\label{sec:files:jobs}
+
+A job (the header's [[struct fo_job]]) runs from an LVGL timer: each call does steps for 25~ms and returns, so that mouse and keys still arrive. A job that takes more than a quarter of a second
+shows a progress dialog with a Cancel button; a short one is over before anybody sees a dialog. An error stops the job and is shown in a message box ([[fo_job_message]]).
+
+<<libc/files.c>>=
+static int job_active;
+static lv_timer_t *job_timer;
+static char job_what[24];
+static uint32_t job_start_ms;
+
+static uint32_t now_ms (void) { struct timespec ts;  clock_gettime (CLOCK_MONOTONIC, &ts);  return ts.tv_sec * 1000u + ts.tv_nsec / 1000000u; }
+
+static void job_finish (int error) {
+  lv_timer_delete (job_timer);  job_timer = 0;  job_active = 0;
+  dialog_close ();
+  if (error) {
+    char m[FO_PATH + 100];  fo_job_message (&job, m, sizeof m);
+    say ("job %s failed %s", job_what, m);
+    message ("%s", m);
+  } else say ("job %s done %d items %llu bytes", job_what, job.n + job.moved, job.done);
+  fo_job_free (&job);
+  reload_keep ();
+  if (rename_target[0]) {
+    for (int i = 0; i < list.n; i++) if (!strcmp (list.e[i].name, rename_target)) { select_only (i);  scroll_visible (i); }
+    rename_target[0] = 0;
+  }
+}
+
+static void job_tick (lv_timer_t *t) {
+  (void) t;
+  uint32_t start = now_ms ();
+  int r = 1;
+  while (r > 0 && now_ms () - start < 25) r = fo_job_step (&job);
+  if (r <= 0) { job_finish (r < 0);  return; }
+  if (!dlg_back && now_ms () - job_start_ms > 250) {
+    lv_obj_t *p = dialog_open (job_what, "Working...", 150);
+    dlg_bar = lv_bar_create (p);
+    lv_obj_set_size (dlg_bar, 368, 12);
+    lv_obj_set_pos (dlg_bar, 16, 76);
+    lv_obj_t *c = button (p, "Cancel", job_cancel_clicked);
+    lv_obj_align (c, LV_ALIGN_BOTTOM_RIGHT, -16, -12);
+  }
+  if (dlg_bar) {
+    int pct = job.total ? (int) (job.done * 100 / job.total) : (job.n ? job.cur * 100 / job.n : 100);
+    lv_bar_set_value (dlg_bar, pct, LV_ANIM_OFF);
+    if (job.cur < job.n && job.item[job.cur].src) lv_label_set_text (dlg_text, fo_basename (job.item[job.cur].src));
+  }
+}
+
+static void job_cancel_clicked (lv_event_t *e) {
+  (void) e;
+  say ("job %s cancelled", job_what);
+  lv_timer_delete (job_timer);  job_timer = 0;  job_active = 0;
+  dialog_close ();
+  fo_job_cancel (&job);
+  reload_keep ();
+}
+
+static void job_begin (const char *what) {                   /* the items are in `job`; start the timer */
+  snprintf (job_what, sizeof job_what, "%s", what);
+  job_active = 1;  job_start_ms = now_ms ();
+  job_timer = lv_timer_create (job_tick, 1, 0);
+  job_tick (job_timer);                                      /* a small job is over before the window is drawn again */
+}
+
+static int busy (void) { if (job_active) message ("Please wait until the running job has finished.");  return job_active; }
+
+/* --- clipboard --- */
+
+static void clip_clear (void) { for (int i = 0; i < nclip; i++) free (clip[i]);  free (clip);  clip = 0;  nclip = 0; }
+static void clip_set (int cut) {
+  clip_clear ();
+  clip_cut = cut;
+  for (int i = 0; i < list.n; i++) if (sel[i]) {
+    char p[FO_PATH];  path_of (i, p, sizeof p);
+    clip = realloc (clip, (nclip + 1) * sizeof *clip);
+    clip[nclip++] = strdup (p);
+  }
+  say ("%s %d", cut ? "cut" : "copy", nclip);
+}
+
+static void do_paste (void) {
+  if (busy () || !nclip) return;
+  fo_job_init (&job);
+  for (int i = 0; i < nclip; i++) {
+    int r = clip_cut ? fo_job_move (&job, clip[i], cwd) : fo_job_copy (&job, clip[i], cwd);
+    if (r != 0) { char m[FO_PATH + 100];  fo_job_message (&job, m, sizeof m);  say ("paste failed %s", m);  message ("%s", m);  fo_job_free (&job);  reload_keep ();  return; }
+  }
+  say ("paste %d", nclip);
+  if (clip_cut) clip_clear ();
+  job_begin (clip_cut || !nclip ? "Moving" : "Copying");
+}
+
+static void do_delete_now (void) {
+  fo_job_init (&job);
+  for (int i = 0; i < list.n; i++) if (sel[i]) {
+    char p[FO_PATH];  path_of (i, p, sizeof p);
+    say ("delete %s", p);
+    if (fo_job_delete (&job, p) != 0) { char m[FO_PATH + 100];  fo_job_message (&job, m, sizeof m);  message ("%s", m);  fo_job_free (&job);  return; }
+  }
+  job_begin ("Deleting");
+}
+static void do_delete (void) {
+  if (busy ()) return;
+  int n = sel_count ();
+  if (!n) return;
+  char m[FO_NAME + 80];
+  if (n == 1) snprintf (m, sizeof m, "Delete '%s'? This cannot be undone.", list.e[first_selected ()].name);
+  else snprintf (m, sizeof m, "Delete these %d items? This cannot be undone.", n);
+  ask ("Delete", m, "Delete", do_delete_now);
+}
+
+static void do_new_folder (void) {
+  if (busy () || edit_ta) return;
+  char n[FO_NAME], p[FO_PATH];
+  fo_unique_name (cwd, "New folder", 0, n, sizeof n);
+  fo_join (p, sizeof p, cwd, n);
+  if (mkdir (p, 0755) != 0) { message ("Cannot create '%s': %s", n, fo_error_text (errno));  return; }
+  reload_keep ();
+  for (int i = 0; i < list.n; i++) if (!strcmp (list.e[i].name, n)) { select_only (i);  rename_begin (i, 1);  return; }
+}
+
+static void do_properties (void) {
+  int n = sel_count ();
+  if (!n) return;
+  char m[600], a[32], t[32], p[FO_PATH];
+  if (n > 1) {
+    unsigned long long total = 0;
+    for (int i = 0; i < list.n; i++) if (sel[i]) total += list.e[i].size;
+    fo_human_size (a, sizeof a, total);
+    snprintf (m, sizeof m, "%d items\nTotal size of the files: %s", n, a);
+  } else {
+    int i = first_selected ();  struct fo_entry *e = &list.e[i];
+    path_of (i, p, sizeof p);
+    fo_human_size (a, sizeof a, e->size);  fo_format_time (t, sizeof t, e->mtime);
+    char perm[10];
+    for (int k = 0; k < 9; k++) perm[k] = (e->mode & (0400 >> k)) ? "rwxrwxrwx"[k] : '-';
+    perm[9] = 0;
+    snprintf (m, sizeof m, "%s\nLocation: %s\nType: %s\nSize: %s (%llu bytes)\nModified: %s UTC\nPermissions: %s", e->name, cwd, e->is_dir ? "Folder" : "File", a, e->size, t, perm);
+  }
+  say ("properties %s", n == 1 ? list.e[first_selected ()].name : "many");
+  lv_obj_t *pn = dialog_open ("Properties", m, 240);
+  lv_obj_t *b = button (pn, "OK", on_dlg_ok);
+  lv_obj_align (b, LV_ALIGN_BOTTOM_RIGHT, -16, -12);
+}
+
+/* --- starting a program --- */
+
+static int find_program (const char *name, char *out, size_t size) {
+  static const char *dirs[] = { "", "/musl/", "/bin/", "/usr/bin/" };
+  for (int i = 0; i < 4; i++) {
+    if (i == 0 && name[0] != '/') continue;
+    snprintf (out, size, "%s%s", dirs[i], name);
+    if (access (out, X_OK) == 0) return 0;
+  }
+  return -1;
+}
+
+static void launch (const char *cmd, const char *file) {
+  char line[260], *argv[20], prog[FO_PATH];  int n = 0, terminal = 1;
+  snprintf (line, sizeof line, "%s", cmd);
+  char *p = line;
+  if (*p == '@') { terminal = 0;  p++; }
+  for (char *w = strtok (p, " \t"); w && n < 16; w = strtok (0, " \t")) argv[n++] = w;
+  if (n == 0) return;
+  if (find_program (argv[0], prog, sizeof prog) != 0) { message ("Cannot start '%s': no such program.", argv[0]);  return; }
+  char *av[24];  int k = 0;
+  char term[FO_PATH];
+  if (terminal && find_program ("winterm", term, sizeof term) == 0) { av[k++] = term;  av[k++] = "-e"; }
+  av[k++] = prog;
+  for (int i = 1; i < n; i++) av[k++] = argv[i];
+  if (file) av[k++] = (char *) file;
+  av[k] = 0;
+  say ("run %s%s%s", av[0], av[1] ? " " : "", av[1] ? av[1] : "");
+  for (int i = 2; i < k; i++) say ("run arg %s", av[i]);
+  pid_t pid = fork ();
+  if (pid == 0) { execv (av[0], av);  _exit (127); }
+  if (pid < 0) message ("Cannot start '%s': %s", argv[0], fo_error_text (errno));
+}
+
+static void open_entry (int i) {
+  char p[FO_PATH];
+  if (i < 0 || i >= list.n) return;
+  path_of (i, p, sizeof p);
+  if (list.e[i].is_dir) { say ("open %s", p);  load_dir (p, 1);  return; }
+  const char *cmd = fo_openwith_find (&ow, list.e[i].name);
+  say ("open %s", p);
+  if (cmd) launch (cmd, p);
+  else if (list.e[i].is_exec) launch (p, 0);
+  else message ("No program for this file.");
+}
+
+/* --- sticks --- */
+
+#define MAXVOL 16
+static char vol[MAXVOL][64];
+static int nvol;
+static char vol_sig[MAXVOL * 64];
+
+static int read_volumes (void) {                            /* 1 if the set of sticks changed */
+  char sig[sizeof vol_sig] = "";  char names[MAXVOL][64];  int n = 0;
+  DIR *d = opendir ("/Volumes");
+  struct dirent *de;
+  while (d && (de = readdir (d)) && n < MAXVOL) {
+    if (de->d_name[0] == '.') continue;
+    snprintf (names[n++], 64, "%s", de->d_name);
+  }
+  if (d) closedir (d);
+  for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (strcmp (names[j], names[i]) < 0) { char t[64]; strcpy (t, names[i]);  strcpy (names[i], names[j]);  strcpy (names[j], t); }
+  for (int i = 0; i < n; i++) { strncat (sig, names[i], sizeof sig - strlen (sig) - 2);  strcat (sig, "|"); }
+  if (!strcmp (sig, vol_sig)) return 0;
+  for (int i = 0; i < n; i++) { char key[70];  snprintf (key, sizeof key, "%s|", names[i]);  if (!strstr (vol_sig, key)) say ("volume added %s", names[i]); }
+  for (int i = 0; i < nvol; i++) { int found = 0;  for (int j = 0; j < n; j++) found |= !strcmp (vol[i], names[j]);  if (!found) say ("volume removed %s", vol[i]); }
+  memcpy (vol, names, sizeof vol);  nvol = n;
+  strcpy (vol_sig, sig);
+  return 1;
+}
+
+static void eject_volume (const char *name) {               /* the call of the program eject: find the source (usb0p1) of the mount point, then operation 4 */
+  char mp[FO_PATH];  struct mount_args m;
+  snprintf (mp, sizeof mp, "/Volumes/%s", name);
+  for (int i = 0; i < 16; i++) {
+    memset (&m, 0, sizeof m);  m.op = 1;  m.index = i;
+    if (syscall (1024 + 640, &m) != 0) break;
+    char *on = strstr (m.out, " on "), *ty = strstr (m.out, " type ");
+    if (!on || !ty) continue;
+    *ty = 0;
+    size_t mlen = strlen (on + 4);
+    if (mlen > 1 && on[4 + mlen - 1] == '/') on[4 + mlen - 1] = 0;      /* the table keeps the mount point with a slash at the end */
+    if (strcmp (on + 4, mp) != 0) continue;
+    *on = 0;
+    char src[64];  snprintf (src, sizeof src, "%s", m.out);
+    memset (&m, 0, sizeof m);  m.op = 4;  snprintf (m.a, sizeof m.a, "%s", src);
+    long r = syscall (1024 + 640, &m);
+    if (r != 0) { say ("eject %s failed", name);  message ("%s", m.out[0] ? m.out : "Eject failed."); return; }
+    say ("eject %s ok", name);
+    if (fo_is_inside (cwd, mp)) load_dir ("/", 1);
+    read_volumes ();  sidebar_update ();
+    return;
+  }
+  message ("'%s' is not a mounted stick.", name);
+}
+
+/* --- the sidebar --- */
+
+static void on_place (lv_event_t *e) { load_dir ((const char *) lv_event_get_user_data (e), 1); }
+static void on_eject (lv_event_t *e) { eject_volume ((const char *) lv_event_get_user_data (e)); }
+
+static lv_obj_t *vol_row[MAXVOL];
+static char place_path[MAXVOL + 3][FO_PATH];
+
+static lv_obj_t *place_row (const char *name, const char *iname, lv_color_t c, const char *path, int slot) {
+  lv_obj_t *r = flat (side, SIDE_W - 12, 32, on_place, place_path[slot]);
+  snprintf (place_path[slot], FO_PATH, "%s", path);
+  int here = fo_is_inside (cwd, path) && (strcmp (path, "/") ? 1 : strcmp (cwd, "/") == 0);
+  if (here) { lv_obj_set_style_bg_color (r, C_ACCENT, 0);  lv_obj_set_style_bg_opa (r, 110, 0); }
+  lv_obj_set_pos (icon (r, iname, 18, c), 8, 7);
+  lv_obj_t *l = text (r, name, C_TEXT);
+  lv_label_set_long_mode (l, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_width (l, SIDE_W - 12 - 40 - 24);
+  lv_obj_set_pos (l, 34, 6);
+  return r;
+}
+
+static void sidebar_update (void) {
+  if (!side) return;
+  lv_obj_clean (side);
+  const char *h = getenv ("HOME");
+  int slot = 0;
+  lv_obj_t *t = text (side, "PLACES", C_DIM);  lv_obj_set_style_pad_left (t, 8, 0);  (void) t;
+  place_row ("Home", "house", lv_color_hex (0xf0b84a), h && *h ? h : "/", slot++);
+  place_row ("Root", "hdd", lv_color_hex (0xaab4c4), "/", slot++);
+  place_row ("Temp", "folder", lv_color_hex (0xf0b84a), "/tmp", slot++);
+  t = text (side, "DEVICES", C_DIM);  lv_obj_set_style_pad_left (t, 8, 0);  lv_obj_set_style_pad_top (t, 10, 0);
+  for (int i = 0; i < nvol; i++) {
+    char path[FO_PATH];  snprintf (path, sizeof path, "/Volumes/%s", vol[i]);
+    vol_row[i] = place_row (vol[i], "usb-drive", lv_color_hex (0x5ab0f0), path, slot++);
+    lv_obj_t *b = flat (vol_row[i], 26, 26, on_eject, vol[i]);
+    lv_obj_set_pos (b, SIDE_W - 12 - 30, 3);
+    lv_obj_center (icon (b, "eject", 16, C_TEXT));
+  }
+  if (nvol == 0) { t = text (side, "(no sticks)", C_DIM);  lv_obj_set_style_pad_left (t, 8, 0); }
+}
+
+/* --- the context menu --- */
+
+enum { A_OPEN = 1, A_RENAME, A_COPY, A_CUT, A_PASTE, A_DELETE, A_NEWFOLDER, A_PROPS, A_REFRESH, A_EJECT };
+static char menu_volume[64];
+
+static void menu_close (void) { if (menu_back) lv_obj_delete_async (menu_back);  menu_back = 0; }
+static void do_action (int a);
+static void on_menu_item (lv_event_t *e) { int a = (int) (long) lv_event_get_user_data (e);  menu_close ();  do_action (a); }
+static void on_menu_away (lv_event_t *e) { (void) e;  menu_close (); }
+
+static void menu_open (int x, int y, const int *acts, const char **labels, const int *enabled, int n) {
+  menu_close ();  dialog_close ();
+  lv_obj_t *top = lv_display_get_layer_top (lw->port.disp);
+  menu_back = plain (top);
+  lv_obj_set_size (menu_back, lv_pct (100), lv_pct (100));
+  lv_obj_add_flag (menu_back, LV_OBJ_FLAG_CLICKABLE);
+  if (ui_font) lv_obj_set_style_text_font (menu_back, ui_font, 0);
+  lv_obj_add_event_cb (menu_back, on_menu_away, LV_EVENT_CLICKED, 0);
+  lv_obj_t *p = plain (menu_back);
+  int w = 170, h = n * 30 + 8;
+  if (x + w > lw->win->width) x = lw->win->width - w;
+  if (y + h > lw->win->height) y = lw->win->height - h;
+  lv_obj_set_size (p, w, h);  lv_obj_set_pos (p, x, y);
+  lv_obj_set_style_bg_color (p, C_PANEL, 0);  lv_obj_set_style_bg_opa (p, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width (p, 1, 0);  lv_obj_set_style_border_color (p, C_LINE, 0);  lv_obj_set_style_radius (p, 6, 0);
+  for (int i = 0; i < n; i++) {
+    lv_obj_t *r = flat (p, w - 8, 30, on_menu_item, (void *) (long) acts[i]);
+    lv_obj_set_pos (r, 4, 4 + i * 30);
+    lv_obj_t *l = text (r, labels[i], enabled[i] ? C_TEXT : C_PRESS);
+    lv_obj_set_pos (l, 10, 5);
+    if (!enabled[i]) lv_obj_remove_flag (r, LV_OBJ_FLAG_CLICKABLE);
+  }
+  say ("menu open %d", n);
+}
+
+static int inside (lv_obj_t *o, int x, int y) {
+  lv_area_t a;  lv_obj_get_coords (o, &a);
+  return x >= a.x1 && x <= a.x2 && y >= a.y1 && y <= a.y2;
+}
+
+static void on_context (void *arg, int32_t x, int32_t y) {
+  (void) arg;
+  if (edit_ta || job_active) return;
+  for (int i = 0; i < nvol; i++) if (vol_row[i] && inside (vol_row[i], x, y)) {
+    static const int acts[] = { A_OPEN, A_EJECT };  static const char *lab[] = { "Open", "Eject" };  static const int en[] = { 1, 1 };
+    snprintf (menu_volume, sizeof menu_volume, "%s", vol[i]);
+    menu_open (x, y, acts, lab, en, 2);
+    return;
+  }
+  if (!inside (view, x, y)) return;
+  for (int k = 0; k < npool; k++) {
+    struct slot *s = &pool[k];
+    if (s->index < 0 || s->index >= list.n || lv_obj_has_flag (s->obj, LV_OBJ_FLAG_HIDDEN) || !inside (s->obj, x, y)) continue;
+    if (!sel[s->index]) select_only (s->index);
+    break;
+  }
+  if (sel_count () == 0 || !inside (view, x, y)) { }
+  int has = sel_count () > 0, one = sel_count () == 1;
+  static const int acts[] = { A_OPEN, A_RENAME, A_COPY, A_CUT, A_PASTE, A_DELETE, A_NEWFOLDER, A_PROPS };
+  static const char *lab[] = { "Open", "Rename", "Copy", "Cut", "Paste", "Delete", "New folder", "Properties" };
+  int en[] = { one, one, has, has, nclip > 0, has, 1, has };
+  menu_open (x, y, acts, lab, en, 8);
+}
+
+static void do_action (int a) {
+  switch (a) {
+  case A_OPEN:      if (menu_volume[0]) { char p[FO_PATH];  snprintf (p, sizeof p, "/Volumes/%s", menu_volume);  menu_volume[0] = 0;  load_dir (p, 1); } else open_entry (first_selected ());  break;
+  case A_EJECT:     eject_volume (menu_volume);  menu_volume[0] = 0;  break;
+  case A_RENAME:    rename_begin (first_selected (), 0);  break;
+  case A_COPY:      clip_set (0);  break;
+  case A_CUT:       clip_set (1);  break;
+  case A_PASTE:     do_paste ();  break;
+  case A_DELETE:    do_delete ();  break;
+  case A_NEWFOLDER: do_new_folder ();  break;
+  case A_PROPS:     do_properties ();  break;
+  case A_REFRESH:   reload_keep ();  read_volumes ();  sidebar_update ();  break;
+  }
+}
+
+/* --- the toolbar --- */
+
+static void on_back (lv_event_t *e) { (void) e;  go_history (-1); }
+static void on_fwd (lv_event_t *e) { (void) e;  go_history (1); }
+static void on_up (lv_event_t *e) { (void) e;  go_up (); }
+static void on_home (lv_event_t *e) { (void) e;  go_home (); }
+static void on_new (lv_event_t *e) { (void) e;  do_action (A_NEWFOLDER); }
+static void on_del (lv_event_t *e) { (void) e;  do_action (A_DELETE); }
+static void on_view (lv_event_t *e) {
+  (void) e;
+  icon_view = !icon_view;
+  say ("view %s", icon_view ? "icons" : "list");
+  lv_obj_set_style_height (header, icon_view ? 0 : 24, 0);
+  if (icon_view) lv_obj_add_flag (header, LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag (header, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_update_layout (lw->screen);
+  lv_obj_scroll_to_y (view, 0, LV_ANIM_OFF);
+  make_pool ();  toolbar_update ();
+}
+static void on_pathbar_click (lv_event_t *e) {             /* only a mouse press: LVGL also sends PRESSED to the focused field when Return is typed */
+  (void) e;
+  lv_indev_t *in = lv_indev_active ();
+  if (!edit_ta && in && lv_indev_get_type (in) == LV_INDEV_TYPE_POINTER) text_begin (pathbar, EDIT_PATH);
+}
+
+static void on_edit_ready (lv_event_t *e) {                    /* Return in the path bar or the rename field */
+  lv_obj_t *ta = lv_event_get_target (e);
+  if (ta == pathbar) {
+    char p[FO_PATH];  snprintf (p, sizeof p, "%s", lv_textarea_get_text (pathbar));
+    text_end (0);
+    load_dir (p, 1);
+  } else if (ta == edit_ta) text_end (1);
+}
+
+/* --- keyboard --- */
+
+static void move_selection (int delta, int extend) {            /* delta: steps from the anchor; INT_MIN / INT_MAX: the first or last entry */
+  if (!list.n) return;
+  int cur = anchor >= 0 ? anchor : first_selected ();
+  int i = delta == -list.n ? 0 : delta == list.n ? list.n - 1 : cur < 0 ? (delta > 0 ? 0 : list.n - 1) : cur + delta;
+  if (i < 0) i = 0;
+  if (i >= list.n) i = list.n - 1;
+  if (extend && anchor >= 0) { select_range (anchor, i);  scroll_visible (i);  last_click = -1;  return; }
+  select_only (i);  anchor = i;  scroll_visible (i);  last_click = -1;
+}
+
+static int key_in_list (const struct guievent *ev, unsigned usage) {   /* 1: the key was used */
+  unsigned k = ev->key;
+  int ctrl = mods & KM_CTRL, shift = mods & KM_SHIFT, alt = (mods & KM_ALT) != 0;
+  if (ctrl && k < 128) k = tolower (k);
+  if (ctrl) {
+    switch (k) {
+    case 'c': do_action (A_COPY);  return 1;
+    case 'x': do_action (A_CUT);  return 1;
+    case 'v': do_action (A_PASTE);  return 1;
+    case 'a': memset (sel, 1, list.n);  bind ();  status_update ();  return 1;
+    case 'h': show_hidden = !show_hidden;  say ("hidden %d", show_hidden);  reload_keep ();  return 1;
+    case 'n': if (shift) { do_action (A_NEWFOLDER);  return 1; }  return 0;
+    case 'l': if (!edit_ta) { lv_textarea_set_text (pathbar, "");  lv_textarea_set_placeholder_text (pathbar, cwd);  text_begin (pathbar, EDIT_PATH);  say ("pathbar focus"); }  return 1;
+    }
+    return 1;
+  }
+  if (alt && k == GKEY_LEFT) { go_history (-1);  return 1; }
+  if (alt && k == GKEY_RIGHT) { go_history (1);  return 1; }
+  switch (k) {
+  case GKEY_UP:    move_selection (-cols, shift);  return 1;
+  case GKEY_DOWN:  move_selection (cols, shift);  return 1;
+  case GKEY_LEFT:  if (icon_view) move_selection (-1, shift);  return 1;
+  case GKEY_RIGHT: if (icon_view) move_selection (1, shift);  return 1;
+  case GKEY_HOME:  anchor = -1;  move_selection (-list.n, shift);  return 1;
+  case GKEY_END:   anchor = -1;  move_selection (list.n, shift);  return 1;
+  case GKEY_ENTER: open_entry (first_selected ());  return 1;
+  case GKEY_BACKSPACE: go_up ();  return 1;
+  case GKEY_DELETE: do_action (A_DELETE);  return 1;
+  case GKEY_ESCAPE: memset (sel, 0, list.n);  bind ();  status_update ();  return 1;
+  }
+  if (usage == 0x3b) { do_action (A_RENAME);  return 1; }                /* F2 */
+  if (usage == 0x3e) { do_action (A_REFRESH);  return 1; }               /* F5 */
+  if (k > ' ' && k < 0x80) {                                             /* type a letter: jump to the next name that starts with it */
+    int start = first_selected ();
+    for (int n = 1; n <= list.n; n++) {
+      int i = (start + n + list.n) % list.n;
+      if (tolower ((unsigned char) list.e[i].name[0]) == tolower (k)) { select_only (i);  anchor = i;  scroll_visible (i);  break; }
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static int on_message (struct lvwin *w, const struct wp_msg *m) {
+  (void) w;
+  if (m->h.type == WP_E_FOCUS && m->p.value) { if (!edit_ta && !job_active) do_action (A_REFRESH); }
+  if (m->h.type != WP_E_INPUT) return 0;
+  const struct guievent *ev = &m->p.input.ev;
+  mods = m->p.input.mods;
+  if (ev->type == GEV_POINTER && (ev->buttons & GBTN_LEFT) && edit_ta && !inside (edit_ta, ev->x, ev->y)) text_end (1);
+  if (ev->type != GEV_KEY) return 0;
+  if (!ev->pressed) return edit_ta == 0;                                 /* releases: only the text fields care */
+  if (dlg_back) {
+    if (ev->key == GKEY_ENTER && dlg_ok) { on_dlg_ok (0); }
+    else if (ev->key == GKEY_ESCAPE || ev->key == GKEY_ENTER) dialog_close ();
+    return 1;
+  }
+  if (menu_back) { if (ev->key == GKEY_ESCAPE) menu_close (); return 1; }
+  if (edit_ta) {
+    if (ev->key == GKEY_ESCAPE) { text_end (0);  return 1; }
+    if (mods & KM_CTRL) return 1;
+    return 0;                                                            /* the text field takes it */
+  }
+  if (job_active) return 1;
+  return key_in_list (ev, m->p.input.usage);
+}
+
+/* --- once a second --- */
+
+static void poll_cb (lv_timer_t *t) {
+  (void) t;
+  while (waitpid (-1, 0, WNOHANG) > 0) { }                               /* programs that were started and have ended */
+  if (read_volumes ()) sidebar_update ();
+  if (edit_ta || job_active || dlg_back) return;
+  struct stat st;
+  if (stat (cwd, &st) != 0 || !S_ISDIR (st.st_mode)) {                   /* a stick that was pulled out */
+    char gone[FO_PATH];  snprintf (gone, sizeof gone, "%s", cwd);
+    say ("vanished %s", gone);
+    load_dir ("/", 1);
+    message ("The folder '%s' is not available any more.", gone);
+    return;
+  }
+  if (st.st_mtime != dir_mtime) { say ("changed %s", cwd);  reload_keep (); }
+}
+
+/* --- the window --- */
+
+int main (int argc, char **argv) {
+  const char *start = 0;
+  for (int i = 1; i < argc; i++) {
+    if (!strcmp (argv[i], "-l") && i + 1 < argc) logfile = fopen (argv[++i], "w");
+    else start = argv[i];
+  }
+  lw = lvwin_create ("Files", 820, 560);
+  if (!lw) { say ("cannot create a window (is winsrv running?)");  return 1; }
+  const lv_font_t *font = ui_font = lvwin_font (15, 0);
+  lvport_theme (&lw->port, font, 1);
+  lv_group_set_default (0);                                              /* only the text fields take the keyboard, and only while they are edited */
+  lw->port.context_menu = on_context;
+  fo_openwith_load (&ow, "/etc/openwith.conf");
+  say ("openwith %d rules", ow.n);
+
+  lv_obj_t *scr = lw->screen;
+  lv_obj_set_style_bg_color (scr, C_BG, 0);
+  lv_obj_set_style_bg_opa (scr, LV_OPA_COVER, 0);
+  lv_obj_set_style_text_color (scr, C_TEXT, 0);
+  lv_obj_remove_flag (scr, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow (scr, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_all (scr, 0, 0);
+  lv_obj_set_style_pad_gap (scr, 0, 0);
+
+  lv_obj_t *bar = plain (scr);                                           /* toolbar */
+  lv_obj_set_size (bar, lv_pct (100), TB_H);
+  lv_obj_set_style_bg_color (bar, C_PANEL, 0);  lv_obj_set_style_bg_opa (bar, LV_OPA_COVER, 0);
+  lv_obj_set_flex_flow (bar, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align (bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_left (bar, 8, 0);  lv_obj_set_style_pad_right (bar, 8, 0);  lv_obj_set_style_pad_column (bar, 4, 0);
+  tb_back = tool (bar, "arrow-left", on_back, 0, &back_icon);
+  tb_fwd = tool (bar, "arrow-right", on_fwd, 0, &fwd_icon);
+  tb_up = tool (bar, "arrow-up", on_up, 0, 0);
+  tb_home = tool (bar, "house", on_home, 0, 0);
+  pathbar = lv_textarea_create (bar);
+  lv_textarea_set_one_line (pathbar, true);
+  lv_obj_set_height (pathbar, 34);
+  lv_obj_set_flex_grow (pathbar, 1);
+  lv_obj_add_event_cb (pathbar, on_edit_ready, LV_EVENT_READY, 0);
+  lv_obj_add_event_cb (pathbar, on_pathbar_click, LV_EVENT_PRESSED, 0);
+  tb_view = tool (bar, "grid-3x3-gap", on_view, 0, &tb_icon_view);
+  tool (bar, "folder-plus", on_new, 0, 0);
+  tool (bar, "trash", on_del, 0, 0);
+
+  lv_obj_t *body = plain (scr);                                          /* sidebar and listing */
+  lv_obj_set_width (body, lv_pct (100));
+  lv_obj_set_flex_grow (body, 1);
+  lv_obj_set_flex_flow (body, LV_FLEX_FLOW_ROW);
+  side = plain (body);
+  lv_obj_set_size (side, SIDE_W, lv_pct (100));
+  lv_obj_set_style_bg_color (side, C_PANEL, 0);  lv_obj_set_style_bg_opa (side, LV_OPA_COVER, 0);
+  lv_obj_set_flex_flow (side, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_all (side, 6, 0);  lv_obj_set_style_pad_gap (side, 2, 0);
+  lv_obj_t *main_col = plain (body);
+  lv_obj_set_height (main_col, lv_pct (100));
+  lv_obj_set_flex_grow (main_col, 1);
+  lv_obj_set_flex_flow (main_col, LV_FLEX_FLOW_COLUMN);
+  header = plain (main_col);
+  lv_obj_set_size (header, lv_pct (100), 24);
+  lv_obj_set_style_border_side (header, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_border_width (header, 1, 0);  lv_obj_set_style_border_color (header, C_LINE, 0);
+  lv_obj_set_style_text_color (header, C_DIM, 0);
+  lv_obj_t *hn = text (header, "Name", C_DIM);  lv_obj_set_pos (hn, 42, 2);
+  view = plain (main_col);
+  lv_obj_set_width (view, lv_pct (100));
+  lv_obj_set_flex_grow (view, 1);
+  lv_obj_add_flag (view, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_scroll_dir (view, LV_DIR_VER);
+  lv_obj_add_event_cb (view, on_scroll, LV_EVENT_SCROLL, 0);
+  lv_obj_add_event_cb (view, on_view_size, LV_EVENT_SIZE_CHANGED, 0);
+  lv_obj_add_event_cb (view, on_view_click, LV_EVENT_CLICKED, 0);
+  spacer = plain (view);
+  lv_obj_set_size (spacer, 1, 1);
+  lv_obj_remove_flag (spacer, LV_OBJ_FLAG_CLICKABLE);
+
+  lv_obj_t *st = plain (scr);                                            /* status bar */
+  lv_obj_set_size (st, lv_pct (100), STATUS_H);
+  lv_obj_set_style_bg_color (st, C_PANEL, 0);  lv_obj_set_style_bg_opa (st, LV_OPA_COVER, 0);
+  status_l = text (st, "", C_DIM);  lv_obj_set_pos (status_l, 10, 4);
+  status_r = text (st, "", C_DIM);  lv_obj_align (status_r, LV_ALIGN_TOP_RIGHT, -10, 4);
+
+  lv_obj_update_layout (scr);
+  /* the labels of the header: right aligned columns, as in the slots */
+  int vw = lv_obj_get_content_width (view);
+  lv_obj_set_pos (text (header, "Size", C_DIM), vw - 250 + 50, 2);
+  lv_obj_set_pos (text (header, "Modified", C_DIM), vw - 150, 2);
+
+  win_set_icon (lw->win, "folder");
+  read_volumes ();
+  lv_timer_create (poll_cb, 1000, 0);
+  char first[FO_PATH];
+  if (start) fo_absolute (first, sizeof first, "/", start);
+  else if (getenv ("HOME") && *getenv ("HOME")) snprintf (first, sizeof first, "%s", getenv ("HOME"));
+  else strcpy (first, "/");
+  cwd[0] = 0;  hist_pos = -1;
+  if (load_dir (first, 1) != 0) load_dir ("/", 1);
+  lvwin_on_message (on_message);
+  say ("created %d x %d", lw->win->width, lw->win->height);
+  int r = lvwin_loop ();
+  say ("closed (%d)", r);
+  return 0;
+}
+@

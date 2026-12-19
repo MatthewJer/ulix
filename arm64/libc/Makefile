@@ -33,7 +33,7 @@ LVGL = $(abspath ../../third_party/lvgl)
 BOOTSTRAP_ICONS = $(abspath ../../third_party/bootstrap-icons)
 GUI ?= $(if $(wildcard $(LVGL)/lvgl.h),1,0)
 ifeq ($(GUI),1)
-PROGS += lvtest wintest desktop panel
+PROGS += lvtest wintest desktop panel files
 endif
 
 # CPython (third_party/cpython, issue #59): make PYTHON=1 also builds build/python.elf. It is configured out of the tree for
@@ -299,12 +299,13 @@ $(B)/lvtest.elf: $(B)/lvtest.o $(B)/gui/lvport.o $(B)/gui/icons.o $(SYSROOT)/lib
 
 # The clients of the window server that use LVGL (libc/lvwin.c: a window with an LVGL display). Every program of WINCLIENTS is libc/<name>.c and links the
 # window library, the LVGL glue of the window system, the port layer, the icons and LVGL itself. Add the name here (and to PROGS above and MUSL_NAMES in ../Makefile).
-WINCLIENTS = wintest desktop panel
+WINCLIENTS = wintest desktop panel files
 LVWIN_OBJS = $(B)/win.o $(B)/lvwin.o $(B)/gui/lvport.o $(B)/gui/icons.o
 $(B)/lvwin.o: lvwin.c lvwin.h win.h winproto.h gui/lvport.h gui/guievent.h gui/lv_conf.h $(SYSROOT)/lib/libc.a
 	mkdir -p $(B)
 	$(CC) $(GUI_CFLAGS) -Wall -c -o $@ $<
 $(addprefix $(B)/,$(addsuffix .o,$(WINCLIENTS))): $(B)/%.o: %.c lvwin.h win.h winproto.h gui/lvport.h gui/guievent.h gui/icons.h gui/lv_conf.h deskutil.h ulixwifi.h mixer.h $(SYSROOT)/lib/libc.a
+$(addprefix $(B)/,$(addsuffix .o,$(WINCLIENTS))): $(B)/%.o: %.c files_ops.h lvwin.h win.h winproto.h gui/lvport.h gui/guievent.h gui/icons.h gui/lv_conf.h $(SYSROOT)/lib/libc.a
 	mkdir -p $(B)
 	$(CC) $(GUI_CFLAGS) -Wall -c -o $@ $<
 $(addprefix $(B)/,$(addsuffix .elf,$(WINCLIENTS))): $(B)/%.elf: $(B)/%.o $(LVWIN_OBJS) $(SYSROOT)/lib/liblvgl.a musl.ld ../tools/mark_musl.py

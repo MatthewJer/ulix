@@ -1892,3 +1892,34 @@ The maintainer's wish of section 85: a desktop in the style of Windows 10 / KDE 
 
 **Known gaps.** The kernel's pair terminal keeps a *status line* (a blue bar in the last row, as for ssh: `host_status_draw`), so the usable height is one row less than `winsize` says; `top` and `python` were not run in the window (python is not on the test disk; `PYTHON=0`). The title does not follow the running program (no foreground-process query), and there is no mouse reporting, no alternate-screen scroll-back, no bold font (bold = bright colour), no blinking cursor, no unfocused cursor style. 16x32 (`-b`) is built but not tested. Not tested on the board.
 **Merge notes:** `lit/winterm.nw` and `tools/termfont.py` are new; `lit/FILES`, `lit/CHAPTERS`, `.gitignore` (one line each at the end); `libc/Makefile` (`PROGS`, the block after `$(B)/win.o`), `Makefile` (`MUSL_NAMES`, target `winterm-test`), `tools/parallel_check.sh` (job `winterm`); `lit/video.nw` (`termcore.h`: field and call of `scrolling`), `lit/console.nw` (`kputch`, `PTY_FIRST_POOL`); the end of this file (section 92).
+
+## 93. The file manager `/musl/files` (branch `m6-files`; chapter `lit/files.nw`; issue #90; milestone M6)
+
+Scope of section 85.6, built on the window server (90) and LVGL (88). Number 93 is provisional: the lead renumbers (91 and 92 are taken by parallel branches).
+
+### 93.1 What exists
+
+- **`libc/files_ops.h`** (plain C, host-testable): paths (`fo_join`, `fo_normalize`, `fo_parent`, `fo_is_inside`), `fo_human_size`, `fo_format_time` (UTC), `fo_read_dir` + `fo_sort` (folders first, then case-blind *natural* order: `file2` before `file10`), `fo_kind`/`fo_icon_name` (suffix to Bootstrap icon), the parser of `/etc/openwith.conf` (`suffix command args`, `suffix none`, `#`), and the **job**: a list of small items (mkdir, copy one file, unlink, rmdir) made first and run in steps of one 64 KByte block (`fo_job_step`). Copy, move, delete and rename are all jobs, so the window stays alive and can show a progress bar and a Cancel button (a half written file is removed). A move tries `rename`; any failure except ENOENT falls back to copy + delete, because **the Minix root cannot rename a folder (EPERM) and cannot rename across to FAT** (section 71 / `linux_renameat`). A target name that exists is `EEXIST`, except for a paste in the same folder (`a (copy).txt`); a folder into itself is `EINVAL`.
+- **`libc/files.c`** (`/musl/files [-l logfile] [folder]`): dark flat window 820x560: toolbar (back, forward, up, home, editable path bar, view switch list/icons, new folder, delete), sidebar (Home, Root, Temp, DEVICES = `/Volumes` read once a second with an eject button per stick), listing in list view (icon, name, size, modified) or icon view, status bar (items, selection, free space by `statvfs`). **Virtual list:** only the slots for the visible rows exist and are refilled when the list scrolls (500 entries cost the same as 20). Click, Ctrl+click, Shift+click, double click (500 ms), right-click menu (Open, Rename, Copy, Cut, Paste, Delete, New folder, Properties; for a stick Open, Eject), inline rename (F2; a new folder starts with the name edit), keys: arrows, Home/End, Enter, Backspace, F2, F5, Delete, Ctrl+C/X/V/A/L/H, Ctrl+Shift+N, Alt+Left/Right, type a letter to jump. Messages for errors (permission, no space, name exists) are a modal box. Open: folder enters; file by `/etc/openwith.conf` (`txt nano`, `wav play`, `ppm none`): in `/musl/winterm -e cmd file` if that program exists, else started directly; a command starting with `@` is a program with its own window; no entry says "No program for this file."; an executable runs itself.
+- **Sticks:** the poll finds `/Volumes/X` appearing and vanishing; eject uses the call of the `eject` program (syscall 640, operation 1 to find the source of the mount point, operation 4); a folder that vanishes (stick pulled) sends the window to `/` with a message.
+- `/etc/openwith.conf` is new (disk, `GUI_DISK_FILES`).
+
+### 93.2 Tests
+
+`make files-test`: `tools/files_test.c` on the host (82 checks: paths, sizes, natural sort, 500 entries, openwith, copy of a tree with a 300000 byte file in several steps, EEXIST/EINVAL, `(copy)` names, move by rename, move with rename forced to fail, move over a real device boundary on macOS (`$TMPDIR` to the checkout), delete of 500 files, cancel) and `tools/files_test.py` in qemu (job `files` of `pcheck`, ports 47860/47861, **about 4.5 minutes, 37 checks, all passed**): layout and colours by pixels, select, double click into a folder, back, new folder with a typed name (`ls` confirms), copy and paste, the error for an existing name, delete with confirmation, a FAT stick plugged with `device_add` (sidebar entry, a file copied onto it from the Minix disk, a folder of 300 files with the End key, eject with the button), and a stick pulled while it is shown (the window goes to `/` with a message). The checks are lines of the client's log (`-l`) plus pixel samples of screen dumps. Path bar, up/forward, arrows, F2, context menu and open-with are only exercised by hand and in the code (the first, longer version of the test did run them; they were cut to keep the job short), except what the host test covers (all file operations).
+
+### 93.3 Found on the way
+
+- LVGL sends `PRESSED` to the focused text field when Return is typed; the click handler of the path bar must look at the input device (`lv_indev_get_type`), else the field is edited again right after Return.
+- Objects on `lv_layer_top` do not get the theme's font: set it on the veil.
+- The German layout: `/` is Shift+7 and `-` is the key `slash` in qemu's `sendkey`.
+- The Minix root refuses to rename directories: "New folder" then rename is a copy + delete job.
+- The user's report of `cat /var/run/winsrv.pid` giving `esser@`: the output of `run()` in the tests ends in the beginning of the prompt (`hgesser@ulix[..]`), the regex `PROMPT` starts at `ulix`. Tests that parse numbers must cut the prompt user name (not changed here).
+
+### 93.4 Not done / board only
+
+Not tested: the speed on the board (software renderer, uncached screen), `winterm` (not in this branch: the call is `/musl/winterm -e cmd file` and falls back), icons of 300+ items scrolled with the wheel (keys were tested; the wheel is in the port layer), Ctrl+click and Shift+click selection (only in the code), the icon view in qemu, dragging. No sort by column, no search, no trash (delete is permanent and says so), no permissions dialog, no drag and drop, no thumbnails.
+
+### 93.5 Merge notes
+
+New `lit/files.nw` (`lit/FILES`, `lit/CHAPTERS`, `.gitignore`), `Makefile` (`MUSL_NAMES`, `GUI_DISK_FILES`, target `files-test`), `libc/Makefile` (`PROGS`, `WINCLIENTS`, header dependency), `tools/parallel_check.sh` (job `files`), `etc/openwith.conf`, `tools/files_test.c/.py`, this section. Shared lists conflict as always: keep both sides.
