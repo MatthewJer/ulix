@@ -199,3 +199,4 @@ libc/lvwin.h
 libc/lvwin.c
 libc/wintest.c
 libc/files_ops.h
+libc/files.c
