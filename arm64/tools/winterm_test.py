@@ -79,48 +79,13 @@ def mon (text, pause=0.15):
     except socket.timeout: pass
 
 # ------------------------------------------------------------------------------------------------------------------ reading text off the screen
-def load_font ():
-    """the Terminus 8x16 glyphs of ASCII: 16 bytes (one per line) -> character"""
-    here = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(here, '..', '..', 'third_party', 'terminus', 'ter-u16n.bdf')
-    glyphs, cp, rows, inbits = {}, None, [], False
-    for line in open(path):
-        t = line.split()
-        if not t: continue
-        if t[0] == 'ENCODING': cp = int(t[1])
-        elif t[0] == 'BITMAP': rows, inbits = [], True
-        elif t[0] == 'ENDCHAR':
-            inbits = False
-            if cp is not None and 0x20 <= cp < 0x7f: glyphs[bytes(rows)] = chr(cp)
-        elif inbits: rows.append(int(t[0], 16))
-    return glyphs
-GLYPHS = load_font()
+GLYPHS, text_of = screendump.GLYPHS, screendump.text_of      # (the Terminus bitmaps and the reader live in screendump.py: the desktop test reads the terminal window too)
 
 def dump (name=None):
     w, h, px = screendump.dump(m)
     if name and os.environ.get('RAMFB_PNG'): screendump.write_png('%s-%s.png' % (os.environ['RAMFB_PNG'], name), w, h, px)
     return w, h, px
 def at (d, x, y): w, h, px = d; return tuple(px[3 * (y * w + x):3 * (y * w + x) + 3])
-
-def text_of (d, ox, oy, cols, rows):
-    """the characters of the cells (ox, oy = the top left pixel of the grid): a pixel is "set" if it is bright. Cells that are inverse (the cursor) are read as inverse."""
-    w, h, px = d
-    lines = []
-    for r in range(rows):
-        out = ''
-        for c in range(cols):
-            bits = []
-            for y in range(16):
-                b = 0
-                for x in range(8):
-                    p = 3 * ((oy + r * 16 + y) * w + ox + c * 8 + x)
-                    b = b * 2 + (1 if px[p] + px[p + 1] + px[p + 2] > 300 else 0)
-                bits.append(b)
-            ch = GLYPHS.get(bytes(bits))
-            if ch is None: ch = GLYPHS.get(bytes(255 - b for b in bits), '#') if sum(bits) > 16 * 128 else '?'   # the cursor block: swapped colours
-            out += ch
-        lines.append(out.rstrip())
-    return lines
 
 def screen (win, name=None, cols=80, rows=24):
     d = dump(name)

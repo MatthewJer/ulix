@@ -98,6 +98,8 @@ in the small font); the grid in use is the beginning of them.
 
 static struct win *win;
 static int pair = -1, shell_pid, shell_done;
+static int held;                                               /* the program failed: the window stays until a key is pressed, so that its last words can be read */
+static void quit (const char *why);
 static int cw, ch, cols, rows;                  /* size of a cell in pixels, size of the grid in cells */
 static const struct tfont *font;
 static const char *title = "Terminal";
@@ -359,6 +361,7 @@ static int key_bytes (const struct wp_input *in, char *out) {  /* what to type f
 
 static void key_event (const struct wp_input *in) {
   if (!in->ev.pressed) return;
+  if (held) quit ("a key after the failure");                  /* the program has failed and the window waited for this */
   int shift = (in->mods & (KM_LSHIFT | KM_RSHIFT)) != 0, ctrl = (in->mods & 0x11) != 0;
   if (shift && in->usage == 0x4b) { scroll_view (rows - 1);  return; }       /* Shift+Page Up and Page Down */
   if (shift && in->usage == 0x4e) { scroll_view (1 - rows);  return; }
@@ -420,6 +423,11 @@ static void pointer_event (const struct guievent *ev) {
 The shell runs in a child process. It becomes a user of the slave end of the pair with [[pty_slave_enter]] (the pair is a terminal of the book: this is its [[setterm]]), gets its
 environment, and is replaced by the program. The child must not keep the socket of the window server: when the window program ends, the server has to see it at once.
 
+The call does a second thing that the book's [[setterm]] does not: the standard input, output and error of the child become the terminal again. A window that is started by the desktop or the panel (or by the file
+manager) has its descriptors 0 to 2 in [[/dev/null]] and in the log of [[startx]] (the screen belongs to the window server, the console must stay quiet). Without this the shell read an end of file, ended with status 0,
+and the window closed at once with no message; \texttt{nano} complained ``Standard input is not a terminal''. Started from a shell (\texttt{daemon}) the descriptors are the terminal anyway, which is why the first tests never saw it.
+Every way out of [[winterm]] now says why on stderr (the log of the session), and when the program failed (status not 0: \texttt{wifisetup} without a card, a program that is not there) the window stays, with the status in its last line, until a key is pressed.
+
 <<winterm: the shell>>=
 static void start_program (char **argv) {
   shell_pid = fork ();
@@ -428,11 +436,13 @@ static void start_program (char **argv) {
     pty_slave_enter (pair);
     setenv ("TERM", "xterm", 1);
     execv (argv[0], argv);
+    fprintf (stderr, "winterm: cannot run %s: %s\n", argv[0], strerror (errno));      /* (stderr is the terminal now: the user sees it in the window) */
     _exit (127);
   }
 }
 
-static void quit (void) {                                      /* the window goes, and with it the programs on its pair */
+static void quit (const char *why) {                           /* the window goes, and with it the programs on its pair */
+  fprintf (stderr, "winterm: closing the window (%s)\n", why);
   pty_nhangup (pair);
   win_close (win);
   exit (0);
@@ -449,7 +459,7 @@ static void window_event (const struct wp_msg *m) {
     if (win->gen != drawn_gen) window_changed ();
     break;
   case WP_E_CLOSE_REQ:
-    quit ();
+    quit ("close request");
     break;
   default: break;
   }
@@ -495,20 +505,30 @@ int main (int argc, char **argv) {
   window_changed ();                                           /* the first picture: black */
 
   for (;;) {
-    int n = read_pair (dirty ? 0 : 10);                        /* wait here when there is nothing to do */
-    if (n < 0) quit ();                                        /* the pair was hung up under us */
+    int n = 0;
+    if (held) usleep (10000);                                  /* (nothing to read any more: wait for the key) */
+    else n = read_pair (dirty ? 0 : 10);                       /* wait here when there is nothing to do */
+    if (n < 0) quit ("the terminal was hung up");              /* the pair was hung up under us */
     for (int i = 0; i < 16 && n > 0; i++) n = read_pair (0);   /* a burst of output: draw it once */
     struct wp_msg m;
     int r;
     while ((r = win_next (&m, 0)) > 0) window_event (&m);
-    if (r < 0) quit ();                                        /* the server has gone */
+    if (r < 0) quit ("the window server has gone");            /* the server has gone */
     if (dirty) refresh (0);
     int status;
     if (!shell_done && waitpid (shell_pid, &status, WNOHANG) != 0) {          /* the program has ended: read what it said last, then close */
       shell_done = 1;
       while (read_pair (100) > 0) ;
+      fprintf (stderr, "winterm: %s %s, status %d\n", program[0], WIFEXITED (status) ? "ended" : "was killed", WIFEXITED (status) ? WEXITSTATUS (status) : WTERMSIG (status));
+      if (!WIFEXITED (status) || WEXITSTATUS (status) != 0) {  /* a failure (wifisetup without a card, a program that is not there): keep the window, say it */
+        char msg[100];
+        snprintf (msg, sizeof msg, "\r\n[%s %s with status %d: press a key]", program[0], WIFEXITED (status) ? "ended" : "was killed", WIFEXITED (status) ? WEXITSTATUS (status) : WTERMSIG (status));
+        for (char *c = msg; *c; c++) feed (*c);
+        held = 1;  dirty = 1;
+        continue;
+      }
       refresh (0);
-      quit ();
+      quit ("the program has ended");
     }
   }
 }

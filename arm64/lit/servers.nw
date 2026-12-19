@@ -272,6 +272,7 @@ terminals, and a student can read all of it on three pages. The kernel already h
     a pool of eight pairs (any user): the number n (0 to 7) says which one
     pty_alloc ()                 take a free pair: n, or -1 if all eight are in use (660)
     pty_nread (n, &m)  pty_nwrite (n, &m)  pty_nhangup (n)  pty_nwinsize (n, rows, cols)       as above, for pair n (661 to 664)
+    pty_slave_enter (n)          for the child of the holder: the terminal of the process is the slave of pair n, and its standard input, output and error are that terminal (665)
 \end{verbatim}\end{quote}
 
 \begin{quote}\begin{verbatim}
@@ -288,7 +289,7 @@ Makefile changes the two constants in the generated header, the book and the x86
 which terminal the calling process uses (it is the field [[terminal]] of the process table, what Unix calls the controlling terminal). So the program that holds the master does
 \begin{quote}\begin{verbatim}
     n = pty_alloc ();                     // the master
-    if (fork () == 0) { setterm (PTY_FIRST_VT + n);  execl ("/bin/sh", ...); }       // the slave: a shell that has the pair as its terminal
+    if (fork () == 0) { pty_slave_enter (n);  execl ("/bin/sh", ...); }       // the slave: a shell that has the pair as its terminal
 \end{verbatim}\end{quote}
 and the shell and everything it starts have this terminal: they read their keys from its keyboard buffer, and their output goes through [[kputch]] to the master. The slave has no name in the file system; the string
 ``\texttt{/dev/pts/n}'' that the header [[libc/ulixpty.h]] formats is only for messages. (A real device file would need the VFS to open a terminal; nothing needs it yet.)
@@ -495,6 +496,21 @@ void syscall_pty_nwinsize (context_t *r) {
   if (vt < 0) eax_return (-1);                // (a size for a pair that is not ours: refused, never "pending")
   do_winsize (r, vt, (int)r->ecx, (int)r->edx);
 }
+
+// The child of the holder becomes a user of the slave: the book's [[setterm]], and the standard streams are the terminal again. Without the second part a program that was started
+// with its streams in a file or in [[/dev/null]] (the desktop starts its programs so: the screen belongs to the window server) would keep them, and the shell in a window would read an
+// end of file at once and end.
+void syscall_pty_nslave (context_t *r) {
+  int n = (int)r->ebx;
+  if (n < 0 || n >= PTY_POOL || pty[PTY_FIRST_VT + n].holder == 0) eax_return (-1);
+  TCB *t = &thread_table[thread_table[current_task].pid];
+  t->terminal = PTY_FIRST_VT + n;
+  for (int i = 0; i < 3; i++) {
+    if (t->files[i] >= 0) u_close (t->files[i]);
+    t->files[i] = i == 0 ? DEV_STDIN : i == 1 ? DEV_STDOUT : DEV_STDERR;
+  }
+  r->eax = 0;
+}
 @
 
 <<pty.c>>=
@@ -544,7 +560,7 @@ static inline int pty_winsize (int rows, int cols) { return syscall3 (__NR_pty_w
 \label{src:libc/ulixpty.h}
 
 A program that is built with musl calls the system calls of the book with the number plus 1024 (the same way as \texttt{ulixwifi.h} does it). The header has the four calls with a pair number, the structure of the messages,
-the number of the first terminal of the pool, and [[pty_slave_enter]], the two lines that make the calling process a user of the slave.
+the number of the first terminal of the pool, and [[pty_slave_enter]], which makes the calling process a user of the slave: its terminal is the slave, and its standard input, output and error are the terminal again.
 
 <<libc/ulixpty.h>>=
 #ifndef ULIXPTY_H
@@ -559,6 +575,7 @@ the number of the first terminal of the pool, and [[pty_slave_enter]], the two l
 #define NR_pty_nwrite   662
 #define NR_pty_nhangup  663
 #define NR_pty_nwinsize 664
+#define NR_pty_nslave   665
 #define NR_setterm      511
 
 struct pty_msg { unsigned char *buf; int len, timeout_ms; };
@@ -575,7 +592,7 @@ static inline int pty_nread (int n, struct pty_msg *m)          { return (int) u
 static inline int pty_nwrite (int n, struct pty_msg *m)         { return (int) ulix_svc3 (NR_pty_nwrite, n, (long) m, 0); }              // keys for the pair
 static inline int pty_nhangup (int n)                           { return (int) ulix_svc3 (NR_pty_nhangup, n, 0, 0); }                    // end the programs and give the pair back
 static inline int pty_nwinsize (int n, int rows, int cols)      { return (int) ulix_svc3 (NR_pty_nwinsize, n, rows, cols); }             // the window of the client: 0 = ok
-static inline void pty_slave_enter (int n)                      { ulix_svc3 (NR_setterm, PTY_FIRST_VT + n, 0, 0); }                      // the calling process now has the slave of pair n as its terminal
+static inline void pty_slave_enter (int n)                      { ulix_svc3 (NR_pty_nslave, n, 0, 0); }                                  // the calling process now has the slave of pair n as its terminal and standard streams
 static inline void pty_slave_name (int n, char *buf, int size)  { snprintf (buf, size, "/dev/pts/%d", n); }                              // (only a name for messages)
 #endif
 @

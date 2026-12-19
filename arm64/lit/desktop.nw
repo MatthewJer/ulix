@@ -920,6 +920,11 @@ autostart = panel
 \section{Tests}
 \label{sec:desktop:test}
 
-[[make desktop-test]] ([[tools/desktop_test.py]], serial port 47820, monitor 47821) runs the whole session in qemu [[virt]] with [[ramfb]] and a USB keyboard and mouse, as [[gui-test]] does. There is no terminal window
-and no file manager in this chapter's branch, so the test copies [[wintest]] to [[/musl/winterm]]: a click on \emph{Terminal} then opens a window that the panel must list. The test types [[startx]] as the user would,
-and the screen dumps and the log are the evidence.
+[[make desktop-test]] ([[tools/desktop_test.py]], serial port 47820, monitor 47821) runs the whole session in qemu [[virt]] with [[ramfb]] and a USB keyboard and mouse, as [[gui-test]] does. The programs of the
+session are the real ones: a click on \emph{Terminal} opens [[/musl/winterm]], which the panel must list. The test types [[startx]] as the user would, first as the normal user (\texttt{esser}) and then, after
+[[su]], as root, and the screen dumps and the log are the evidence. For \texttt{esser} the test also \emph{reads the text} of the terminal window (the Terminus reader of [[tools/screendump.py]]): the prompt, [[ls /etc]],
+the file manager opening [[ascii.txt]] in a window with \texttt{nano}, and the menu entry \emph{Wi-Fi} (\texttt{wifisetup} fails without a card, and the window must say so).
+
+\paragraph{A lesson.} Every earlier test started the terminal from a shell ([[daemon /musl/winterm]]), and the first real click on the icon closed the window at once. Programs of the session have their standard streams in
+[[/dev/null]] and in the log (the screen belongs to the window server). [[pty_slave_enter]] only changed the \emph{terminal} of the shell, not its descriptors 0 to 2, so the shell read an end of file and ended. The system call
+now also makes the descriptors the terminal again (chapter \ref{ch:winterm}, section ``The shell''); and [[winterm]] says why it ends: on stderr, and in the window when the program failed.

@@ -4,13 +4,17 @@
 usage (in arm64/): python3 tools/desktop_test.py ulix-shell.bin disk.img      (serial port QEMU_PORT, default 47820; the monitor takes the next one)
 
 The test types "startx" on the serial console as a person would. What is checked: the panel at the bottom (start button, clock, tray), the wallpaper gradient, the desktop icons and their
-selection; the start menu (popup) and its entries; /musl/winterm (a copy of wintest: there is no terminal window in this branch) started from the menu and by a double click, and the task button that
-appears and goes; Log out ends startx; then a second session under daemon: a crashed panel is started again, a killed winsrv ends the session and gives the console back.
+selection; the start menu (popup) and its entries; /musl/winterm started from the menu and by a double click, and the task button that appears and goes; Log out ends startx; then a second session under daemon: a crashed panel is
+started again, a killed winsrv ends the session and gives the console back.
+The first session is the one of the normal user (esser, the login of the test system), the second one root's: the programs that the desktop starts have their standard streams in /dev/null and
+in the log, and the terminal window must still give its shell the terminal (it did not once: the window closed at once). In the window of esser the test reads the TEXT off the screen: the prompt, ls,
+typing; then the file manager opens a text file in a terminal window with nano; the menu entry Wi-Fi opens wifisetup in a window.
 RAMFB_PNG=prefix keeps the screen dumps as prefix-NAME.png.
 """
 import os, re, socket, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import screendump
+GLYPHS, text_of = screendump.GLYPHS, screendump.text_of
 
 kernel, disk = sys.argv[1:3]
 PORT = int(os.environ.get('QEMU_PORT', 47820))
@@ -131,19 +135,68 @@ def wait_panel (seconds=40):
         time.sleep(1); d = dump()
         if near(at(d, 500, SH - 20), PANEL, 3): return d
     return d
+SPECIAL = {' ': 'spc', '/': 'shift-7', '-': 'slash', '.': 'dot', '\n': 'ret'}
+def type_keys (text):                                              # keys through the monitor; the guest has the German layout: y and z are swapped
+    for c in text: key(SPECIAL.get(c, {'y': 'z', 'z': 'y'}.get(c, c)), 0.25)
+    key('ret', 0.5)
+def window_text (pattern):
+    """the text of a terminal window (80 x 24): the window can be at one of the places where the server puts a new window; returns the first text that matches"""
+    d = dump()
+    for ox, oy in ((40, 30), (68, 58), (96, 86), (124, 114)):
+        lines = text_of(d, ox + BORDER, oy + TITLE, 80, 24)
+        if re.search(pattern, '\n'.join(lines)): return lines
+    return None
+def wait_window_text (pattern, what, seconds=30):
+    for _ in range(seconds):
+        lines = window_text(pattern)
+        if lines: return check(True, what)
+        time.sleep(1)
+    dump('failed-%d' % int(time.time()))
+    return check(False, what)
+def window_shift ():
+    """how far the focused window is from the first place (40, 30): the server puts every new window a little lower and further right"""
+    d = dump()
+    for y in range(0, 300):
+        for x in range(0, 400):
+            if near(at(d, x, y), ACTIVE, 3) and near(at(d, x + 20, y + 4), ACTIVE, 3): return x - 40, y - 30
+    return 0, 0
 def type_line (line):
     for c in line.encode() + b'\r': s.send(bytes([c])); time.sleep(0.03)
 
 try:
     expect(rb'Screen: 1024x768', 'the kernel found ramfb')
     expect(PROMPT, 'a shell prompt', 240)
+
+    # ---------------------------------------------------------------------------------------------------------- 0. the normal user (esser): terminal, file manager, Wi-Fi
+    run('cp /etc/hosts /tmp/a.txt')                                  # a text file in the folder "Temp" of the file manager
+    type_line('startx')
+    expect(rb'the session is running', 'esser: startx printed that the session is running', 60)
+    wait_panel()
+    double_click(*icon_cell(3)); time.sleep(4)
+    wait_window_text(r'esser@ulix\[\d+\]:\S*\$', 'esser: the desktop icon Terminal opens a window that stays and shows the prompt of the shell')
+    type_keys('ls /etc')
+    wait_window_text(r'startx\.conf', 'esser: typing "ls /etc" in the window shows the file names')
+    key('alt-f4', 1.0); time.sleep(2)
+    double_click(*icon_cell(2)); time.sleep(5)                       # the file manager; its place "Temp" has the one file, and openwith.conf says: txt is opened with nano
+    sx, sy = window_shift()
+    click(105 + sx, 211 + sy); time.sleep(2)
+    double_click(300 + sx, 137 + sy); time.sleep(6)
+    wait_window_text(r'GNU nano', 'esser: the file manager opens a.txt in a terminal window with nano')
+    key('alt-f4', 1.0); time.sleep(2); key('alt-f4', 1.0); time.sleep(2)     # the terminal window, then the file manager
+    click(*START); time.sleep(1); click(*entry(2)); time.sleep(4)
+    wait_window_text(r'wifisetup .*status \d+: press a key', 'esser: the menu entry Wi-Fi opens wifisetup in a window (it fails here, there is no card, and the window says so)')
+    key('a', 1.0); time.sleep(1.5)
+    click(*START); time.sleep(1); click(*entry(3))
+    expect(rb'the session has ended', 'esser: Log out ended the session', 60)
+    expect(PROMPT, 'esser: the shell prompt is back', 30)
+    out = logfile('/var/log/startx.log')
+    check('run /musl/winterm -e' in out and 'this needs a terminal' not in out and 'cannot' not in out, 'esser: startx.log has no complaint (no "needs a terminal", no "cannot")')
+
     for c in b'su\r': s.send(bytes([c])); time.sleep(0.03)             # /musl belongs to root: become root with the password of the test system
     expect(rb'Enter root password: ', 'su asks for the root password')
     for c in b'xyz\r': s.send(bytes([c])); time.sleep(0.03)
     PROMPT = rb'ulix\[\d+\]:[/\w]*# '
     expect(PROMPT, 'a root shell')
-    out = run('cp /musl/wintest /musl/winterm'); out += run('chmod 755 /musl/winterm')
-    check('cannot' not in out and 'denied' not in out, '/musl/winterm is a copy of wintest (there is no terminal window in this branch): %r' % out.strip()[:60])
     check('autostart = panel' in run('cat /etc/startx.conf') and 'Failed' not in run('stat /bin/startx') and 'Failed' not in run('stat /musl/panel'), '/etc/startx.conf, /bin/startx and /musl/panel are on the disk')
 
     # ---------------------------------------------------------------------------------------------------------- 1. startx
@@ -170,7 +223,8 @@ try:
     click(600, 300); time.sleep(0.8)
     d2 = dump()
     check(count_diff(d0, d2, 12, 12 + 96 * 2, 100, 12 + 96 * 2 + 88) < 80, 'a click on the empty desktop selects nothing again')
-    double_click(*icon_cell(2)); time.sleep(1.5)                  # /musl/files does not exist in this branch: the log says so
+    double_click(*icon_cell(2)); time.sleep(4)                    # the file manager
+    key('alt-f4', 1.0); time.sleep(2)
 
     # ---------------------------------------------------------------------------------------------------------- 3. the start menu
     click(*START); time.sleep(1.2)
@@ -181,11 +235,12 @@ try:
     d = dump()
     check(not near(at(d, 200, MENU_Y + 20), MENU, 3), 'a second click on the start button closes the menu (it toggles)')
     click(*START); time.sleep(1)
-    click(*entry(1)); time.sleep(4)                                # Terminal = /musl/winterm = wintest
+    click(*entry(1)); time.sleep(4)                                # Terminal = /musl/winterm
     d = dump('3-terminal')
     check(not near(at(d, 200, MENU_Y + 20), MENU, 3), 'the menu closed after the click')
     check(near(at(d, 190, 38), ACTIVE), 'the entry Terminal started a program: its window is there with the blue title bar of the focused window')
     check(count_colour(d, 52, SH - PH, 230, SH, HOVER) > 800 and count_colour(d, 52, SH - PH, 230, SH, ACCENT) > 100, 'the task list has a lit button with the blue line for it')
+    wait_window_text(r'root@ulix\[\d+\]:\S*#', 'root: the window shows the prompt of root\'s shell')
     goto(600, 300)
 
     # ---------------------------------------------------------------------------------------------------------- 4. the task button
@@ -225,7 +280,7 @@ try:
     check(not near(at(d, 500, SH - 20), PANEL, 3), 'the panel is gone, the console is back')
     out = logfile('/var/log/startx.log')
     check(out.count('started /musl/winterm') >= 2, 'startx.log: /musl/winterm was started twice (menu and icon)')
-    check('cannot start /musl/files: no such program' in out, 'startx.log: the missing file manager is reported, nothing else happens')
+    check('started /musl/files' in out and 'cannot' not in out, 'startx.log: the file manager was started, no complaint')
     check('panel: running: 1024 x 40' in out and 'desktop: running: 1024 x 768' in out, 'startx.log: panel and desktop are up')
     check('log out: SIGTERM to' in out, 'startx.log: the panel sent the signal')
     check('running /bin/poweroff' not in out, 'the cancelled question did not shut down')

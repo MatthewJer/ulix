@@ -45,3 +45,42 @@ if __name__ == '__main__':
     w, h, px = dump(s)
     (write_png if sys.argv[2].endswith('.png') else write_ppm)(sys.argv[2], w, h, px)
     print('%s: %d x %d' % (sys.argv[2], w, h))
+
+# ------------------------------------------------------------------------------------------------------------------ reading text off a screen dump
+def load_font ():
+    """the Terminus 8x16 glyphs of ASCII: 16 bytes (one per line) -> character"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, '..', '..', 'third_party', 'terminus', 'ter-u16n.bdf')
+    glyphs, cp, rows, inbits = {}, None, [], False
+    for line in open(path):
+        t = line.split()
+        if not t: continue
+        if t[0] == 'ENCODING': cp = int(t[1])
+        elif t[0] == 'BITMAP': rows, inbits = [], True
+        elif t[0] == 'ENDCHAR':
+            inbits = False
+            if cp is not None and 0x20 <= cp < 0x7f: glyphs[bytes(rows)] = chr(cp)
+        elif inbits: rows.append(int(t[0], 16))
+    return glyphs
+
+def text_of (d, ox, oy, cols, rows):
+    """the characters of the cells (ox, oy = the top left pixel of the grid): a pixel is "set" if it is bright. Cells that are inverse (the cursor) are read as inverse."""
+    w, h, px = d
+    lines = []
+    for r in range(rows):
+        out = ''
+        for c in range(cols):
+            bits = []
+            for y in range(16):
+                b = 0
+                for x in range(8):
+                    p = 3 * ((oy + r * 16 + y) * w + ox + c * 8 + x)
+                    b = b * 2 + (1 if px[p] + px[p + 1] + px[p + 2] > 300 else 0)
+                bits.append(b)
+            ch = GLYPHS.get(bytes(bits))
+            if ch is None: ch = GLYPHS.get(bytes(255 - b for b in bits), '#') if sum(bits) > 16 * 128 else '?'   # the cursor block: swapped colours
+            out += ch
+        lines.append(out.rstrip())
+    return lines
+
+GLYPHS = load_font()
