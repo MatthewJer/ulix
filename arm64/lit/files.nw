@@ -921,6 +921,8 @@ static void text_begin (lv_obj_t *ta, int kind) {
   edit_ta = ta;  edit_kind = kind;
   lv_group_add_obj (lw->port.group, ta);
   lv_group_focus_obj (ta);
+  struct guievent idle = { GEV_KEY, 0, 0, 0, 0, 0, 0, 0 };            /* a key release first: otherwise LVGL drops the first typed letter of a field that was just focused */
+  lvport_event (&lw->port, &idle);
 }
 static void rename_finish (int commit);
 static void text_end (int commit) {
@@ -1201,10 +1203,11 @@ static void eject_volume (const char *name) {               /* the call of the p
   for (int i = 0; i < 16; i++) {
     memset (&m, 0, sizeof m);  m.op = 1;  m.index = i;
     if (syscall (1024 + 640, &m) != 0) break;
-    say ("mount entry %s", m.out);
     char *on = strstr (m.out, " on "), *ty = strstr (m.out, " type ");
     if (!on || !ty) continue;
     *ty = 0;
+    size_t mlen = strlen (on + 4);
+    if (mlen > 1 && on[4 + mlen - 1] == '/') on[4 + mlen - 1] = 0;      /* the table keeps the mount point with a slash at the end */
     if (strcmp (on + 4, mp) != 0) continue;
     *on = 0;
     char src[64];  snprintf (src, sizeof src, "%s", m.out);
@@ -1374,10 +1377,10 @@ static void on_edit_ready (lv_event_t *e) {                    /* Return in the 
 
 /* --- keyboard --- */
 
-static void move_selection (int delta, int extend) {
+static void move_selection (int delta, int extend) {            /* delta: steps from the anchor; INT_MIN / INT_MAX: the first or last entry */
   if (!list.n) return;
   int cur = anchor >= 0 ? anchor : first_selected ();
-  int i = cur < 0 ? (delta > 0 ? 0 : list.n - 1) : cur + delta;
+  int i = delta == -list.n ? 0 : delta == list.n ? list.n - 1 : cur < 0 ? (delta > 0 ? 0 : list.n - 1) : cur + delta;
   if (i < 0) i = 0;
   if (i >= list.n) i = list.n - 1;
   if (extend && anchor >= 0) { select_range (anchor, i);  scroll_visible (i);  last_click = -1;  return; }
@@ -1435,7 +1438,6 @@ static int on_message (struct lvwin *w, const struct wp_msg *m) {
   mods = m->p.input.mods;
   if (ev->type == GEV_POINTER && (ev->buttons & GBTN_LEFT) && edit_ta && !inside (edit_ta, ev->x, ev->y)) text_end (1);
   if (ev->type != GEV_KEY) return 0;
-  if (ev->pressed) say ("hook key %u edit %d dlg %d menu %d job %d", ev->key, edit_ta != 0, dlg_back != 0, menu_back != 0, job_active);
   if (!ev->pressed) return edit_ta == 0;                                 /* releases: only the text fields care */
   if (dlg_back) {
     if (ev->key == GKEY_ENTER && dlg_ok) { on_dlg_ok (0); }
@@ -1449,7 +1451,6 @@ static int on_message (struct lvwin *w, const struct wp_msg *m) {
     return 0;                                                            /* the text field takes it */
   }
   if (job_active) return 1;
-  say ("key %u usage %x mods %x", ev->key, m->p.input.usage, mods);
   return key_in_list (ev, m->p.input.usage);
 }
 
