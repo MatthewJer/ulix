@@ -396,16 +396,21 @@ static int fo_job_copy (struct fo_job *j, const char *src, const char *dstdir) {
   return fo_walk_copy (j, src, dst);
 }
 
-static int fo_job_move (struct fo_job *j, const char *src, const char *dstdir) {
-  char dst[FO_PATH], parent[FO_PATH];
-  fo_parent (src, parent, sizeof parent);
-  if (strcmp (parent, dstdir) == 0) return 0;                                       /* moved to where it is */
-  if (fo_target (j, src, dstdir, 0, dst, sizeof dst) != 0) return -1;
+/* rename or move src to the exact name dst: rename if the file system can, else copy and delete (the Minix disk cannot rename a folder, and nothing crosses to a stick) */
+static int fo_job_relocate (struct fo_job *j, const char *src, const char *dst) {
   int r = fo_no_rename ? (errno = EXDEV, -1) : rename (src, dst);
   if (r == 0) { j->moved++;  return 0; }
   if (errno == ENOENT) return fo_fail (j, ENOENT, src);
   if (fo_walk_copy (j, src, dst) != 0) return -1;                                   /* another file system, or a folder on the Minix disk */
   return fo_walk_delete (j, src);
+}
+
+static int fo_job_move (struct fo_job *j, const char *src, const char *dstdir) {
+  char dst[FO_PATH], parent[FO_PATH];
+  fo_parent (src, parent, sizeof parent);
+  if (strcmp (parent, dstdir) == 0) return 0;                                       /* moved to where it is */
+  if (fo_target (j, src, dstdir, 0, dst, sizeof dst) != 0) return -1;
+  return fo_job_relocate (j, src, dst);
 }
 
 static int fo_job_step (struct fo_job *j) {           /* 1: more to do, 0: finished, -1: error (j->error) */
@@ -550,6 +555,7 @@ struct slot { lv_obj_t *obj, *icon, *name, *size, *date; int index; };
 static struct slot *pool;  static int npool, cols = 1, cellw, cellh = ROW_H;
 static lv_obj_t *view, *spacer, *header, *pathbar, *side, *status_l, *status_r, *tb_back, *tb_fwd, *tb_up, *tb_home, *tb_view, *tb_icon_view;
 static lv_obj_t *back_icon, *fwd_icon;
+static const lv_font_t *ui_font;                                /* the layers above the window do not get the font of the theme */
 static lv_obj_t *menu_back, *dlg_back, *dlg_bar, *dlg_text, *edit_ta;
 static void (*dlg_ok) (void);
 
@@ -633,6 +639,7 @@ static void bind (void) {
   }
 }
 
+static void status_update (void);
 static void open_entry (int i);
 static void select_only (int i);
 static void select_toggle (int i);
@@ -657,7 +664,7 @@ static void on_view_click (lv_event_t *e) {                     /* empty space: 
   if (lv_event_get_target (e) != view) return;
   memset (sel, 0, list.n);  anchor = -1;
   bind ();
-  lv_label_set_text (status_l, "");
+  status_update ();
 }
 
 static void status_update (void);
@@ -771,6 +778,7 @@ static lv_obj_t *dialog_open (const char *title, const char *msg, int h) {
   lv_obj_set_style_bg_color (dlg_back, lv_color_black (), 0);
   lv_obj_set_style_bg_opa (dlg_back, 120, 0);
   lv_obj_add_flag (dlg_back, LV_OBJ_FLAG_CLICKABLE);
+  if (ui_font) lv_obj_set_style_text_font (dlg_back, ui_font, 0);
   lv_obj_t *p = plain (dlg_back);
   lv_obj_set_size (p, 400, h);
   lv_obj_center (p);
@@ -923,7 +931,11 @@ static void text_end (int commit) {
   edit_ta = 0;  edit_kind = EDIT_NONE;
 }
 
-static void rename_finish (int commit) {                          /* commit: do the rename; the field goes in every case */
+static struct fo_job job;
+static char rename_target[FO_NAME];                              /* after the job: select this name */
+static void job_begin (const char *what);
+
+static void rename_finish (int commit) {                          /* commit: do the rename (as a job: a folder on the Minix disk is copied and deleted); the field goes in every case */
   char nw[FO_NAME];
   lv_obj_t *ta = edit_ta;
   snprintf (nw, sizeof nw, "%s", lv_textarea_get_text (ta));
@@ -936,10 +948,11 @@ static void rename_finish (int commit) {                          /* commit: do 
   char from[FO_PATH], to[FO_PATH];  struct stat st;
   fo_join (from, sizeof from, cwd, edit_old);  fo_join (to, sizeof to, cwd, nw);
   if (lstat (to, &st) == 0) { message ("%s: %s", nw, fo_error_text (EEXIST));  reload_keep ();  return; }
-  if (rename (from, to) != 0) { int e = errno;  message ("Cannot rename '%s': %s", edit_old, fo_error_text (e));  reload_keep ();  return; }
+  fo_job_init (&job);
+  if (fo_job_relocate (&job, from, to) != 0) { char m[FO_PATH + 100];  fo_job_message (&job, m, sizeof m);  message ("%s", m);  fo_job_free (&job);  reload_keep ();  return; }
   say ("%s %s %s", was_new ? "mkdir" : "rename", edit_old, nw);
-  reload_keep ();
-  for (int i = 0; i < list.n; i++) if (!strcmp (list.e[i].name, nw)) { select_only (i);  scroll_visible (i); }
+  snprintf (rename_target, sizeof rename_target, "%s", nw);
+  job_begin ("Renaming");
 }
 
 static void on_edit_ready (lv_event_t *e);
@@ -950,11 +963,12 @@ static void rename_begin (int i, int is_new) {
   int x, y;  item_pos (i, &x, &y);
   lv_obj_t *ta = lv_textarea_create (view);
   lv_textarea_set_one_line (ta, true);
-  lv_textarea_set_text (ta, list.e[i].name);
+  if (is_new) { lv_textarea_set_text (ta, "");  lv_textarea_set_placeholder_text (ta, list.e[i].name); }      /* typing replaces the default name; Return keeps it */
+  else lv_textarea_set_text (ta, list.e[i].name);
   snprintf (edit_old, sizeof edit_old, "%s", list.e[i].name);
   edit_new = is_new;
   if (icon_view) { lv_obj_set_size (ta, cellw - 4, 30);  lv_obj_set_pos (ta, x + 2, y + 56); }
-  else { lv_obj_set_size (ta, cellw - 42 - 250, 26);  lv_obj_set_pos (ta, x + 38, y + 1); }
+  else { lv_obj_set_size (ta, cellw - 42 - 250, 34);  lv_obj_set_pos (ta, x + 38, y - 3); }
   lv_obj_add_event_cb (ta, on_edit_ready, LV_EVENT_READY, 0);
   text_begin (ta, EDIT_RENAME);
   say ("rename start %s", edit_old);
@@ -968,7 +982,6 @@ A job (the header's [[struct fo_job]]) runs from an LVGL timer: each call does s
 shows a progress dialog with a Cancel button; a short one is over before anybody sees a dialog. An error stops the job and is shown in a message box ([[fo_job_message]]).
 
 <<libc/files.c>>=
-static struct fo_job job;
 static int job_active;
 static lv_timer_t *job_timer;
 static char job_what[24];
@@ -986,6 +999,10 @@ static void job_finish (int error) {
   } else say ("job %s done %d items %llu bytes", job_what, job.n + job.moved, job.done);
   fo_job_free (&job);
   reload_keep ();
+  if (rename_target[0]) {
+    for (int i = 0; i < list.n; i++) if (!strcmp (list.e[i].name, rename_target)) { select_only (i);  scroll_visible (i); }
+    rename_target[0] = 0;
+  }
 }
 
 static void job_tick (lv_timer_t *t) {
@@ -1184,6 +1201,7 @@ static void eject_volume (const char *name) {               /* the call of the p
   for (int i = 0; i < 16; i++) {
     memset (&m, 0, sizeof m);  m.op = 1;  m.index = i;
     if (syscall (1024 + 640, &m) != 0) break;
+    say ("mount entry %s", m.out);
     char *on = strstr (m.out, " on "), *ty = strstr (m.out, " type ");
     if (!on || !ty) continue;
     *ty = 0;
@@ -1258,6 +1276,7 @@ static void menu_open (int x, int y, const int *acts, const char **labels, const
   menu_back = plain (top);
   lv_obj_set_size (menu_back, lv_pct (100), lv_pct (100));
   lv_obj_add_flag (menu_back, LV_OBJ_FLAG_CLICKABLE);
+  if (ui_font) lv_obj_set_style_text_font (menu_back, ui_font, 0);
   lv_obj_add_event_cb (menu_back, on_menu_away, LV_EVENT_CLICKED, 0);
   lv_obj_t *p = plain (menu_back);
   int w = 170, h = n * 30 + 8;
@@ -1338,7 +1357,11 @@ static void on_view (lv_event_t *e) {
   lv_obj_scroll_to_y (view, 0, LV_ANIM_OFF);
   make_pool ();  toolbar_update ();
 }
-static void on_pathbar_click (lv_event_t *e) { (void) e;  if (!edit_ta) text_begin (pathbar, EDIT_PATH); }
+static void on_pathbar_click (lv_event_t *e) {             /* only a mouse press: LVGL also sends PRESSED to the focused field when Return is typed */
+  (void) e;
+  lv_indev_t *in = lv_indev_active ();
+  if (!edit_ta && in && lv_indev_get_type (in) == LV_INDEV_TYPE_POINTER) text_begin (pathbar, EDIT_PATH);
+}
 
 static void on_edit_ready (lv_event_t *e) {                    /* Return in the path bar or the rename field */
   lv_obj_t *ta = lv_event_get_target (e);
@@ -1412,6 +1435,7 @@ static int on_message (struct lvwin *w, const struct wp_msg *m) {
   mods = m->p.input.mods;
   if (ev->type == GEV_POINTER && (ev->buttons & GBTN_LEFT) && edit_ta && !inside (edit_ta, ev->x, ev->y)) text_end (1);
   if (ev->type != GEV_KEY) return 0;
+  if (ev->pressed) say ("hook key %u edit %d dlg %d menu %d job %d", ev->key, edit_ta != 0, dlg_back != 0, menu_back != 0, job_active);
   if (!ev->pressed) return edit_ta == 0;                                 /* releases: only the text fields care */
   if (dlg_back) {
     if (ev->key == GKEY_ENTER && dlg_ok) { on_dlg_ok (0); }
@@ -1425,6 +1449,7 @@ static int on_message (struct lvwin *w, const struct wp_msg *m) {
     return 0;                                                            /* the text field takes it */
   }
   if (job_active) return 1;
+  say ("key %u usage %x mods %x", ev->key, m->p.input.usage, mods);
   return key_in_list (ev, m->p.input.usage);
 }
 
@@ -1456,7 +1481,7 @@ int main (int argc, char **argv) {
   }
   lw = lvwin_create ("Files", 820, 560);
   if (!lw) { say ("cannot create a window (is winsrv running?)");  return 1; }
-  const lv_font_t *font = lvwin_font (15, 0);
+  const lv_font_t *font = ui_font = lvwin_font (15, 0);
   lvport_theme (&lw->port, font, 1);
   lv_group_set_default (0);                                              /* only the text fields take the keyboard, and only while they are edited */
   lw->port.context_menu = on_context;

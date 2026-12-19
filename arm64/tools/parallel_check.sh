@@ -52,6 +52,7 @@ JOBLIST=(
   "ramfb|ramfb, the screen of qemu's virt: console on the screen, /dev/fb0, fbdemo, fbbench, a USB keyboard, screen dumps (TCP port 47620)|ramfb|virt||128"
   "lvgl|the GUI toolkit LVGL: a small screen drawn into memory, the pixels checked (TCP port 47640)|lvgl|virt||128"
   "gui|the window server winsrv and the LVGL client wintest on a screen with a USB mouse and keyboard: frames, move, resize, click, German umlauts, focus, Alt+Tab, Alt+F4, the console back (TCP ports 47800, 47801)|gui|virt||256"
+  "files|the file manager /musl/files: operations on the host, then in qemu with a USB mouse, keyboard and stick: listing, folders, new folder, copy, paste, delete, rename, menu, move to a stick, eject, pulled stick (TCP ports 47860, 47861)|files|virt||256"
   "guikernel|kernel parts of the window server: shared memory, 64 sockets, owner of keyboard and screen, keymap (virt and raspi4b)|guikernel|virt||128"
   "dtram|memory banks of the device trees of 1 to 8 GByte Pis (on the host)|dtram|host||128"
   "daemon|services: service and daemon, /etc/rc.d, pid file, a daemon on its own terminal, started at boot by rc.conf|daemon|virt||128"
@@ -118,6 +119,7 @@ if [ "$1" = "--job" ]; then
         ramfb) python3 tools/ramfb_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         lvgl) python3 tools/lvgl_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         gui) python3 tools/gui_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        files) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/files_test tools/files_test.c && gen/files_test && python3 tools/files_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
         guikernel) { mkdir -p gen && cc -Wall -Werror -o gen/keymap_test tools/keymap_test.c && gen/keymap_test && python3 tools/gui_kernel_test.py ulix-shell.bin $DISK kernel8-shell.img sd.img; } > "$log" 2>&1 ;;
         dtram) sh tools/dt_host_test.sh > "$log" 2>&1 ;;
       esac
