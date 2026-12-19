@@ -117,3 +117,142 @@ def drag (x, y, dx, dy):
     time.sleep(0.5); release()
 def key (name, pause=0.4): mon('sendkey %s' % name, pause)
 def logfile (path): return run('cat %s' % path)
+
+PANEL, MENU, HOVER, ACCENT = (0x23, 0x26, 0x29), (0x31, 0x36, 0x3b), (0x3b, 0x40, 0x45), (0x3d, 0xae, 0xe9)
+SW, SH, PH = 1024, 768, 40
+START = (24, SH - PH // 2)
+MENU_Y = SH - PH - (2 * 4 + 2 + 6 * 40 + 9)                      # the popup stands on the panel
+def entry (i): return (125, MENU_Y + 1 + 4 + 40 * i + 20 + (9 if i >= 3 else 0))     # 0 Files, 1 Terminal, 2 Wi-Fi, 3 Log out, 4 Restart, 5 Shut down
+def icon_cell (i): return (56, 12 + 96 * i + 44)
+def bright (d, x0, y0, x1, y1, lim=150): return sum(1 for y in range(y0, y1) for x in range(x0, x1) if min(at(d, x, y)) > lim)
+def wait_panel (seconds=40):
+    d = None
+    for _ in range(seconds):
+        time.sleep(1); d = dump()
+        if near(at(d, 500, SH - 20), PANEL, 3): return d
+    return d
+def type_line (line):
+    for c in line.encode() + b'\r': s.send(bytes([c])); time.sleep(0.03)
+
+try:
+    expect(rb'Screen: 1024x768', 'the kernel found ramfb')
+    expect(PROMPT, 'a shell prompt', 240)
+    for c in b'su\r': s.send(bytes([c])); time.sleep(0.03)             # /musl belongs to root: become root with the password of the test system
+    expect(rb'Enter root password: ', 'su asks for the root password')
+    for c in b'xyz\r': s.send(bytes([c])); time.sleep(0.03)
+    PROMPT = rb'ulix\[\d+\]:[/\w]*# '
+    expect(PROMPT, 'a root shell')
+    out = run('cp /musl/wintest /musl/winterm'); out += run('chmod 755 /musl/winterm')
+    check('cannot' not in out and 'denied' not in out, '/musl/winterm is a copy of wintest (there is no terminal window in this branch): %r' % out.strip()[:60])
+    check('autostart = panel' in run('cat /etc/startx.conf') and 'Failed' not in run('stat /bin/startx') and 'Failed' not in run('stat /musl/panel'), '/etc/startx.conf, /bin/startx and /musl/panel are on the disk')
+
+    # ---------------------------------------------------------------------------------------------------------- 1. startx
+    log = b''
+    type_line('startx')
+    expect(rb'the session is running', 'startx printed that the session is running', 60)
+    d = wait_panel()
+    dump('1-desktop')
+    check(near(at(d, 500, SH - 20), PANEL, 3) and near(at(d, 900, SH - 5), PANEL, 3), 'the panel is at the bottom, in the dark panel colour %s' % (at(d, 500, SH - 20),))
+    top, bot = at(d, 900, 100), at(d, 900, 600)
+    check(not near(top, WALLPAPER) and not near(bot, WALLPAPER) and top != bot and bot[2] > top[2], 'the wallpaper is a gradient (top %s, lower %s), not the server colour' % (top, bot))
+    check(count_colour(d, 0, SH - PH, 48, SH, ACCENT) > 30, 'the start button shows its icon in the accent colour')
+    check(bright(d, 940, SH - PH + 2, SW, SH - 2) > 20, 'the clock text is drawn at the right end of the panel (%d bright pixels)' % bright(d, 940, SH - PH + 2, SW, SH - 2))
+    check(bright(d, 880, SH - PH + 2, 940, SH - 2) > 20, 'the network and sound icons are drawn in the tray')
+    check(all(bright(d, 12, 12 + 96 * i, 100, 12 + 96 * i + 84) > 60 for i in range(4)), 'four desktop icons with names are at the left')
+
+    # ---------------------------------------------------------------------------------------------------------- 2. selecting icons
+    d0 = dump()
+    click(*icon_cell(2)); time.sleep(0.8)
+    d1 = dump('2-selected')
+    n = count_diff(d0, d1, 12, 12 + 96 * 2, 100, 12 + 96 * 2 + 88)
+    check(n > 800, 'one click selects the icon "File Manager" (%d pixels changed)' % n)
+    check(count_diff(d0, d1, 12, 12, 100, 100) < 200, 'and only that icon')
+    click(600, 300); time.sleep(0.8)
+    d2 = dump()
+    check(count_diff(d0, d2, 12, 12 + 96 * 2, 100, 12 + 96 * 2 + 88) < 80, 'a click on the empty desktop selects nothing again')
+    double_click(*icon_cell(2)); time.sleep(1.5)                  # /musl/files does not exist in this branch: the log says so
+
+    # ---------------------------------------------------------------------------------------------------------- 3. the start menu
+    click(*START); time.sleep(1.2)
+    d = dump('3-menu')
+    check(near(at(d, 200, MENU_Y + 20), MENU, 3) and near(at(d, 240, SH - PH - 20), MENU, 3), 'the start button opens a menu above the panel (colour %s)' % (at(d, 200, MENU_Y + 20),))
+    check(all(bright(d, 10, entry(i)[1] - 12, 240, entry(i)[1] + 12) > 40 for i in range(6)), 'six entries with icon and text')
+    click(*START); time.sleep(1.2)
+    d = dump()
+    check(not near(at(d, 200, MENU_Y + 20), MENU, 3), 'a second click on the start button closes the menu (it toggles)')
+    click(*START); time.sleep(1)
+    click(*entry(1)); time.sleep(4)                                # Terminal = /musl/winterm = wintest
+    d = dump('3-terminal')
+    check(not near(at(d, 200, MENU_Y + 20), MENU, 3), 'the menu closed after the click')
+    check(near(at(d, 190, 38), ACTIVE), 'the entry Terminal started a program: its window is there with the blue title bar of the focused window')
+    check(count_colour(d, 52, SH - PH, 230, SH, HOVER) > 800 and count_colour(d, 52, SH - PH, 230, SH, ACCENT) > 100, 'the task list has a lit button with the blue line for it')
+    goto(600, 300)
+
+    # ---------------------------------------------------------------------------------------------------------- 4. the task button
+    click(100, SH - 20); goto(600, 300); time.sleep(1.5)
+    d = dump('4-minimised')
+    check(not near(at(d, 190, 38), ACTIVE) and not near(at(d, 190, 38), INACTIVE), 'a click on the button of the focused window minimises it')
+    check(count_colour(d, 52, SH - PH, 230, SH, HOVER) < 300, 'its button is not lit any more')
+    click(100, SH - 20); goto(600, 300); time.sleep(1.5)
+    d = dump('4-restored')
+    check(near(at(d, 190, 38), ACTIVE), 'a second click brings the window back, focused')
+    key('alt-f4', 1.0); time.sleep(2.5)
+    d = dump('4-closed')
+    check(not near(at(d, 190, 38), ACTIVE) and count_colour(d, 52, SH - PH, 230, SH, HOVER) < 100, 'Alt+F4 closes the window and its task button goes')
+
+    # ---------------------------------------------------------------------------------------------------------- 5. icon: Terminal; the clock popup
+    double_click(*icon_cell(3)); time.sleep(4)
+    d = dump('5-icon-terminal')
+    check(near(at(d, 190, 38), ACTIVE) or near(at(d, 218, 66), ACTIVE), 'a double click on the desktop icon Terminal starts the program too')
+    key('alt-f4', 1.0); time.sleep(2.5)
+    click(960, SH - 20); time.sleep(1.2)
+    d = dump('5-clock')
+    check(near(at(d, 900, SH - PH - 20), MENU, 3), 'a click on the clock opens a popup with the date')
+    click(600, 300); time.sleep(1)
+    click(*START); time.sleep(1)
+    click(*entry(5)); time.sleep(1.5)
+    d = dump('5-ask')
+    check(near(at(d, 660, 420), MENU, 3) and near(at(d, 500, 250), WALLPAPER) is False, 'Shut down asks before it does anything (a popup in the middle of the screen)')
+    click(600, 100); time.sleep(1)                                   # outside: cancels
+
+    # ---------------------------------------------------------------------------------------------------------- 6. log out
+    click(*START); time.sleep(1)
+    click(*entry(3))
+    expect(rb'the session has ended', 'Log out: startx ended the session and returned', 60)
+    expect(PROMPT, 'the shell prompt is back', 30)
+    time.sleep(2)
+    d = dump('6-console')
+    check(not near(at(d, 500, SH - 20), PANEL, 3), 'the panel is gone, the console is back')
+    out = logfile('/var/log/startx.log')
+    check(out.count('started /musl/winterm') >= 2, 'startx.log: /musl/winterm was started twice (menu and icon)')
+    check('cannot start /musl/files: no such program' in out, 'startx.log: the missing file manager is reported, nothing else happens')
+    check('panel: running: 1024 x 40' in out and 'desktop: running: 1024 x 768' in out, 'startx.log: panel and desktop are up')
+    check('log out: SIGTERM to' in out, 'startx.log: the panel sent the signal')
+    check('running /bin/poweroff' not in out, 'the cancelled question did not shut down')
+    out = run('ps')
+    check('panel' not in out and 'desktop' not in out and 'winsrv' not in out, 'no desktop program is left')
+
+    # ---------------------------------------------------------------------------------------------------------- 7. supervision
+    run('daemon /musl/startx')
+    d = wait_panel()
+    check(near(at(d, 500, SH - 20), PANEL, 3), 'a second session (startx as a daemon) comes up')
+    out = logfile('/var/log/startx.log')
+    pids = re.findall(r'/musl/panel started \(pid (\d+)\)', out)
+    run('kill -9 %s' % pids[-1])
+    time.sleep(5)
+    d = wait_panel(10)
+    out = logfile('/var/log/startx.log')
+    check('/musl/panel ended (status 137), starting it again' in out and near(at(d, 500, SH - 20), PANEL, 3), 'a killed panel is started again and is back on the screen')
+    spid = re.search(r'\n(\d+)\s', run('cat /var/run/winsrv.pid')).group(1)       # (not split()[-1]: that is the next prompt)
+    run('kill -9 %s' % spid)
+    time.sleep(5)
+    d = dump('7-console')
+    check(not near(at(d, 500, SH - 20), PANEL, 3), 'a killed server: the screen is the console again')
+    out = logfile('/var/log/startx.log')
+    check('the window server has ended' in out and 'the session has ended' in out, 'startx.log: the session ended by itself')
+    out = run('ps')
+    check('panel' not in out and 'desktop' not in out and 'winsrv' not in out and 'startx' not in out, 'no process of the session is left')
+finally:
+    qemu.kill(); qemu.wait()
+print('desktop test: %s' % ('%d FAILED' % fails if fails else 'passed'))
+sys.exit(1 if fails else 0)

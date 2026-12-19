@@ -272,7 +272,7 @@ A click sends [[ACTIVATE]], or [[MINIMISE]] when the window is the focused one a
 \textbf{Menus are windows.} LVGL draws inside a window, so a menu that reaches above the panel has to be a window of its own: kind [[WP_K_POPUP]], at the position next to the button, closed by the server's
 rule (a press outside every popup sends a close request to it). A popup is made from a list of items (icon, text, what to do, a separator before it or not); there is one function for the start menu, the
 network and clock \emph{tooltips} (a popup with text lines, hover tooltips would need a window that follows the pointer) and the question \emph{Really shut down?}. At most one popup exists. A press on the start button while its menu is open
-first closes the menu (the server's rule) and then reaches the button as a click, which would open the menu again; so a click within 400 ms after the close request of \emph{that} button's popup is ignored: the button toggles.
+first closes the menu (the server's rule) and then reaches the button as a click, which would open the menu again; so a press within 400 ms after the close request of \emph{that} button's popup marks the click that follows as one to ignore: the button toggles.
 
 \textbf{The tray.} Once in three seconds the panel asks the kernel [[wifi_status]] (chapter \ref{ch:wifisetup}): the cable with a link shows the Ethernet icon, a joined Wi-Fi the Wi-Fi icon, anything else the struck-out Wi-Fi icon.
 A click opens a popup with the facts (network name and signal, or ``not connected''; the address) and the entry \emph{Wi-Fi setup}. The volume icon is only an indicator in version 1: its popup says whether the mixer [[mixd]] runs. The clock
@@ -392,8 +392,14 @@ static struct item make_item (const char *icon, const char *text, void (*action)
   return it;
 }
 
-/* a click on a button that has just had its popup closed by the server is the second half of "close the menu" */
-static int reopen_blocked (const void *owner) { return closed_owner == owner && lv_tick_get () - closed_at < 400; }
+/* A press on a button whose popup the server has just closed ("a press outside") is the second half of "close the menu": the click that follows
+   must not open it again. The server sends the close request before the press, so the press finds the popup closed a moment ago. */
+static const void *blocked;
+static void on_press (lv_event_t *e) {
+  const void *b = lv_event_get_target_obj (e);
+  blocked = closed_owner == b && lv_tick_get () - closed_at < 400 ? b : 0;
+}
+static int reopen_blocked (const void *owner) { if (blocked != owner) return 0;  blocked = 0;  return 1; }
 
 /* ------------------------------------------------------------------ what the entries do */
 static void act_files (void)      { desk_launch (PROG_FILES, 0, 0); }
@@ -417,10 +423,9 @@ static void act_cancel (void) { }
 
 static void ask (const char *question, const char *button, const char *prog) {
   pending_prog = prog;
-  int w = 340, h = 2 * PAD + 2 + 3 * ITEM_H;
+  int w = 340;
   struct item items[3] = { make_item (0, question, 0, 0), make_item ("check-lg", button, act_confirmed, 0), make_item ("x-lg", "Cancel", act_cancel, 0) };
   popup_open (0, (sw - w) / 2, w, items, 3);
-  (void) h;
   /* the popup stands on the panel; the question belongs in the middle of the screen */
   if (popup) win_move (popup->win, (sw - w) / 2, (sh - PANEL_H) / 2 - 60);
 }
@@ -482,7 +487,7 @@ static void update_clock (void) {
   time_t now = time (0);
   struct tm *tm = localtime (&now);
   snprintf (text, sizeof text, "%02d:%02d", tm->tm_hour, tm->tm_min);
-  snprintf (date, sizeof date, "%02d.%02d.%04d", tm->tm_mday, tm->tm_mon + 1, 1900 + tm->tm_year);
+  snprintf (date, sizeof date, "%02d.%02d.%04d", tm->tm_mday % 100, (tm->tm_mon + 1) % 100, (1900 + tm->tm_year) % 10000);
   if (strcmp (lv_label_get_text (clock_time), text)) lv_label_set_text (clock_time, text);
   if (strcmp (lv_label_get_text (clock_date), date)) lv_label_set_text (clock_date, date);
 }
@@ -607,6 +612,7 @@ static lv_obj_t *tray_button (int x, int w) {
   lv_obj_set_style_bg_color (b, lv_color_hex (COL_HOVER), 0);
   lv_obj_set_style_bg_opa (b, LV_OPA_COVER, LV_STATE_HOVERED);
   lv_obj_set_clickable (b, true);
+  lv_obj_add_event_cb (b, on_press, LV_EVENT_PRESSED, 0);
   return b;
 }
 
@@ -793,9 +799,10 @@ static void read_conf (const char *file) {
 static pid_t start (struct prog *p) {
   pid_t pid = fork ();
   if (pid != 0) return pid;
-  int null = open ("/dev/null", O_RDONLY), out = open (LOGFILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  int null = open ("/dev/null", O_RDONLY);
   if (null >= 0) dup2 (null, 0);
-  if (out >= 0) { dup2 (out, 1);  dup2 (out, 2); }       /* the screen belongs to the window server now: no text for the console */
+  if (logfd >= 0) { dup2 (logfd, 1);  dup2 (logfd, 2); }  /* the screen belongs to the window server now: no text for the console. All programs share ONE open file, so that their
+                                                             lines follow each other (separate opens would each write at their own position and overwrite) */
   for (int fd = 3; fd < 64; fd++) close (fd);
   signal (SIGTERM, SIG_DFL);  signal (SIGINT, SIG_DFL);  signal (SIGHUP, SIG_DFL);
   execv (p->argv[0], p->argv);

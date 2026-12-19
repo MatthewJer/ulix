@@ -606,3 +606,8 @@ gui-kernel-test: ulix-shell.bin kernel8-shell.img rpi4-qemu.dtb sd.img $(DISK)
 	mkdir -p $(GENDIR)
 	cc -Wall -Werror -o $(GENDIR)/keymap_test tools/keymap_test.c && $(GENDIR)/keymap_test
 	python3 tools/gui_kernel_test.py ulix-shell.bin $(DISK) kernel8-shell.img sd.img
+
+# The desktop (chapter "The Desktop" of lit/desktop.nw): startx, desktop and panel in qemu, screen dumps, mouse and keyboard through the monitor
+.PHONY: desktop-test
+desktop-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-47820} python3 tools/desktop_test.py ulix-shell.bin $(DISK)
