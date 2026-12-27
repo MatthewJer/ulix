@@ -35,7 +35,8 @@ for i in range(300): open(os.path.join(tmp, 'BIG', 'f%03d.txt' % i), 'w').write(
 open(os.path.join(tmp, 'stick.txt'), 'w').write('on the stick\n')
 subprocess.run(['mcopy', '-i', stick, '-s', os.path.join(tmp, 'BIG'), os.path.join(tmp, 'stick.txt'), '::'], check=True)
 
-cmd = ['qemu-system-aarch64', '-M', 'virt,gic-version=3', '-cpu', 'cortex-a72', '-m', '256', '-display', 'none', '-kernel', kernel, '-snapshot',
+fast = ['-accel', 'hvf', '-cpu', 'host'] if os.environ.get('QEMU_FAST') else ['-cpu', 'cortex-a72']      # QEMU_FAST=1: hardware acceleration, for quick runs while debugging
+cmd = ['qemu-system-aarch64', '-M', 'virt,gic-version=3'] + fast + ['-m', '256', '-display', 'none', '-kernel', kernel, '-snapshot',
        '-drive', 'file=%s,format=raw,if=none,id=hd0' % disk, '-device', 'virtio-blk-device,drive=hd0',
        '-device', 'ramfb', '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd', '-device', 'usb-mouse',
        '-blockdev', 'driver=raw,node-name=stick,file.driver=file,file.filename=%s' % stick,
@@ -173,6 +174,19 @@ try:
     wait_flog(r'dir /tmp/ft/beta 0', 'a double click enters the folder beta')
     click(*TB_BACK)
     wait_flog(r'dir /tmp/ft/beta 0(?s:.*)dir /tmp/ft 5', 'the back button returns to /tmp/ft')
+
+    # ---- 2b. the path bar: a click into it, then with Ctrl+L (issue #176)
+    click(CX + 430, CY + 22)
+    time.sleep(0.5)
+    dump('2b-pathbar')
+    typed('/tmp/ft/beta'); key('ret', 0.6)
+    wait_flog(r'dir /tmp/ft 5(?s:.*)dir /tmp/ft 5(?s:.*)pathbar focus\s+files: dir /tmp/ft/beta 0', 'a click into the path bar, a path, Return: the folder beta')
+    key('ctrl-l', 0.5)
+    typed('/tmp/ft'); key('ret', 0.6)
+    wait_flog(r'(?:pathbar focus(?s:.*)){2}dir /tmp/ft 5', 'Ctrl+L, a new path, Return: /tmp/ft')
+    click(CX + 430, CY + 22); time.sleep(0.3); key('esc', 0.4)
+    click(*row_xy(1))
+    wait_flog(r'(?:pathbar focus(?s:.*)){3}select beta', 'a click into the path bar, Escape: the listing takes the mouse again')
 
     # ---- 3. new folder with the toolbar button, typed name
     click(*TB_NEW)

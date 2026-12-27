@@ -1088,7 +1088,7 @@ Two causes. (1) `/var` and `/var/run` did not exist on the disk; since `telnetd`
 - **One failed eviction was "no memory".** `alloc_frame_try` gave up at the first failed `arch_evict_one` (a transfer in progress, a page that changed): processes were killed for a missing frame in `cow_fault`. It now retries up to 30 times and lets the others run in between.
 - **Kill of a thread that waits for a kernel lock.** `u_kill` of a thread in `TSTATE_LOCKED` printed "cannot remove process N (state: 9) from blocked queue" and left the dead thread in the queue of the lock; the next `mutex_unlock` woke it as a ready thread that does not exist (a jump to a wild address, `KERNEL EXCEPTION ... ELR=0x17` or in `stack_top`). `before_kill` (`hardware.nw`) removes the thread from every lock queue when the signal ends or stops it.
 
-Test: `make stress-test` (modes `fs:/tmp` and `mmap` at 4:1:64 hit all of them). The results of the 100 s runs are in the report of the branch.
+Test: `make stress-test` (modes `fs:/tmp` and `mmap` at 4:1:64 hit all of them). The results of the 100 s runs are in the report of the branch. These fixes were not enough; the rest is section 94.
 
 ## 68. The editor nano (branch `m4-nano`; chapter `lit/nano.nw`)
 
@@ -1925,3 +1925,46 @@ Not tested: the speed on the board (software renderer, uncached screen), `winter
 ### 93.5 Merge notes
 
 New `lit/files.nw` (`lit/FILES`, `lit/CHAPTERS`, `.gitignore`), `Makefile` (`MUSL_NAMES`, `GUI_DISK_FILES`, target `files-test`), `libc/Makefile` (`PROGS`, `WINCLIENTS`, header dependency), `tools/parallel_check.sh` (job `files`), `etc/openwith.conf`, `tools/files_test.c/.py`, this section. Shared lists conflict as always: keep both sides.
+
+## 94. The last bugs of M4: swap under memory pressure, descriptors, loopback, symbolic links, the path bar (branch `rpi4`; issues #147, #148, #151, #152, #176)
+
+### 94.1 Memory pressure and the swap file (#147)
+
+With little memory (64 MByte, 4 CPUs, `stress all`) files vanished, programs jumped to address 0 or waited for ever, and services such as telnetd were killed. It looked like a broken swap file. The swap code was only a part of it:
+
+- **`close` ran without the lock of the file system** (`pipes.nw`). The last `close` of a removed file gives its blocks back, and `close` of a written file writes the inode. Next to another process that changed the same bitmap, one of the two changes was lost, and a block had two owners. When one of them was `/tmp/swap`, a program found foreign bytes in its memory. `u_close` and `u_reopen` take the lock now.
+- **An old block replaced a newer one in the buffer cache** (book, `readblock`). A thread that waited for the disk put what it had read into the cache, although another thread had written the block meanwhile. `buffer_store` compares a change counter (`buffer_changes`) and keeps the newer block. `readblocks` has the same check.
+- **A signal ended a process in the middle of a change on the disk**, or while the disk still wrote into its buffer. `fs_enter` and `hd_transfer` hold the signal back (`kill_hold`).
+- **A held back signal hit the wrong process.** `SIGKILL` waited in a table under the number of the process; if the process ended by itself, the next one with that number was killed. `smp_new_thread` clears the entry.
+- **Entries of the swap file were never given back** as long as the program lived. A program that maps and unmaps all the time filled the file, nothing could be paged out any more, and programs were killed. `page_in` and `release_page` free the entry (`swap_release`).
+- **Pages shared by a `fork` could not be paged out**, so after the fork of a big program there was sometimes nothing to choose. They are the last choice now (`SHARED_PENALTY`).
+- **A futex was named by its physical address**, which changes when the page is paged out: the `wake` did not find the sleeper. A futex on a page that is not `PTE_SHARED` is named by address space and address.
+- **The lock of the file system was unfair**: a busy program took it back at once and the swapper waited for seconds. It is a queue now, first come, first served.
+
+When memory really is used up, the kernel says so in one line with numbers: `[kernel] out of memory (thread 35): 30641 of 32768 frames in use, 3104 pages in the swap file (the disk is full), 1 programs have a page that could go`.
+
+### 94.2 Descriptors left open (#148)
+
+A `fork` that failed because there was no kernel stack kept the descriptors it had already copied: sockets, pipes and files stayed open for ever. They are closed now. A full table of open files is an error (-1) in `mx_open` and `mx_reopen` and no longer a wrong index.
+
+### 94.3 Loopback (#151)
+
+Packets to 127.0.0.0/8 and to the own address go into a queue in `net.c` and come back in with the next `net_poll_once`; they never reach the card, and a packet from the wire that claims to be from 127.x is dropped. This also works without a network card. The TCP table has 16 entries (a connection with oneself takes two).
+
+The kernel was blocked by something else: `arp_resolve` waited up to four seconds for an answer *inside* the system call, with the big kernel lock. It is gone. A packet for an unknown neighbour is put aside and sent when the ARP answer arrives. Consequence: `ip_send` to a neighbour that does not exist succeeds, and the program notices by the missing answer.
+
+Not done: a server that is bound to 127.0.0.1 can still be reached from outside (the TCP code knows only ports).
+
+### 94.4 Symbolic links (#152)
+
+`symlinkat` and `linkat` were missing in the Linux interface. In addition the book follows a link only at the end of a name in `open`, looks for a relative target in the working directory, and never ends with a link to itself. `fs_resolve` (`pipes.nw`, section "Symbolic links") cleans up a name before the functions of the book see it: links in the middle, relative targets, at most 8 links (`ELOOP`). `stat` follows, `lstat` does not, `O_NOFOLLOW` works, `exec` follows links and accepts names relative to the working directory, `readdir` says `DT_LNK`, `ls -l` shows `name -> target`. The programs of the book get `lstat` under the name `stat` (`userland/musl/ulixlib.h`), because that is what the book's call does; `rm` can remove a link that leads nowhere. Still true: programs can only be started from the root disk.
+
+### 94.5 The path bar of the file manager (#176)
+
+The crash (focus change inside the event) was already gone, but a click left the old path in the field, and what was typed was added to it: `/tmp/ft` and `/tmp` became `/tmp/ft/tmp`. A click now does the same as Ctrl+L: an empty field, the old path in grey. The field was also too low for its text, which was cut off and could be scrolled.
+
+### 94.6 Tests
+
+`stress all` (45 to 150 s, nine runs without a failure: 4 CPUs/64 MByte, 2 CPUs/48 MByte, swap on the root disk only, once with the emulated Cortex-A72; the old kernel failed within 45 s). Kernel tests with 1, 2 and 4 CPUs, with 64 MByte, and of the Pi image on qemu's `raspi4b` (774 s; that image was built before the last changes for a machine without a network card and for `ls`/`rm`). `libc-test` (18 new checks for links in `filetest`), `socket-test` (9 new checks for the loopback in `sockext`, also run on a machine without a card: `net_dev_mac` read through a null pointer there), `files-test` (three new checks for the path bar), and the tests of shell, daemons, telnet, ssh, listen, net, dhcp-retry, python, httpd and desktop. The x86 kernel of the book was built in a copy and boots to its shells. A complete `make pcheck` was not run.
+
+Not tested: anything on the real board. That is #155, the last open issue of M4 (mouse, hot plug, PWM/USB/HDMI sound, mixer, 4 and 8 GByte models).

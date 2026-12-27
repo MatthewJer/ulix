@@ -64,7 +64,7 @@ extern u8   ip6_link_local[16], ip6_global[16];
 extern int  ip6_have_global;
 extern int  net_poll_once (void);
 extern unsigned long long net_now_ms (void);
-extern u32  net_my_ip;
+extern u32  net_my_ip, net_source_ip (u32 dst);
 extern void arch_resign (void), arch_poll_pause (void);
 
 #define FS_SOCK   6                                // the file system number of sockets (Minix 1, devices 3, pipes 4, made-up files 5)
@@ -117,6 +117,7 @@ struct sock {
   int connecting;                                    // stream: connect () has started and the handshake is not finished
   int shut_write;                                    // shutdown (SHUT_WR) was called
   u32 peer_ip;  u16 peer_port, local_port;           // (host byte order)
+  u32 bound_ip;                                      // the address of bind () (0: any)
   int connected;                                     // datagram: connect () has set the peer
   struct dgram q[4];  int qhead, qcount;             // datagram: what has arrived and not been read
   int listening;                                     // stream: listen () was called, accept () takes the connections of local_port
@@ -292,6 +293,7 @@ int sock_bind (int gfd, const struct saddr *a) {
   struct sock *s = sock_of (gfd);
   if (!s) return -E_NOTSOCK;
   if (s->is_unix || a->v6 != s->v6) return -E_AFNOSUPPORT;                // (the address of the call has the family of the socket)
+  s->bound_ip = a->ip;                                                    // (only getsockname tells it: a server on 127.0.0.1 can be reached from outside, too)
   if (s->type == SOCK_STREAM_) { s->local_port = a->port ? a->port : next_port++;  return 0; }   // remembered until listen () or connect (); port 0 asks for a free port
   return bind_udp (s, a->port);
 }
@@ -691,7 +693,7 @@ int sock_name (int gfd, int peer, struct saddr *a) {
     for (int k = 0; k < 16; k++) a->ip6[k] = s->peer6[k];
   } else {
     a->port = s->local_port;
-    if (!s->v6) a->ip = net_my_ip;
+    if (!s->v6) a->ip = s->peer_ip ? net_source_ip (s->peer_ip) : s->bound_ip ? s->bound_ip : net_my_ip;
     else {                                                             // the address that the kernel would use: the global one, if a router has given a prefix
       const u8 *mine = ip6_have_global ? ip6_global : ip6_link_local;
       for (int k = 0; k < 16; k++) a->ip6[k] = mine[k];
@@ -766,6 +768,7 @@ It runs against the servers of \texttt{tools/socket\_test.py} (the TCP and UDP s
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 
 static int fails = 0;
@@ -776,12 +779,49 @@ static long now_ms (void) { struct timespec t;  clock_gettime (CLOCK_MONOTONIC, 
 
 static int readable (int fd, int ms) { struct pollfd p = { fd, POLLIN, 0 };  return poll (&p, 1, ms) == 1 && (p.revents & POLLIN); }
 
+// the machine speaks to itself (issue #151): one process is the client and the server
+static void loopback_tests (void) {
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl (INADDR_LOOPBACK) }, b;
+  socklen_t len = sizeof a;
+  static char big[20000], back[20000];
+  char buf[20];
+  long t = now_ms ();
+  int l = socket (AF_INET, SOCK_STREAM, 0), c = socket (AF_INET, SOCK_STREAM, 0);
+  CHECK (bind (l, (struct sockaddr *) &a, sizeof a) == 0 && listen (l, 1) == 0 && getsockname (l, (struct sockaddr *) &a, &len) == 0
+         && a.sin_addr.s_addr == htonl (INADDR_LOOPBACK) && a.sin_port, "loopback: a server on 127.0.0.1, getsockname tells address and port");
+  CHECK (connect (c, (struct sockaddr *) &a, sizeof a) == 0, "loopback: connect");
+  len = sizeof b;
+  int s = accept (l, (struct sockaddr *) &b, &len);
+  CHECK (s >= 0 && b.sin_addr.s_addr == htonl (INADDR_LOOPBACK), "loopback: accept, the client is 127.0.0.1");
+  CHECK (write (c, "hello", 5) == 5 && read (s, buf, sizeof buf) == 5 && !memcmp (buf, "hello", 5), "loopback: five bytes to the server");
+  CHECK (write (s, "world", 5) == 5 && read (c, buf, sizeof buf) == 5 && !memcmp (buf, "world", 5), "loopback: and back");
+  CHECK (now_ms () - t < 2000, "loopback: all that in less than two seconds");
+  for (int i = 0; i < (int) sizeof big; i++) big[i] = i * 7;
+  int pid = fork ();
+  if (pid == 0) { for (int n = 0, k; n < (int) sizeof big && (k = write (c, big + n, sizeof big - n)) > 0; n += k) ;  _exit (0); }
+  close (c);
+  int n = 0, k;
+  while (n < (int) sizeof back && (k = read (s, back + n, sizeof back - n)) > 0) n += k;
+  waitpid (pid, 0, 0);
+  CHECK (n == (int) sizeof back && !memcmp (big, back, n) && read (s, buf, 1) == 0, "loopback: 20000 bytes from another process, then the end");
+  close (s);  close (l);
+  c = socket (AF_INET, SOCK_STREAM, 0);  errno = 0;  t = now_ms ();
+  CHECK (connect (c, (struct sockaddr *) &a, sizeof a) == -1 && errno == ECONNREFUSED && now_ms () - t < 2000, "loopback: nobody listens any more: ECONNREFUSED at once");
+  close (c);
+  int u = socket (AF_INET, SOCK_DGRAM, 0), v = socket (AF_INET, SOCK_DGRAM, 0);
+  a.sin_port = 0;  len = sizeof a;
+  CHECK (bind (u, (struct sockaddr *) &a, sizeof a) == 0 && getsockname (u, (struct sockaddr *) &a, &len) == 0
+         && sendto (v, "dgram", 5, 0, (struct sockaddr *) &a, sizeof a) == 5 && readable (u, 2000) && recv (u, buf, sizeof buf, 0) == 5, "loopback: a UDP datagram");
+  close (u);  close (v);
+}
+
 int main (int argc, char **argv) {
   if (argc != 5) { printf ("usage: sockext HOST TCPPORT UDPPORT UDP6PORT\n");  return 2; }
   struct sockaddr_in tcp = { .sin_family = AF_INET, .sin_port = htons (atoi (argv[2])) };
   struct sockaddr_in closed = { .sin_family = AF_INET, .sin_port = htons (1) };
   struct sockaddr_in6 six = { .sin6_family = AF_INET6, .sin6_port = htons (atoi (argv[4])) };
   inet_pton (AF_INET, argv[1], &tcp.sin_addr);  closed.sin_addr = tcp.sin_addr;
+  loopback_tests ();
   inet_pton (AF_INET6, "fec0::2", &six.sin6_addr);                    // qemu's IPv6 router, which is the host
   char buf[200];
   int n;

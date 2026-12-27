@@ -21236,7 +21236,7 @@ int u_reopen (int fd);
 int u_reopen (int fd) {
   <<VFS functions: turn [[fd]] into [[(fs, localfd)]] pair or fail>>
   switch (fs) {
-    case FS_MINIX: return (fs << 8) + mx_reopen (localfd);
+    case FS_MINIX: { int mfd = mx_reopen (localfd);  return (mfd < 0) ? -1 : (fs << 8) + mfd; }
     case FS_FAT:   return -1;                   // not implemented
     case FS_DEV:   return -1;
     case FS_ERROR: return -1;                   // error
@@ -23109,6 +23109,7 @@ In [[int_ino]] we will store the index into the internal inode table. The file m
 <<[[mx_open]]>>=
 short file_already_open = false;
 int mfd = mx_get_free_status_entry ();
+if (mfd == -1)  return -1;   // error: too many open files
 
 int int_ino = -1;   // number of internal inode for this file
 int i;
@@ -23282,10 +23283,12 @@ int mx_reopen (int mfd) {
   if (mfd < 0 || mfd >= MX_MAX_FILES)  return -1;   // wrong mfd number
   struct mx_filestat      *st    = &mx_status[mfd];
   struct int_minix2_inode *inode = st->int_inode;
+  if (inode == NULL)  return -1;                    // no open file
+  int new_mfd = mx_get_free_status_entry ();
+  if (new_mfd == -1)  return -1;                    // too many open files
   inode->refcount++;                               // increase reference count
   count_open_files++;                              // one more open file: [[mx_close]] counts every [[mx_status]] entry down
 
-  int new_mfd = mx_get_free_status_entry ();
   memcpy (&mx_status[new_mfd], &mx_status[mfd], sizeof (struct mx_filestat));
 
   // printf ("DEBUG: mx_reopen(%d) = %d\n", mfd, new_mfd);   // REMOVE_DEBUGGING_CODE
@@ -25232,6 +25235,7 @@ appropriate reading or writing function for the correct device class:
 void readblock (int device, int blockno, char *buffer) {
   // check buffer
   if (buffer_read (device, blockno, buffer) == 0) { return; }
+  unsigned int seen = BUFFER_CHANGES (blockno);    // was the block written while we wait for the disk?
 
   // read_ from disk
   byte major = devmajor (device);
@@ -25243,8 +25247,8 @@ void readblock (int device, int blockno, char *buffer) {
     default: return;
   }
   
-  // update buffer
-  buffer_write (device, blockno, buffer, BUFFER_CLEAN);
+  // update buffer (not if somebody has written a newer version meanwhile)
+  buffer_store (device, blockno, buffer, BUFFER_CLEAN, seen);
 }
 @ %def readblock
 The case selection is straightforward: depending on the [[major]] number,
@@ -25253,7 +25257,7 @@ The case selection is straightforward: depending on the [[major]] number,
 or [[readblock_serial]] (for the serial disk), and we will provide 
 implementations of those functions in the following chapters.
 
-The [[readblock]] function also calls [[buffer_read]] and [[buffer_write]]
+The [[readblock]] function also calls [[buffer_read]] and [[buffer_store]]
 which we have not discussed yet---these two functions provide access to a
 system-wide disk cache which stores the contents of disk blocks so that
 they need not be read again when they are requested a second time. We will
@@ -25372,8 +25376,21 @@ The cache is just an array of buffer entries:
 <<global variables>>=
 struct buffer_entry buffer_cache[BUFFER_CACHE_SIZE];
 lock buffer_lock;
-@ %def buffer_cache buffer_lock
+unsigned int buffer_changes[64];   // counts the writes; several blocks share a counter
+@ %def buffer_cache buffer_lock buffer_changes
 and the kernel lock [[buffer_lock]] protects against parallel access attempts.
+
+The lock alone is not enough. [[readblock]] does not hold it while it waits for the
+disk, and in that time another process may write the same block: the new version is
+in the cache, and then the reader comes back with the \emph{old} version from
+the disk and puts it into the cache, marked as clean. The write is lost. If the block
+is a part of the zone bitmap, a zone that is in use looks free again, and
+two files share it. So every write counts in [[buffer_changes]],
+and a reader enters its block only if the counter has not moved since it started.
+
+<<macro definitions>>=
+#define BUFFER_CHANGES(blockno)  buffer_changes[(unsigned int)(blockno) % 64]
+@ %def BUFFER_CHANGES
 
 Here's how we initialize the buffer cache at system start:
 
@@ -25399,6 +25416,7 @@ buffer cache; we write three functions
 %nouse
 <<function prototypes>>=
 int buffer_write (int dev, int blockno, char *block, char dirtyflag);
+int buffer_store (int dev, int blockno, char *block, char dirtyflag, unsigned int seen);
 int buffer_read  (int dev, int blockno, char *block);
 boolean buffer_contains (int dev, int blockno);
 @ %
@@ -25443,11 +25461,19 @@ for the block we want to write. Otherwise it's pretty much the same:
 #define BUFFER_DIRTY 1
 @ %def BUFFER_CLEAN BUFFER_DIRTY
 
+[[buffer_store]] does the work; its last argument is the value that the change
+counter of the block had when the caller got the data.
+
 <<function implementations>>=
-int buffer_write (int dev, int blockno, char *block, char dirtyflag) {
+int buffer_store (int dev, int blockno, char *block, char dirtyflag, unsigned int seen) {
   // don't use the buffer before the scheduler_ is up
   if (!scheduler_is_active) { return 0; }
   mutex_lock (buffer_lock);
+    if (dirtyflag == BUFFER_DIRTY)
+      BUFFER_CHANGES (blockno)++;             // a new version of the block
+    else if (BUFFER_CHANGES (blockno) != seen) {
+      mutex_unlock (buffer_lock); return 0;   // our data are old: do not keep them
+    }
     debug_printf ("DEBUG: buffer_write (%d,%d,%x) "     // REMOVE_DEBUGGING_CODE
                   "entered\n", dev, blockno, block);    // REMOVE_DEBUGGING_CODE
     // check if buffer cache already holds the requested block
@@ -25478,7 +25504,11 @@ int buffer_write (int dev, int blockno, char *block, char dirtyflag) {
   mutex_unlock (buffer_lock);
   return 0;    // success
 }
-@ %def buffer_write
+
+int buffer_write (int dev, int blockno, char *block, char dirtyflag) {
+  return buffer_store (dev, blockno, block, dirtyflag, BUFFER_CHANGES (blockno));
+}
+@ %def buffer_store buffer_write
 
 The obvious difference is that writing to the buffer cache always succeeds
 because we either update an existing entry or create a new entry. Creating

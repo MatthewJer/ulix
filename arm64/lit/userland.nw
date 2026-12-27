@@ -2008,6 +2008,9 @@ Three kinds of things are needed:
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#ifndef STAT_FOLLOWS      // the book's stat tells about a symbolic link itself (ls shows its target, rm removes it): Unix calls that lstat
+#define stat(path, buf) lstat (path, buf)
+#endif
 
 typedef unsigned char  byte;
 typedef unsigned char  boolean;

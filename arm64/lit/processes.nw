@@ -143,6 +143,7 @@ extern void linux_abi_fork (int old_as, int new_as);
 extern unsigned char linux_abi_as[];             // linux_abi.c: 1 = the address space belongs to a program for musl
 extern unsigned minix_lookup (const char *path);
 extern int  minix_is_file (unsigned ino);
+extern int  fs_real_name (const char *path, char *out);     // pipes.c: the name without symbolic links
 extern u64  empty_l0_pa;
 extern void exit_exception (void);
 
@@ -154,6 +155,7 @@ static struct kctx idle_kctx[8];               // every CPU has its own idle con
 extern int  smp_cpu (void);
 extern void smp_boot_init (void), smp_start (void), smp_unmark (void), smp_stop_others (void), smp_count_switch (void);
 extern int  smp_running_elsewhere (thread_id t);
+extern void smp_new_thread (int pid);            // forget the signals that waited for the last thread with this number
 extern int  bkl_depth (void);
 extern void bkl_set_depth (int d);
 extern void bkl_lock (void);
@@ -867,6 +869,7 @@ int u_fork (context_t *r) {
 
   thread_id new_tid = register_new_tcb (new_as);
   if (new_tid == -1) { destroy_address_space (new_as); return -1; }
+  smp_new_thread (new_tid);
 
   TCB *t_old = &thread_table[old_tid];
   TCB *t_new = &thread_table[new_tid];
@@ -885,6 +888,8 @@ int u_fork (context_t *r) {
   context_t child = *r;                   // the child continues exactly where the parent is ...
   child.eax = 0;                         // ... but fork() returns 0 there
   if (kstack_for_process (new_tid, &child, 1) != 0) {      // no kernel stack for the child
+    for (int pfd = 0; pfd < MAX_PFD; pfd++)                // give back what u_share took (or the files, pipes and sockets stay open for ever)
+      if (t_new->files[pfd] >= 0) { int gfd = t_new->files[pfd];  t_new->files[pfd] = -1;  u_close (gfd); }
     thread_table[new_tid].used = false;
     destroy_address_space (new_as);
     return -1;
@@ -930,7 +935,12 @@ static int u_execv_loading (char *filename, char *const argv[], memaddress *news
     pos += len;
   }
   unsigned ino = minix_lookup (filename);
-  if (!ino || !minix_is_file (ino)) return -1;
+  if (!ino || !minix_is_file (ino)) {                    // a symbolic link, a link in the name, or a name relative to the working directory
+    static char real[256];
+    if (fs_real_name (filename, real) != 0) return -1;
+    ino = minix_lookup (real);
+    if (!ino || !minix_is_file (ino)) return -1;
+  }
 
   u64 nl0 = new_user_l0 (), entry, image_end;
   if (!nl0) return -1;
@@ -983,6 +993,7 @@ static int arch_start_user_loading (const char *path, int argc, char **argv) {
 
   thread_id tid = register_new_tcb (as);
   if (tid == -1) { destroy_address_space (as); return -1; }
+  smp_new_thread (tid);
   tcb_init_process (&thread_table[tid], tid, 1, path + (path[0] == '/'));   // parent: idle, nobody waits
   context_t f;
   memset (&f, 0, sizeof f);
@@ -1017,6 +1028,7 @@ int arch_pthread_create (u64 start) {
   if (ustack == (void *)-1) return -1;
   thread_id nt = register_new_tcb (as);
   if (nt == -1) return -1;
+  smp_new_thread (nt);
   TCB *tn = &thread_table[nt];
   *tn = *to;                                   // like the book: copy the TCB, then fix it up
   tn->used = true;
@@ -1111,6 +1123,7 @@ int arch_clone_thread (context_t *r, u64 stack, u64 tls, int set_tls) {
   addr_space_id as = current_as;
   thread_id nt = register_new_tcb (as);
   if (nt == -1) return -1;
+  smp_new_thread (nt);
   TCB *tn = &thread_table[nt];
   *tn = *to;                                   // like the book: copy the TCB, then fix it up
   tn->used = true;
@@ -1631,9 +1644,12 @@ void mutex_lock (lock lockvar) {                  // the wrapper has the book's 
   }
 }
 
+extern void kill_hold_inc (void), kill_hold_dec (void);           // smp.c: a signal that ends the thread waits
+
 static int hd_transfer (int hd, int type, int blockno, char *buffer, int blocks) {
   int sleep_ok = scheduler_is_active && blk_irq && current_task > 1;       // (thread 1 is the idle thread and must not sleep)
   if (hd_lock == NULL) hd_lock = get_new_lock ("hd");
+  kill_hold_inc ();                                               // the device writes into our buffer (often on the stack of this thread), and we hold hd_lock: no kill now
   mutex_lock (hd_lock);
     hd_direction = (type == 0) ? HD_OP_READ : HD_OP_WRITE;
     blk_irq_wait = sleep_ok;                                      // (an SD card is told how it is waited for)
@@ -1647,6 +1663,7 @@ static int hd_transfer (int hd, int type, int blockno, char *buffer, int blocks)
     }
     hd_direction = HD_OP_NONE;
   mutex_unlock (hd_lock);
+  kill_hold_dec ();
   return r;
 }
 
@@ -1687,12 +1704,14 @@ int readblocks (int device, int first, int count, char *dest) {
   if (count < 1 || count > RUN_BLOCKS) return -1;
   if (devmajor (device) == MAJOR_HD && devminor (device) / 64 < blk_disks) {
     if (run_lock == NULL) run_lock = get_new_lock ("run buffer");
+    char cached[RUN_BLOCKS];
     mutex_lock (run_lock);
+      for (int i = 0; i < count; i++) cached[i] = buffer_contains (device, first + i);
       r = hd_transfer (devminor (device) / 64, 0, first, run_buffer, count);
       if (r == 0) {
         memcpy (dest, run_buffer, count * BLOCK_SIZE);
-        for (int i = 0; i < count; i++)            // newer than the disk: blocks that the cache holds
-          if (buffer_contains (device, first + i)) buffer_read (device, first + i, dest + i * BLOCK_SIZE);
+        for (int i = 0; i < count; i++)            // newer than what we got: blocks that the cache holds, or held when we started (written back meanwhile)
+          if (cached[i] || buffer_contains (device, first + i)) readblock (device, first + i, dest + i * BLOCK_SIZE);
       }
     mutex_unlock (run_lock);
   }

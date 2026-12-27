@@ -157,7 +157,8 @@ def run(smp, fast, mem, seed, index):
             if stalled: hang('mode %s printed nothing for %d s' % (','.join(stalled), STALL)); result = 'hang'; break
             if now - start > SECONDS + 240: hang('run does not end'); result = 'hang'; break
         done = [m.group().decode() for m in re.finditer(rb'stress: \S+ done, \d+ rounds, \d+ failed', st['log'])]
-        if result == 'ok' and (MODE.startswith('all') and (not b'stress: all done, 0 of' in st['log'] or (MODE == 'all' and len(done) < 11)) or not MODE.startswith('all') and not re.search(rb'done, \d+ rounds, 0 failed', st['log'])): result = 'modes failed or missing'
+        # (two processes can print at once and spoil one of the "done" lines: the summary of the parent, which waits for all of them, counts)
+        if result == 'ok' and (MODE.startswith('all') and not re.search(rb'stress: all done, 0 of 11' if MODE == 'all' else rb'stress: all done, 0 of', st['log']) or not MODE.startswith('all') and not re.search(rb'done, \d+ rounds, 0 failed', st['log'])): result = 'modes failed or missing'
         print('  %s: %d modes finished: %s' % (tag, len(done), '; '.join(d.replace('stress: ', '').replace(' rounds', '') for d in done)[:600]))
     finally:
         q.kill(); full.close()

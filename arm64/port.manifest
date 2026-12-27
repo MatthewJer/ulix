@@ -45,6 +45,7 @@ function u_stat
 global startup_errno
 global dev_directory
 global dev_status
+global buffer_changes
 function check_perms
 function dev_read
 function dev_stat
@@ -58,6 +59,7 @@ function readblock
 function writeblock_raw
 function writeblock
 function buffer_read
+function buffer_store
 function buffer_write
 function buffer_sync
 function buffer_contains

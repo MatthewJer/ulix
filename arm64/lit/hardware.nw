@@ -1176,6 +1176,8 @@ static void before_kill (int pid, int signo) {
 // leaves the kernel (smp_run_deferred).
 static volatile int kill_hold[MAX_THREADS];
 void kill_hold_inc (void) { if (current_task < MAX_THREADS) kill_hold[current_task]++; }
+// A new thread gets the number of one that is gone. A signal that waited for the old one must not end the new one.
+void smp_new_thread (int pid) { if (pid >= 0 && pid < MAX_THREADS) { kill_hold[pid] = 0;  deferred_sig[pid] = 0; } }
 void kill_hold_dec (void) { if (current_task < MAX_THREADS && kill_hold[current_task] > 0) kill_hold[current_task]--; }
 
 int u_kill (int pid, int signo) {            // the book's u_kill is book_u_kill

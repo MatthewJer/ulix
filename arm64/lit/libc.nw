@@ -204,6 +204,8 @@ void linux_abi_fork (int old_as, int new_as) {
 #define L_ioctl          29
 #define L_mkdirat        34
 #define L_unlinkat       35
+#define L_symlinkat      36
+#define L_linkat         37
 #define L_ftruncate      46
 #define L_faccessat      48
 #define L_chdir          49
@@ -339,6 +341,8 @@ the kernel gave no number, the call that failed names a default.
 #define LE_ENOTTY  25
 #define LE_ERANGE  34
 #define LE_ENOSYS  38
+#define LE_ELOOP   40
+#define LE_EXDEV   18
 
 static long linux_error (int dflt) {
   int e = get_errno ();
@@ -347,11 +351,13 @@ static long linux_error (int dflt) {
 }
 
 #define AT_FDCWD  (-100)
+extern int u_stat_follow (const char *path, struct stat *buf);     // pipes.c: of the target, if the name is a link (u_stat: of the link)
 #define LO_CREAT   0100                  // Linux/AArch64 values of the open flags
 #define LO_EXCL    0200
 #define LO_TRUNC   01000
 #define LO_APPEND  02000
 #define LO_DIRECTORY 040000
+#define LO_NOFOLLOW  0100000
 #define LO_NONBLOCK  04000
 
 @
@@ -797,7 +803,7 @@ kernel lock: the value is compared and the thread put in the queue without a thr
 
 \paragraph{Which futex is it?} A \emph{private} futex (the flag \texttt{FUTEX\_PRIVATE\_FLAG}, which musl sets for the locks inside a process) is named by the address space
 and the address. A \emph{shared} futex (no flag: a lock in memory that was mapped with \texttt{MAP\_SHARED}, see the section on shared mappings) is named by the
-\emph{physical address} of the word, so that two processes that map the same frame find each other. Sleepers have a \texttt{key} (the address) and \texttt{as}
+\emph{physical address} of the word, so that two processes that map the same frame find each other. (If the page is not a shared one after all, the futex is treated as a private one.) Sleepers have a \texttt{key} (the address) and \texttt{as}
 (the address space, or $-1$ for a shared one). \texttt{FUTEX\_REQUEUE} and \texttt{FUTEX\_CMP\_REQUEUE} wake some of the sleepers and move the others to another
 address by changing their key. (musl does not use them; a condition variable in the style of glibc does: the woken thread would find the mutex locked and
 sleep again at once, so the others are moved to the mutex instead of being woken.)
@@ -827,10 +833,18 @@ static blocked_queue futex_queue;             // everybody who waits: futex, nan
 struct futex_waiter { u64 key;  int as, woken;  unsigned long long deadline; };    // one per thread: what it waits for (key 0: nothing)
 static struct futex_waiter futex_waiters[MAX_THREADS];
 
-// the name of the futex at this address: private to the address space, or (shared) named by the physical address of the word
+// the name of the futex at this address: private to the address space, or (shared) named by the physical address of the word. The physical
+// address is a name only for a page that stays where it is: a page that is mapped as shared is never paged out (page_out). A program may ask for a
+// shared futex in its ordinary memory, too (musl does, for the lock around its list of threads). Such a page can be paged out while a
+// thread sleeps, and comes back in another frame: the wake-up looked for another name and the thread slept for ever. No other process can see this
+// page, so the futex is private.
 static void futex_name (u64 addr, int shared, u64 *key, int *as) {
-  if (shared) { *key = user_to_phys (addr, 0);  *as = -1; }
-  else        { *key = addr;                    *as = current_as; }
+  u64 pa = shared ? user_to_phys (addr, 0) : 0;
+  *key = addr;  *as = current_as;
+  if (!shared) return;
+  u64 *e = pa ? pte_of (arch_as_l0 (current_as), addr) : 0;
+  if (!e)                    *key = 0;                           // (no such page)
+  else if (*e & PTE_SHARED) { *key = pa;  *as = -1; }
 }
 
 // a signal that can be delivered (a blocked one does not end a wait), or the end of the process
@@ -911,7 +925,6 @@ int input_wait_tick (void) { return futex_nap () == -LE_EINTR; }      // for rea
 
 static long futex_wait (int *addr, int val, struct ts *timeout, int absolute, int realtime, int shared) {
   if (!user_ok ((u64) addr, 4, 0) || ((u64) addr & 3)) return -LE_EFAULT;
-  if (*addr != val) return -LE_EAGAIN;                           // the value changed: do not sleep
   unsigned long long deadline = 0;
   if (timeout) {
     if (!user_ok ((u64) timeout, sizeof *timeout, 0)) return -LE_EFAULT;
@@ -923,7 +936,8 @@ static long futex_wait (int *addr, int val, struct ts *timeout, int absolute, in
   u64 key;  int as;
   futex_name ((u64) addr, shared, &key, &as);
   if (!key) return -LE_EFAULT;
-  return futex_sleep (key, as, deadline);
+  if (*addr != val) return -LE_EAGAIN;                           // the value changed: do not sleep. (The last step before the sleep: everything above can
+  return futex_sleep (key, as, deadline);                        // wait for a page from the swap file, and a wake-up in that time would be lost.)
 }
 
 // wake n sleepers on addr and move up to n2 of the others to addr2: a wake of addr2 will find them
@@ -1433,13 +1447,19 @@ static long linux_openat (context_t *r, int dirfd, const char *path, int flags) 
   path = name;
   int uflags = flags & 3;                                     // O_RDONLY, O_WRONLY, O_RDWR have the same values
   struct stat st = { 0 };
-  int exists = strncmp (path, "/dev/", 5) != 0 && u_stat (path, &st) == 0;   // (a device is no file and no directory: the file system calls do not apply)
+  int device = strncmp (path, "/dev/", 5) == 0;               // (a device is no file and no directory: the file system calls do not apply)
+  int exists = !device && u_stat (path, &st) == 0;
+  if (exists && (st.st_mode & S_IFMT) == S_IFLNK) {
+    if ((flags & LO_CREAT) && (flags & LO_EXCL)) return -LE_EEXIST;              // (the link is there, wherever it leads)
+    if (flags & LO_NOFOLLOW) return -LE_ELOOP;
+    exists = u_stat_follow (path, &st) == 0;                  // from here on it is about the target (which may be missing)
+  }
   if (flags & LO_CREAT)  uflags |= O_CREAT;
   if (flags & LO_APPEND) uflags |= O_APPEND;
   if ((flags & LO_CREAT) && (flags & LO_EXCL) && exists) return -LE_EEXIST;
   if ((flags & LO_DIRECTORY) && exists && (st.st_mode & S_IFMT) != S_IFDIR) return -LE_ENOTDIR;
   if ((flags & 3) != 0 && exists && (st.st_mode & S_IFMT) == S_IFDIR) return -LE_EISDIR;
-  if (!exists && !(flags & LO_CREAT) && strncmp (path, "/dev/", 5) != 0) return -LE_ENOENT;   // (the book's open says only -1)
+  if (!exists && !(flags & LO_CREAT) && !device) return linux_error (LE_ENOENT);   // (the book's open says only -1)
   // (syscall_open of the book turns the file into a descriptor of the process at once and leaves the open file behind when the table is full: ask for the
   // file first, then for a place in the table, and give the file back if there is none)
   int gfd0 = u_open ((char *) path, uflags, 0);
@@ -1724,14 +1744,16 @@ static long linux_fstat (int fd, struct kstat *k) {
 
 #define AT_EMPTY_PATH 0x1000
 
-// stat, lstat and fstat: musl's stat () is newfstatat (AT_FDCWD, path); the file system does not follow links in stat
+#define AT_SYMLINK_NOFOLLOW 0x100
+
+// stat, lstat and fstat: musl's stat () is newfstatat (AT_FDCWD, path), lstat () is the same with the flag AT_SYMLINK_NOFOLLOW
 static long linux_newfstatat (int dirfd, const char *path, struct kstat *k, int flags) {
   if (!user_string_ok ((u64) path) || !user_ok ((u64) k, sizeof *k, 1)) return -LE_EFAULT;
   if (path[0] == 0) return (flags & AT_EMPTY_PATH) ? linux_fstat (dirfd, k) : -LE_ENOENT;
   char nbuf[FD_PATH];  long err = 0;
   if (!(path = at_name (dirfd, path, nbuf, &err))) return err;
   struct stat st = { 0 };
-  if (u_stat (path, &st) != 0) return -LE_ENOENT;
+  if (((flags & AT_SYMLINK_NOFOLLOW) ? u_stat (path, &st) : u_stat_follow (path, &st)) != 0) return linux_error (LE_ENOENT);
   kstat_from_book (k, &st);
   return 0;
 }
@@ -1745,6 +1767,7 @@ type of each entry is read from its inode (musl's \texttt{readdir} passes it on 
 <<linux_abi.c: file status, directories and descriptors>>=
 #define DT_DIR_ 4
 #define DT_REG_ 8
+#define DT_LNK_ 10
 
 static long getdents_fat (int gfd, char *buf, u64 size) {      // a directory of a USB stick: the position of the descriptor is the number of the next entry
   if (!user_ok ((u64) buf, size, 1)) return -LE_EFAULT;
@@ -1785,7 +1808,7 @@ static long linux_getdents64 (int fd, char *buf, u64 size) {
     if (used + reclen > size) return used ? (long) used : -LE_EINVAL;   // the buffer is too small for even one entry
     struct minix2_inode ino;
     int type = 0;
-    if (mx_read_inode (dir->device, d.inode, &ino)) type = (ino.i_mode & S_IFMT) == S_IFDIR ? DT_DIR_ : (ino.i_mode & S_IFMT) == S_IFREG ? DT_REG_ : 0;
+    if (mx_read_inode (dir->device, d.inode, &ino)) type = (ino.i_mode & S_IFMT) == S_IFDIR ? DT_DIR_ : (ino.i_mode & S_IFMT) == S_IFREG ? DT_REG_ : (ino.i_mode & S_IFMT) == S_IFLNK ? DT_LNK_ : 0;
     char *e = buf + used;
     f->pos += esize;
     *(u64 *) e = d.inode;                                        // d_ino
@@ -1919,6 +1942,26 @@ static long linux_readlinkat (int dirfd, const char *path, char *buf, u64 size) 
   if ((st.st_mode & S_IFMT) != S_IFLNK) return -LE_EINVAL;
   int n = u_readlink ((char *) path, buf, size);
   return n < 0 ? -LE_EINVAL : n;
+}
+
+// symlinkat: a link with the text target (nobody asks whether it exists); linkat: a second name for a file (a hard link)
+static long linux_symlinkat (const char *target, int dirfd, const char *path) {
+  if (!user_string_ok ((u64) target) || !user_string_ok ((u64) path)) return -LE_EFAULT;
+  char nbuf[FD_PATH];  long err = 0;
+  if (!(path = at_name (dirfd, path, nbuf, &err))) return err;
+  if (!target[0]) return -LE_ENOENT;
+  return u_symlink (target, path) == 0 ? 0 : linux_error (LE_ENOENT);
+}
+
+static long linux_linkat (int olddir, const char *old, int newdir, const char *new, int flags) {
+  if (!user_string_ok ((u64) old) || !user_string_ok ((u64) new)) return -LE_EFAULT;
+  char obuf[FD_PATH], nbuf[FD_PATH];  long err = 0;
+  if (!(old = at_name (olddir, old, obuf, &err)) || !(new = at_name (newdir, new, nbuf, &err))) return err;
+  struct stat st, st2;
+  if (u_stat (old, &st) != 0) return linux_error (LE_ENOENT);
+  if ((st.st_mode & S_IFMT) == S_IFDIR) return -LE_EPERM;
+  if (u_stat (new, &st2) == 0) return -LE_EEXIST;
+  return u_link (old, new) == 0 ? 0 : linux_error (LE_EXDEV);         // (what is left: another disk, or a directory that does not exist)
 }
 
 @
@@ -2601,7 +2644,7 @@ static void linux_syscall_inner (context_t *r) {
       exec_env_count = -1;
       *r = saved;
       { struct stat st;                                       // (the book's execv only fails: a file that is there but no program is ENOEXEC)
-        r->x0 = u_stat ((const char *) a0, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG ? -8 : -LE_ENOENT; }
+        r->x0 = u_stat_follow ((const char *) a0, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG ? -8 : -LE_ENOENT; }
       return;
 
     // files
@@ -2625,6 +2668,8 @@ static void linux_syscall_inner (context_t *r) {
     case L_newfstatat: ret = linux_newfstatat (a0, (const char *) a1, (struct kstat *) a2, a3); break;
     case L_getdents64: ret = linux_getdents64 (a0, (char *) a1, a2); break;
     case L_ftruncate:  ret = linux_ftruncate (a0, a1); break;
+    case L_symlinkat: ret = linux_symlinkat ((const char *) a0, a1, (const char *) a2); break;
+    case L_linkat: ret = linux_linkat (a0, (const char *) a1, a2, (const char *) a3, a4); break;
     case L_readlinkat: ret = linux_readlinkat (a0, (const char *) a1, (char *) a2, a3); break;
     case L_fsync: case L_fdatasync: ret = 0; break;            // every write goes to the disk through the buffer cache that the book flushes
     case L_umask:  ret = 022; break;
@@ -2678,7 +2723,7 @@ static void linux_syscall_inner (context_t *r) {
     case L_chdir: {                                            // (the book's chdir only says -1: ask stat for the reason)
       struct stat st;
       if (!user_string_ok (a0)) { ret = -LE_EFAULT; break; }
-      if (u_stat ((const char *) a0, &st) != 0) ret = -LE_ENOENT;
+      if (u_stat_follow ((const char *) a0, &st) != 0) ret = linux_error (LE_ENOENT);
       else if ((st.st_mode & S_IFMT) != S_IFDIR) ret = -LE_ENOTDIR;
       else ret = ulix_call (r, syscall_chdir, a0, 0, 0, 0, 0) < 0 ? -LE_ENOENT : 0;
       break;
@@ -2693,7 +2738,7 @@ static void linux_syscall_inner (context_t *r) {
       else if (nr == L_mkdirat) ret = ulix_call (r, syscall_mkdir, (long) name, a2, 0, 0, 0) < 0 ? linux_error (LE_EACCES) : 0;
       else if (nr == L_unlinkat && u_stat (name, &have) != 0) ret = -LE_ENOENT;
       else if (nr == L_unlinkat) ret = ulix_call (r, (a2 & 0x200) ? syscall_rmdir : syscall_unlink, (long) name, 0, 0, 0, 0) < 0 ? linux_error (LE_ENOENT) : 0;
-      else { struct stat st; ret = u_stat (name, &st) == 0 ? 0 : -LE_ENOENT; }
+      else { struct stat st; ret = u_stat_follow (name, &st) == 0 ? 0 : linux_error (LE_ENOENT); }
       break;
     }
 
@@ -2977,6 +3022,7 @@ int main (int argc, char **argv) {
 #include <stdio.h>
 #include <string.h>
 #include <dirent.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 // ls [-l] [dir ...]: the names in a directory, one per line; -l adds type, size and link count (from stat)
@@ -2990,8 +3036,11 @@ static int list (const char *dir, int longform) {
     char path[300];
     struct stat st;
     snprintf (path, sizeof path, "%s/%s", dir, e->d_name);
-    if (stat (path, &st) != 0) { perror (path); continue; }
-    printf ("%c %2d %8ld %s\n", S_ISDIR (st.st_mode) ? 'd' : S_ISLNK (st.st_mode) ? 'l' : '-', (int) st.st_nlink, (long) st.st_size, e->d_name);
+    if (lstat (path, &st) != 0) { perror (path); continue; }          // (of the link, not of the file that it points to)
+    char target[256];
+    int n = S_ISLNK (st.st_mode) ? readlink (path, target, sizeof target - 1) : -1;
+    target[n < 0 ? 0 : n] = 0;
+    printf ("%c %2d %8ld %s%s%s\n", S_ISDIR (st.st_mode) ? 'd' : S_ISLNK (st.st_mode) ? 'l' : '-', (int) st.st_nlink, (long) st.st_size, e->d_name, n < 0 ? "" : " -> ", target);
   }
   closedir (d);
   return 0;
@@ -3016,11 +3065,55 @@ program of the previous section; it makes a file in the root directory, uses it 
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/random.h>
 
 static int fails = 0;
 #define CHECK(c, msg) do { if (c) printf ("  user ok:   %s\n", msg); \
                            else { printf ("  user FAIL: %s\n", msg); fails++; } } while (0)
+
+// symbolic links (issue #152): in a directory of its own on the root disk, removed again at the end
+static void link_tests (void) {
+  struct stat st;
+  char buf[256];
+  mkdir ("/lnk", 0755);  mkdir ("/lnk/dir", 0755);
+  FILE *f = fopen ("/lnk/dir/file", "w");
+  if (f) { fputs ("target text\n", f);  fclose (f); }
+  CHECK (symlink ("dir/file", "/lnk/rel") == 0 && symlink ("/lnk/dir", "/lnk/d") == 0, "symlink: a relative and an absolute one");
+  CHECK (readlink ("/lnk/rel", buf, sizeof buf) == 8 && !memcmp (buf, "dir/file", 8), "readlink returns the length and the target");
+  CHECK (readlink ("/lnk/rel", buf, 3) == 3, "readlink into a small buffer: cut off");
+  CHECK (lstat ("/lnk/rel", &st) == 0 && S_ISLNK (st.st_mode), "lstat tells about the link");
+  CHECK (stat ("/lnk/rel", &st) == 0 && S_ISREG (st.st_mode) && st.st_size == 12, "stat tells about the file behind it");
+  f = fopen ("/lnk/rel", "r");  buf[0] = 0;
+  CHECK (f && fgets (buf, sizeof buf, f) && !strcmp (buf, "target text\n"), "open follows a relative link (next to the link, not in the working directory)");
+  if (f) fclose (f);
+  CHECK (stat ("/lnk/d/file", &st) == 0 && st.st_size == 12, "a link to a directory in the middle of a name");
+  CHECK (chdir ("/lnk/d") == 0 && stat ("file", &st) == 0 && stat ("../rel", &st) == 0, "chdir through a link");
+  chdir ("/");
+  int kinds = 0;
+  DIR *d = opendir ("/lnk");
+  for (struct dirent *e; d && (e = readdir (d)) != 0; ) kinds += e->d_type == DT_LNK;
+  if (d) closedir (d);
+  CHECK (kinds == 2, "readdir: d_type DT_LNK for the two links");
+  errno = 0;  CHECK (symlink ("x", "/lnk/rel") == -1 && errno == EEXIST, "symlink with a name that exists: EEXIST");
+  symlink ("/lnk/nowhere", "/lnk/dangling");  symlink ("loop2", "/lnk/loop1");  symlink ("loop1", "/lnk/loop2");
+  errno = 0;  CHECK (open ("/lnk/dangling", O_RDONLY) == -1 && errno == ENOENT && lstat ("/lnk/dangling", &st) == 0, "a link that leads nowhere: ENOENT");
+  errno = 0;  CHECK (open ("/lnk/loop1", O_RDONLY) == -1 && errno == ELOOP, "two links in a circle: ELOOP");
+  errno = 0;  CHECK (open ("/lnk/rel", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP, "O_NOFOLLOW on a link: ELOOP");
+  f = fopen ("/lnk/dangling", "w");  if (f) fclose (f);
+  CHECK (stat ("/lnk/nowhere", &st) == 0, "a file created through a link appears at the target");
+  CHECK (link ("/lnk/dir/file", "/lnk/hard") == 0 && stat ("/lnk/hard", &st) == 0 && st.st_nlink == 2, "link: a second name (hard link)");
+  symlink ("/muslhello64", "/lnk/hello");
+  int pid = fork (), status = -1;
+  if (pid == 0) { close (1);  execl ("/lnk/hello", "hello", (char *) 0);  _exit (99); }
+  waitpid (pid, &status, 0);
+  CHECK (pid > 0 && WIFEXITED (status) && WEXITSTATUS (status) != 99, "exec through a link");
+  CHECK (unlink ("/lnk/rel") == 0 && stat ("/lnk/dir/file", &st) == 0, "unlink removes the link, not the target");
+  const char *rest[] = { "/lnk/d", "/lnk/dangling", "/lnk/nowhere", "/lnk/loop1", "/lnk/loop2", "/lnk/hard", "/lnk/hello", "/lnk/dir/file" };
+  int gone = 0;
+  for (int k = 0; k < 8; k++) gone += unlink (rest[k]) == 0;
+  CHECK (gone == 8 && rmdir ("/lnk/dir") == 0 && rmdir ("/lnk") == 0, "everything is removed again");
+}
 
 int main (int argc, char **argv) {
   int norandom = argc > 1 && !strcmp (argv[1], "-n");      // -n: this machine has no random number generator (the kernel test asks)
@@ -3047,6 +3140,8 @@ int main (int argc, char **argv) {
   if (d) { rewinddir (d); int again = 0; while (readdir (d)) again++; CHECK (again == count, "rewinddir: the second round has as many entries"); closedir (d); }
   errno = 0;
   CHECK (opendir ("/etc/rc.conf") == 0 && errno == ENOTDIR, "opendir of a file fails with ENOTDIR");
+
+  link_tests ();
 
   // writing: O_TRUNC, O_EXCL, ftruncate, lseek, unlink
   const char *name = "/filetest.tmp";

@@ -205,6 +205,8 @@ MUSLPROGS = $(addprefix $(BUILD)/bin/,$(addsuffix .elf,$(MUSLTOOLS)))
 RENAME_wc   = strchr
 RENAME_grep = strchr memmove
 RENAME_diff = memcmp
+# flags for one program: cp wants the size of the file behind a symbolic link (see musl/ulixlib.h)
+DEFS_cp     = -DSTAT_FOLLOWS
 
 $(SYSROOT)/lib/libc.a:
 	$(MAKE) -C ../libc $@
@@ -222,7 +224,7 @@ $(BUILD)/musl/tools/%.c: $(BUILD)/tools/%.c $(BUILD)/musl/arm64-extra.h
 	perl -pe '$$_ = "" if /^#define (O_\w+|S_\w+|SEEK_\w+)\s/; $(foreach f,$(RENAME_$*),s/\b$(f)\b/$*_$(f)/g;)' $< > $@
 
 $(BUILD)/musl/tools/%.o: $(BUILD)/musl/tools/%.c $(BUILD)/musl/ulixlib.h $(SYSROOT)/lib/libc.a $(BUILD)/pfd-$(PORT_PFD).stamp
-	$(CC) $(MCFLAGS) -c -o $@ $<
+	$(CC) $(MCFLAGS) $(DEFS_$*) -c -o $@ $<
 
 $(BUILD)/musl/ulixcompat.o: musl/ulixcompat.c musl/ulixlib.h $(SYSROOT)/lib/libc.a $(BUILD)/pfd-$(PORT_PFD).stamp
 	mkdir -p $(BUILD)/musl

@@ -65,6 +65,7 @@ void net_arp_flush (void);                        // forget the Ethernet address
 void netd_start (void);                           // start it (after the threads are set up and the card is found)
 extern int netd_irq;                              // the interrupt number of the card (0 until netd_start () has run, or when polling)
 void netd_interrupt (void);                       // in the interrupt handler
+void netd_wake (void);                            // there is something to do: wake the thread
 void netd_tick (void);                            // every timer tick: wakes the thread now and then, for the timers of TCP
 void netlog (const char *line);                   // a line for the network log /var/log/net.log (only when /etc/rc.conf says netlog_enable="YES"; else dropped)
 #define NETLOG(...) do { char netlog_line[160];  sprintf (netlog_line, __VA_ARGS__);  netlog (netlog_line); } while (0)     // netlog with printf's formats
@@ -85,6 +86,7 @@ extern long echo_tcp_bytes;
 extern u32 net_my_ip, net_netmask, net_gateway, net_dns;
 extern const char *net_if_name;                   // the name of the interface, as the BSDs call a virtio network card: "vioif0"
 int  net_init (void);                             // card, addresses: 0 = the network is up
+u32  net_source_ip (u32 dst);                     // the address that we use when we speak to dst (127.0.0.1 for 127.0.0.1)
 int  net_poll_once (void);                        // take one frame from the card and handle it: 1 = there was one
 void net_run (int ms);                            // handle frames for 'ms' milliseconds
 u64  net_now_ms (void);                           // milliseconds since an arbitrary start (the counter of the timer)
@@ -212,7 +214,7 @@ int net_dev_init (void) {
 }
 
 const struct net_driver *net_dev_wired (void) { return wired; }
-const u8 *net_dev_mac (void) { return card->mac (); }
+const u8 *net_dev_mac (void) { static const u8 none[6];  return card ? card->mac () : none; }      // (without a card the loopback still works)
 int net_dev_recv (void *out, int max) { return card ? card->recv (out, max) : 0; }
 int net_dev_start_irq (void) { return card && card->start_irq ? card->start_irq () : 0; }
 void net_dev_report (void) { if (card && card->report) card->report (); }
@@ -982,7 +984,7 @@ The complete file is put together from these parts:
 
 <<net.c: ARP_ENTRIES>>
 
-<<net.c: arp_resolve>>
+<<net.c: packets that wait for an address>>
 
 <<net.c: ip_send>>
 
@@ -1066,6 +1068,8 @@ ARP finds out which Ethernet address belongs to an IP address: ask everybody (``
 static struct { u32 ip; u8 mac[6]; int valid; } arp_cache[ARP_ENTRIES];
 static int arp_next = 0;
 
+static void arp_release (u32 ip, const u8 *mac);
+
 void net_arp_flush (void) { for (int i = 0; i < ARP_ENTRIES; i++) arp_cache[i].valid = 0; }       // (another interface: the old neighbours are not on this network)
 
 static void arp_remember (u32 ip, const u8 *mac) {
@@ -1090,7 +1094,7 @@ static void arp_input (const u8 *f, int len) {
   if (len < 42 || get16 (f + 14) != 1 || get16 (f + 16) != ETH_IP || f[18] != 6 || f[19] != 4) return;
   u32 sender_ip = get32 (f + 28), target_ip = get32 (f + 38);
   int operation = get16 (f + 20);
-  if (sender_ip) arp_remember (sender_ip, f + 22);               // whoever speaks to us: we learn how to answer
+  if (sender_ip) { arp_remember (sender_ip, f + 22);  arp_release (sender_ip, f + 22); }        // whoever speaks to us: we learn how to answer
   if (operation == 1 && target_ip == net_my_ip) arp_send (2, f + 22, sender_ip);
 }
 
@@ -1101,21 +1105,32 @@ static int arp_lookup (u32 ip, u8 *mac) {                         // 0 = it is i
 }
 
 @
-the Ethernet address for an IP address on our network: look in the table, else ask (up to four times, waiting a second each
-time for the answer, which [[arp_input]] puts into the table); 0 = found
+A packet for a neighbour whose Ethernet address we do not know: ask for the address and put the packet aside until the answer comes
+([[arp_input]] then sends it). The first version waited here for the answer, up to four seconds, inside the system call and with the
+lock of the kernel: a program that spoke to an address where nobody answers stopped all other programs (issue \#151). Nobody waits now:
+if no answer comes the packet is lost, like any packet on a network can be, and TCP (or the program) sends it again, which asks again.
+There is room for four packets; the oldest one goes.
 
-<<net.c: arp_resolve>>=
-static int arp_resolve (u32 ip, u8 *mac) {
-  for (int attempt = 0; attempt < 4; attempt++) {
-    if (arp_lookup (ip, mac) == 0) return 0;
-    arp_send (1, 0, ip);
-    u64 start = net_now_ms ();
-    while (net_now_ms () - start < 1000) {
-      net_poll_once ();
-      if (arp_lookup (ip, mac) == 0) return 0;
-    }
+<<net.c: packets that wait for an address>>=
+#define ARP_WAITING 4
+static struct { u32 ip; int len; u8 frame[1514]; } arp_waiting[ARP_WAITING];       // ip 0: free
+static int waiting_next = 0;
+
+static void arp_hold (u32 ip, const u8 *frame, int len) {
+  arp_waiting[waiting_next].ip = ip;  arp_waiting[waiting_next].len = len;
+  copy (arp_waiting[waiting_next].frame, frame, len);
+  waiting_next = (waiting_next + 1) % ARP_WAITING;
+  arp_send (1, 0, ip);                                           // (this uses txframe: the packet has been copied)
+}
+
+static void arp_release (u32 ip, const u8 *mac) {                 // the address is known now: send what waited for it
+  for (int k = 0; k < ARP_WAITING; k++) {
+    int i = (waiting_next + k) % ARP_WAITING;                     // (the oldest one first)
+    if (!ip || arp_waiting[i].ip != ip) continue;
+    copy (arp_waiting[i].frame, mac, 6);
+    net_dev_send (arp_waiting[i].frame, arp_waiting[i].len);
+    arp_waiting[i].ip = 0;
   }
-  return -1;
 }
 
 @
@@ -1127,26 +1142,51 @@ static int arp_resolve (u32 ip, u8 *mac) {
 \end{verbatim}\end{quote}
 The data of the packet is what follows the header; ``total length'' says where it ends (Ethernet may pad short frames).
 
+A packet for the machine itself (127.0.0.1, any other address that begins with 127, or our own address) must not go to the card: nobody out there would answer. It goes into
+a small queue, and [[net_poll_once]] takes it from there as if it had just arrived (the \emph{loopback}). It is not handed to [[ip_input]] at once,
+because the receiver may answer, and the answer would be answered, all inside the call that sent the first packet. The sender of such a packet is the
+same address: whoever speaks to 127.0.0.1 is 127.0.0.1. If the queue is full the packet is lost, and TCP sends it again.
+
 <<net.c: ip_send>>=
+#define LOOP_PACKETS 32
+static struct { int len; u8 ip[1500]; } loop_queue[LOOP_PACKETS];      // a ring: written at loop_in, emptied at loop_out
+static unsigned loop_in = 0, loop_out = 0;
+
+static int is_loopback (u32 ip) { return (ip >> 24) == 127; }
+u32 net_source_ip (u32 dst) { return is_loopback (dst) ? dst : net_my_ip; }       // the address that we use when we speak to dst
+
+static int loop_send (const u8 *ip, int len) {
+  if (loop_in - loop_out == LOOP_PACKETS) return -1;
+  copy (loop_queue[loop_in % LOOP_PACKETS].ip, ip, len);
+  loop_queue[loop_in % LOOP_PACKETS].len = len;
+  loop_in++;
+  netd_wake ();                                                   // the network thread takes it out, if nobody does it earlier
+  return 0;
+}
+
 int ip_send (u32 dst, u8 protocol, const u8 *data, int len) {
   static u16 identification = 1;
   if (len > 1480) return -1;                                      // no fragmentation: a packet must fit into one frame
+  int local = is_loopback (dst) || (dst && dst == net_my_ip), known = 1;
   u8 mac[6];
-  if (dst == 0xffffffff) copy (mac, broadcast_mac, 6);
+  u32 next_hop = 0;
+  if (local || dst == 0xffffffff) copy (mac, broadcast_mac, 6);
   else {
-    u32 next_hop = ((dst ^ net_my_ip) & net_netmask) == 0 ? dst : net_gateway;      // on our network: direct, else via the router
+    next_hop = ((dst ^ net_my_ip) & net_netmask) == 0 ? dst : net_gateway;      // on our network: direct, else via the router
     if (next_hop == 0) return -1;                                 // not on our network and no router: "network is unreachable"
-    if (arp_resolve (next_hop, mac) != 0) return -1;
+    known = arp_lookup (next_hop, mac) == 0;
   }
   u8 *f = txframe;
-  copy (f, mac, 6);  copy (f + 6, net_dev_mac (), 6);  put16 (f + 12, ETH_IP);
+  copy (f, mac, 6);  copy (f + 6, net_dev_mac (), 6);  put16 (f + 12, ETH_IP);       // (a packet to ourselves goes without this header)
   u8 *ip = f + 14;
   ip[0] = 0x45;  ip[1] = 0;  put16 (ip + 2, 20 + len);
   put16 (ip + 4, identification++);  put16 (ip + 6, 0x4000);     // "don't fragment"
   ip[8] = 64;  ip[9] = protocol;  put16 (ip + 10, 0);
-  put32 (ip + 12, net_my_ip);  put32 (ip + 16, dst);
+  put32 (ip + 12, net_source_ip (dst));  put32 (ip + 16, dst);
   put16 (ip + 10, net_checksum (ip, 20, 0));
   copy (ip + 20, data, len);
+  if (local) return loop_send (ip, 20 + len);
+  if (!known) { arp_hold (next_hop, f, 14 + 20 + len);  return 0; }
   return net_dev_send (f, 14 + 20 + len);
 }
 
@@ -1294,7 +1334,7 @@ int udp_send (u32 dst_ip, u16 dst_port, u16 src_port, const u8 *data, int len) {
   if (len > 1472) return -1;
   put16 (datagram, src_port);  put16 (datagram + 2, dst_port);  put16 (datagram + 4, 8 + len);  put16 (datagram + 6, 0);
   copy (datagram + 8, data, len);
-  u16 sum = net_checksum (datagram, 8 + len, net_pseudo_sum (net_my_ip, dst_ip, IP_UDP, 8 + len));
+  u16 sum = net_checksum (datagram, 8 + len, net_pseudo_sum (net_source_ip (dst_ip), dst_ip, IP_UDP, 8 + len));
   put16 (datagram + 6, sum ? sum : 0xffff);                       // (0 means "no checksum", so a real 0 is sent as all ones)
   return ip_send (dst_ip, IP_UDP, datagram, 8 + len);
 }
@@ -1315,7 +1355,7 @@ static void udp_input (u32 src, u32 dst, const u8 *udp, int len) {
 \subsection{IPv4, receiving}
 
 <<net.c: ip_input>>=
-static void ip_input (const u8 *f, int len) {
+static void ip_input (const u8 *f, int len, int local) {              // local: the packet comes from our own queue, not from the card
   const u8 *ip = f + 14;
   if (len < 14 + 20 || (ip[0] >> 4) != 4) return;
   int header = (ip[0] & 15) * 4, total = get16 (ip + 2);
@@ -1323,7 +1363,7 @@ static void ip_input (const u8 *f, int len) {
   if (net_checksum (ip, header, 0) != 0) return;                  // damaged header
   if (get16 (ip + 6) & 0x3fff) return;                            // a fragment (more fragments or an offset): not supported
   u32 src = get32 (ip + 12), dst = get32 (ip + 16);
-  if (dst != net_my_ip && dst != 0xffffffff) return;              // not for us
+  if (!local && (is_loopback (src) || (dst != net_my_ip && dst != 0xffffffff))) return;      // not for us (and nobody on the wire is 127.0.0.1)
   const u8 *data = ip + header;
   int data_len = total - header;
   switch (ip[9]) {
@@ -1343,13 +1383,20 @@ static void frame_input (const u8 *f, int len) {
   if (!same (f, own, 6) && !same (f, broadcast_mac, 6) && !ip6_wants_mac (f)) return;   // not for this card
   switch (get16 (f + 12)) {
     case ETH_ARP: arp_input (f, len); break;
-    case ETH_IP:  ip_input (f, len); break;
+    case ETH_IP:  ip_input (f, len, 0); break;
     case 0x86dd:  ip6_input (f, len); break;                        // IPv6 (ip6.c)
   }
 }
 
 int net_poll_once (void) {
   if (tcp_timer) tcp_timer ();                                   // (retransmissions are due while we look for frames)
+  if (loop_out != loop_in) {                                     // a packet from ourselves
+    int n = loop_queue[loop_out % LOOP_PACKETS].len;
+    copy (rxframe + 14, loop_queue[loop_out % LOOP_PACKETS].ip, n);
+    loop_out++;                                                  // (first: the receiver may send an answer into the queue)
+    ip_input (rxframe, 14 + n, 1);
+    return 1;
+  }
   int len = net_dev_recv (rxframe, sizeof rxframe);
   if (len <= 0) return 0;
   frame_input (rxframe, len);
@@ -1411,7 +1458,7 @@ The complete file is put together from these parts:
 #include "net.h"
 
 #define BUFFER      4096                  // bytes of the receive buffer and of the send buffer of every connection
-#define CONNS       8
+#define CONNS       16                    // (a connection of the machine with itself takes two)
 #define LISTENERS   16                    // ports that accept connections (the services take three, a Python server one or two, tests the rest)
 #define MSS         1460                  // the largest segment we send or accept (Ethernet 1500 - IP 20 - TCP 20)
 #define RTO_MS      250                   // how long to wait for an acknowledgement before sending again (doubles with every retry)
@@ -1478,7 +1525,7 @@ static void emit (u32 dst_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, int 
   for (int i = 0; i < n1; i++) seg[header + i] = d1[i];
   for (int i = 0; i < n2; i++) seg[header + n1 + i] = d2[i];
   int len = header + n1 + n2;
-  put16 (seg + 16, net_checksum (seg, len, net_pseudo_sum (net_my_ip, dst_ip, 6, len)));
+  put16 (seg + 16, net_checksum (seg, len, net_pseudo_sum (net_source_ip (dst_ip), dst_ip, 6, len)));
   ip_send (dst_ip, 6, seg, len);
 }
 
@@ -1635,7 +1682,7 @@ static void reset_for (u32 src, const u8 *seg, int len, int header) {       // a
 extern int dbg_on;                                                                          // DBG-HTTP
 
 void tcp_input (u32 src, const u8 *seg, int len) {
-  if (len < 20 || net_checksum (seg, len, net_pseudo_sum (src, net_my_ip, 6, len)) != 0) return;
+  if (len < 20 || net_checksum (seg, len, net_pseudo_sum (src, net_source_ip (src), 6, len)) != 0) return;
   int header = (seg[12] >> 4) * 4, flags = seg[13];
   if (header < 20 || header > len) return;
   u16 sport = get16 (seg), dport = get16 (seg + 2);
@@ -2818,18 +2865,18 @@ void netlog (const char *line);
 int netd_irq = 0;
 static int running = 0, ticks_seen = 0;
 
-static void wake (void) {
+void netd_wake (void) {
   thread_id t = front_of_blocked_queue (floppy_queue);
   if (t) deblock (t, &floppy_queue);
 }
 
 void netd_interrupt (void) {                  // the card has something: say so to the card, wake the thread
   net_dev_ack ();
-  wake ();
+  netd_wake ();
 }
 
 void netd_tick (void) {                       // every 10 ms; the thread gets a nudge every 50 ms
-  if (running && ++ticks_seen >= 5) { ticks_seen = 0; wake (); }
+  if (running && ++ticks_seen >= 5) { ticks_seen = 0; netd_wake (); }
 }
 
 @

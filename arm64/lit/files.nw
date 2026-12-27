@@ -1360,24 +1360,29 @@ static void on_view (lv_event_t *e) {
   lv_obj_scroll_to_y (view, 0, LV_ANIM_OFF);
   make_pool ();  toolbar_update ();
 }
-static void pathbar_begin_later (void *unused) {            /* outside of the event: see below */
+static void pathbar_begin (void *unused) {                  /* an empty field, the old path stays visible in grey: what is typed is the new path, not a tail of the old one */
   (void) unused;
-  if (!edit_ta) text_begin (pathbar, EDIT_PATH);
+  if (edit_ta) return;
+  lv_textarea_set_placeholder_text (pathbar, cwd);
+  lv_textarea_set_text (pathbar, "");
+  text_begin (pathbar, EDIT_PATH);
+  say ("pathbar focus");
 }
-static void on_pathbar_click (lv_event_t *e) {             /* only a mouse press: LVGL also sends PRESSED to the focused field when Return is typed */
+static void on_pathbar_click (lv_event_t *e) {             /* only the mouse: LVGL also sends CLICKED to the focused field when Return is typed */
   (void) e;
   lv_indev_t *in = lv_indev_active ();
-  /* The field must not be focused inside its own PRESSED event: the focus change resets the mouse and LVGL then reads the pressed object, which is gone
-     (a crash at address 0x1c). So the work is done a moment later, by the timer loop. */
-  if (!edit_ta && in && lv_indev_get_type (in) == LV_INDEV_TYPE_POINTER) lv_async_call (pathbar_begin_later, 0);
+  /* The field must not be focused inside its own event: the focus change resets the mouse and LVGL then reads the pressed object, which is gone
+     (a crash at address 0x1c). So the work is done a moment later, by the timer loop, when the button is up again. */
+  if (!edit_ta && in && lv_indev_get_type (in) == LV_INDEV_TYPE_POINTER) lv_async_call (pathbar_begin, 0);
 }
 
 static void on_edit_ready (lv_event_t *e) {                    /* Return in the path bar or the rename field */
   lv_obj_t *ta = lv_event_get_target (e);
   if (ta == pathbar) {
-    char p[FO_PATH];  snprintf (p, sizeof p, "%s", lv_textarea_get_text (pathbar));
+    char p[FO_PATH];
+    snprintf (p, sizeof p, "%s", lv_textarea_get_text (pathbar));
     text_end (0);
-    load_dir (p, 1);
+    if (p[0]) load_dir (p, 1);                                   /* (nothing typed: stay here) */
   } else if (ta == edit_ta) text_end (1);
 }
 
@@ -1405,7 +1410,7 @@ static int key_in_list (const struct guievent *ev, unsigned usage) {   /* 1: the
     case 'a': memset (sel, 1, list.n);  bind ();  status_update ();  return 1;
     case 'h': show_hidden = !show_hidden;  say ("hidden %d", show_hidden);  reload_keep ();  return 1;
     case 'n': if (shift) { do_action (A_NEWFOLDER);  return 1; }  return 0;
-    case 'l': if (!edit_ta) { lv_textarea_set_text (pathbar, "");  lv_textarea_set_placeholder_text (pathbar, cwd);  text_begin (pathbar, EDIT_PATH);  say ("pathbar focus"); }  return 1;
+    case 'l': pathbar_begin (0);  return 1;
     }
     return 1;
   }
@@ -1517,9 +1522,11 @@ int main (int argc, char **argv) {
   pathbar = lv_textarea_create (bar);
   lv_textarea_set_one_line (pathbar, true);
   lv_obj_set_height (pathbar, 34);
+  lv_obj_set_style_pad_ver (pathbar, 5, 0);                              /* (the default is made for a higher field: the line was cut off and could be scrolled) */
+  lv_obj_set_scrollbar_mode (pathbar, LV_SCROLLBAR_MODE_OFF);
   lv_obj_set_flex_grow (pathbar, 1);
   lv_obj_add_event_cb (pathbar, on_edit_ready, LV_EVENT_READY, 0);
-  lv_obj_add_event_cb (pathbar, on_pathbar_click, LV_EVENT_PRESSED, 0);
+  lv_obj_add_event_cb (pathbar, on_pathbar_click, LV_EVENT_CLICKED, 0);
   tb_view = tool (bar, "grid-3x3-gap", on_view, 0, &tb_icon_view);
   tool (bar, "folder-plus", on_new, 0, 0);
   tool (bar, "trash", on_del, 0, 0);

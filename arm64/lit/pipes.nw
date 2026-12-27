@@ -93,7 +93,7 @@ int u_close (int fd) {
   if (is_sock (fd)) return sock_close (fd);         // (sockets.c: the socket goes away with its last user)
   if (is_ushm (fd)) return ushm_close (fd);         // (ushm.c: the region goes away when its name is gone and its last descriptor closed)
   if (is_file (fd) && file_users[fd & 0xff] > 0) { file_users[fd & 0xff]--;  return 0; }   // not the last user of this open file (u_share)
-  if (!is_pipe (fd)) return book_u_close (fd);
+  if (!is_pipe (fd)) { fs_enter ();  int r = book_u_close (fd);  fs_leave ();  return r; }     // (the last close may free the zones of a removed file, or write its inode)
   pipe_close (fd);
   return 0;
 }
@@ -117,7 +117,7 @@ int u_reopen (int fd) {
   if (is_vdev (fd)) return fd;
   if (is_sock (fd)) return sock_reopen (fd);
   if (is_ushm (fd)) return ushm_reopen (fd);
-  if (!is_pipe (fd)) return book_u_reopen (fd);
+  if (!is_pipe (fd)) { fs_enter ();  int r = book_u_reopen (fd);  fs_leave ();  return r; }
   struct pipe *p = &pipes[(fd & 0xff) / 2];
   if (fd & 1) p->writers++;  else p->readers++;
   return fd;
@@ -260,7 +260,10 @@ int u_open (char *path, int oflag, int open_link) {
   char kp0[FS_PATH];  path = (char *) kpath (path, kp0);
   for (int k = 0; k < VDEVS; k++)
     if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_FB && !fb_present ()) break;  if (k == VDEV_KMSG) kmsg_pos = 0;  if (k == VDEV_INPUT) input_flush ();  if (k == VDEV_AUDIO) audio_open ();  return (FS_VDEV << 8) | k; }
-  fs_enter ();  int r = book_u_open (path, oflag, open_link);  fs_leave ();
+  char name[FS_PATH];
+  fs_enter ();
+  int r = fs_resolve (path, name, open_link == FOLLOW_LINK) ? -1 : book_u_open (name, oflag, DONT_FOLLOW_LINK);      // (there is no link left to follow)
+  fs_leave ();
   return r;
 }
 @
@@ -516,12 +519,14 @@ test of the services (\texttt{make pcheck}, job \texttt{daemon}) failed every ti
 moment of the second request. Under qemu, where a disk request ends in microseconds, it had not shown.
 
 So everything that looks at the directory tree or changes a file takes one lock first and gives it back when the call ends:
-\texttt{u\_open}, \texttt{u\_write}, \texttt{u\_stat}, \texttt{u\_mkdir}, \texttt{u\_rmdir}, \texttt{u\_unlink}, \texttt{u\_link}, \texttt{u\_symlink},
+\texttt{u\_open}, \texttt{u\_close}, \texttt{u\_reopen}, \texttt{u\_write}, \texttt{u\_stat}, \texttt{u\_mkdir}, \texttt{u\_rmdir}, \texttt{u\_unlink}, \texttt{u\_link}, \texttt{u\_symlink},
 \texttt{u\_ftruncate}, \texttt{u\_getdent}, \texttt{u\_chdir}, \texttt{u\_readlink}, \texttt{u\_chown} and \texttt{u\_chmod}. As for the pipes the book's
 functions are renamed (\texttt{book\_u\_mkdir} and so on, by the Makefile) and the functions of this chapter have the book's names. The lock
-may be taken again by its owner (the book's \texttt{u\_open} calls other functions of the file system), and it is not the book's
-\texttt{mutex}: a process that waits for it gives the CPU away and asks again, and a lock whose owner is gone (a process that ended
-inside the file system) is taken over. Reading the contents of an open file (\texttt{u\_read}) does not take it, so a program that waits
+may be taken again by its owner (the book's \texttt{u\_open} calls other functions of the file system). A process that waits for it sleeps in a queue,
+and the owner hands the lock to the first one in the queue when it leaves: with a lock that is only free again, a busy program took it back at once and others waited
+for seconds. \texttt{u\_close} belongs to the list because the last \texttt{close} of a removed file gives its blocks back. It was forgotten at first, and two
+processes that changed the bitmap at the same time lost blocks or gave them to two files; when the swap file was one of them, programs
+found foreign data in their memory (issue \#147). For the same reason a signal does not end a process that is inside: it waits until \texttt{fs\_leave}. Reading the contents of an open file (\texttt{u\_read}) does not take it, so a program that waits
 for the keyboard does not stop the others.
 
 <<pipes.c: file system lock>>=
@@ -530,7 +535,6 @@ extern int  book_u_unlink (const char *path), book_u_rmdir (const char *path), b
 extern int  book_u_link (const char *path, const char *path2), book_u_symlink (const char *path, const char *path2);
 extern int  book_u_ftruncate (int fd, int length), book_u_mkdir (const char *path, int mode);
 extern int  book_u_getdent (const char *path, int index, struct dir_entry *buf);
-extern int  book_u_readlink (char *path, char *restrict buf, size_t bufsize);
 extern int  book_u_chown (const char *path, short owner, short group), book_u_chmod (const char *path, word mode);
 
 static int is_user_buffer (const void *p) { return (unsigned long) p < 0x0001000000000000UL; }
@@ -547,40 +551,193 @@ static const char *kpath (const char *p, char *kb) {
 
 static int fs_owner = -1, fs_depth;                  // the thread that is in the file system (-1: nobody) and how often it entered
 
+static blocked_queue fs_queue;                       // the threads that wait for the file system, first come, first served
+extern void kill_hold_inc (void), kill_hold_dec (void);     // smp.c
+
 static void fs_enter (void) {
+  kill_hold_inc ();                                  // a signal must not end the thread in the middle of a change on the disk: it waits until fs_leave
+  if (fs_owner == current_task) { fs_depth++;  return; }
   while (fs_owner != -1 && fs_owner != current_task) {
-    if (!thread_table[fs_owner].used || thread_table[fs_owner].state == TSTATE_ZOMBIE) { fs_owner = -1;  fs_depth = 0;  break; }    // (it ended inside)
-    arch_resign ();                                  // the owner waits for the SD card: let others run
-    arch_poll_pause ();                              // (and let the owner on another CPU take the kernel lock: this one would hold it)
+    if (!thread_table[fs_owner].used || thread_table[fs_owner].state == TSTATE_ZOMBIE) break;    // (it ended inside)
+    if (current_task > 1) { block (&fs_queue, TSTATE_LOCKED);  arch_resign (); }       // sleep; fs_leave of the owner makes us the next one
+    else                  { arch_resign ();  arch_poll_pause (); }                     // thread 1 must not sleep: it asks again and again
   }
-  if (fs_owner == current_task) fs_depth++;  else { fs_owner = current_task;  fs_depth = 1; }
+  fs_owner = current_task;  fs_depth = 1;
 }
 
 int fs_busy_by_me (void) { return fs_owner == current_task; }      // swap.c: the thread is inside the file system code
 
-static void fs_leave (void) { if (--fs_depth <= 0) { fs_owner = -1;  fs_depth = 0; } }
+static void fs_leave (void) {
+  if (--fs_depth <= 0) {                             // hand the file system to the first one in the queue. (If it were only free, the thread that
+    thread_id next = fs_queue.next;                  // leaves would often take it again at once: the swapper waited for seconds behind busy programs.)
+    fs_depth = 0;
+    fs_owner = next ? next : -1;
+    if (next) deblock (next, &fs_queue);
+  }
+  kill_hold_dec ();
+}
 void fs_lock (void)   { fs_enter (); }               // for fatvfs.c (mount): the file system code runs one thread at a time
 void fs_unlock (void) { fs_leave (); }
 
-int u_stat (const char *path, struct stat *buf)    { char kp[FS_PATH];  struct stat st;  path = kpath (path, kp);  fs_enter ();  int r = book_u_stat (path, &st);  fs_leave ();  if (r == 0) *buf = st;  return r; }
-int u_unlink (const char *path)                    { char kp[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = book_u_unlink (path);  fs_leave ();  return r; }
-int u_rmdir (const char *path)                     { char kp[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = book_u_rmdir (path);  fs_leave ();  return r; }
-int u_chdir (const char *path)                     { char kp[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = book_u_chdir (path);  fs_leave ();  return r; }
-int u_link (const char *path, const char *path2)   { char kp[FS_PATH], kp2[FS_PATH];  path = kpath (path, kp);  path2 = kpath (path2, kp2);  fs_enter ();  int r = book_u_link (path, path2);  fs_leave ();  return r; }
-int u_symlink (const char *path, const char *path2) { char kp[FS_PATH], kp2[FS_PATH];  path = kpath (path, kp);  path2 = kpath (path2, kp2);  fs_enter ();  int r = book_u_symlink (path, path2);  fs_leave ();  return r; }
-int u_ftruncate (int fd, int length)               { fs_enter ();  int r = book_u_ftruncate (fd, length);  fs_leave ();  return r; }
-int u_mkdir (const char *path, int mode)           { char kp[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = book_u_mkdir (path, mode);  fs_leave ();  return r; }
-int u_getdent (const char *path, int index, struct dir_entry *buf) { char kp[FS_PATH];  struct dir_entry de;  path = kpath (path, kp);  fs_enter ();  int r = book_u_getdent (path, index, &de);  fs_leave ();  if (r >= 0) *buf = de;  return r; }
-int u_readlink (char *path, char *restrict buf, size_t bufsize) {
-  char kp[FS_PATH], kb[FS_PATH];
-  path = (char *) kpath (path, kp);
-  if (!is_user_buffer (buf) || bufsize > sizeof kb) { fs_enter ();  int r = book_u_readlink (path, buf, bufsize);  fs_leave ();  return r; }
-  fs_enter ();  int r = book_u_readlink (path, kb, bufsize);  fs_leave ();
-  if (r > 0) memcpy (buf, kb, r < (int) bufsize ? r : bufsize);
+@
+\subsection{Symbolic links}
+\label{sec:pipes:symlinks}
+
+A symbolic link is a small file that contains a name. The book can make one (\texttt{mx\_symlink}), and its \texttt{u\_open} follows a link in the \emph{last} part of a
+name, but no more than that: \texttt{/tmp/dir/file} was not found if \texttt{dir} was a link to a directory, a relative target was looked up in the working directory
+of the process and not next to the link, and a link to itself led into an endless recursion (issue \#152). So the port cleans up the name before the book's functions see it:
+\texttt{fs\_resolve} goes through the name part by part, and whenever what it has so far is a link, it puts the target in the place of that part. The result is a name
+without links, and the book's code can do with it what it always did. After eight links the name counts as a loop (\texttt{ELOOP}).
+
+Most names have no link in them. If the name can be found as it is, nothing has to be done, and that costs one \texttt{stat}. What happens with a link at the \emph{end}
+of the name is the decision of the caller (\texttt{follow}): \texttt{open}, \texttt{chdir}, \texttt{chmod} and reading a directory mean the target; \texttt{unlink}, \texttt{link},
+\texttt{rename} and \texttt{readlink} mean the link. The kernel's \texttt{u\_stat} tells about the link itself, as in the book (Unix calls this \texttt{lstat});
+\texttt{u\_stat\_follow} is the \texttt{stat} of Unix.
+
+<<pipes.c: file system lock>>=
+#define MAX_LINKS 8
+#define NOFOLLOW  0                                                  // a link at the end of the name: take the link itself
+#define FOLLOW    1                                                  // take what it points to
+
+static int is_link (const struct stat *st) { return (st->st_mode & S_IFMT) == S_IFLNK; }
+
+// the target of the link that st describes; returns its length, -1: cannot be read
+static int link_target (const struct stat *st, char *target) {
+  static byte block[BLOCK_SIZE];                                    // (one thread at a time: the caller has the file system)
+  struct minix2_inode inode;
+  if (st->st_size == 0 || st->st_size >= FS_PATH) return -1;
+  if (!mx_read_inode (st->st_dev, st->st_ino, &inode)) return -1;
+  readblock (st->st_dev, inode.i_zone[0], block);
+  memcpy (target, block, st->st_size);
+  target[st->st_size] = 0;                                          // (on the disk the name has no zero at the end)
+  return st->st_size;
+}
+
+// path without links -> out (FS_PATH bytes); 0, or -1 (too many links, or the name gets too long). The caller has the file system.
+static int fs_resolve (const char *path, char *out, int follow) {
+  struct stat st = { 0 };
+  if (strlen (path) >= FS_PATH) return -1;
+  if (book_u_stat (path, &st) == 0 && !(follow && is_link (&st))) { strcpy (out, path);  return 0; }
+
+  static char rest[2 * FS_PATH], next[2 * FS_PATH], target[FS_PATH];       // rest: what still has to be looked at
+  int links = 0;
+  strcpy (rest, path);
+  out[0] = 0;
+  while (*rest) {
+    const char *p = rest;
+    int before = strlen (out), len = before, slash = *p == '/';     // take one part of the name over: "/part" (or "part" at the beginning)
+    while (*p == '/') p++;
+    if (slash) out[len++] = '/';
+    while (*p && *p != '/' && len < FS_PATH - 1) out[len++] = *p++;
+    if (*p && *p != '/') return -1;                                 // too long
+    out[len] = 0;
+    const char *q = p;
+    while (*q == '/') q++;
+    int last = *q == 0;
+
+    st.st_mode = 0;
+    if ((!last || follow) && book_u_stat (out, &st) == 0 && is_link (&st)) {
+      if (++links > MAX_LINKS) { set_errno (40);  return -1; }      // ELOOP
+      int n = link_target (&st, target);
+      if (n < 0 || n + strlen (p) + 1 >= FS_PATH) return -1;
+      out[target[0] == '/' ? 0 : before] = 0;                       // an absolute target starts again at the top, a relative one in the directory of the link
+      next[0] = 0;
+      if (slash && target[0] != '/') strcpy (next, "/");
+      strcpy (next + strlen (next), target);
+      strcpy (next + strlen (next), p);                             // the target and what came after the link
+    } else if (last) break;
+    else strcpy (next, p);
+    strcpy (rest, next);
+  }
+  return 0;
+}
+
+// for exec: the absolute name of a program, without links; 0 or -1
+int fs_real_name (const char *path, char *out) {
+  char kp[FS_PATH], abs[FS_PATH];
+  path = kpath (path, kp);
+  if (*path != '/') {
+    const char *cwd = thread_table[current_task].cwd;
+    int n = strlen (cwd);
+    if (n + 1 + strlen (path) >= FS_PATH) return -1;
+    strcpy (abs, cwd);
+    if (n == 0 || abs[n - 1] != '/') abs[n++] = '/';
+    strcpy (abs + n, path);
+    path = abs;
+  }
+  fs_enter ();  int r = fs_resolve (path, out, FOLLOW);  fs_leave ();
   return r;
 }
-int u_chown (const char *path, short owner, short group) { char kp[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = book_u_chown (path, owner, group);  fs_leave ();  return r; }
-int u_chmod (const char *path, word mode)          { char kp[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = book_u_chmod (path, mode);  fs_leave ();  return r; }
+
+@
+The calls themselves: copy the name into the kernel, take the lock, resolve the name, let the book do the work.
+
+<<pipes.c: file system lock>>=
+static int stat_name (const char *path, struct stat *buf, int follow) {
+  char kp[FS_PATH], name[FS_PATH];
+  struct stat st;
+  path = kpath (path, kp);
+  fs_enter ();
+  int r = fs_resolve (path, name, follow) ? -1 : book_u_stat (name, &st);
+  fs_leave ();
+  if (r == 0) *buf = st;
+  return r;
+}
+int u_stat (const char *path, struct stat *buf)        { return stat_name (path, buf, NOFOLLOW); }
+int u_stat_follow (const char *path, struct stat *buf) { return stat_name (path, buf, FOLLOW); }
+
+int u_unlink (const char *path)                    { char kp[FS_PATH], name[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = fs_resolve (path, name, NOFOLLOW) ? -1 : book_u_unlink (name);  fs_leave ();  return r; }
+int u_rmdir (const char *path)                     { char kp[FS_PATH], name[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = fs_resolve (path, name, NOFOLLOW) ? -1 : book_u_rmdir (name);  fs_leave ();  return r; }
+int u_mkdir (const char *path, int mode)           { char kp[FS_PATH], name[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = fs_resolve (path, name, NOFOLLOW) ? -1 : book_u_mkdir (name, mode);  fs_leave ();  return r; }
+int u_chdir (const char *path)                     { char kp[FS_PATH], name[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = fs_resolve (path, name, FOLLOW) ? -1 : book_u_chdir (name);  fs_leave ();  return r; }
+int u_chown (const char *path, short owner, short group) { char kp[FS_PATH], name[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = fs_resolve (path, name, FOLLOW) ? -1 : book_u_chown (name, owner, group);  fs_leave ();  return r; }
+int u_chmod (const char *path, word mode)          { char kp[FS_PATH], name[FS_PATH];  path = kpath (path, kp);  fs_enter ();  int r = fs_resolve (path, name, FOLLOW) ? -1 : book_u_chmod (name, mode);  fs_leave ();  return r; }
+int u_ftruncate (int fd, int length)               { fs_enter ();  int r = book_u_ftruncate (fd, length);  fs_leave ();  return r; }
+
+int u_getdent (const char *path, int index, struct dir_entry *buf) {
+  char kp[FS_PATH], name[FS_PATH];
+  struct dir_entry de;
+  path = kpath (path, kp);
+  fs_enter ();  int r = fs_resolve (path, name, FOLLOW) ? -1 : book_u_getdent (name, index, &de);  fs_leave ();
+  if (r >= 0) *buf = de;
+  return r;
+}
+
+int u_link (const char *path, const char *path2) {
+  char kp[FS_PATH], kp2[FS_PATH], name[FS_PATH], name2[FS_PATH];
+  path = kpath (path, kp);  path2 = kpath (path2, kp2);
+  fs_enter ();
+  int r = fs_resolve (path, name, NOFOLLOW) || fs_resolve (path2, name2, NOFOLLOW) ? -1 : book_u_link (name, name2);
+  fs_leave ();
+  return r;
+}
+
+int u_symlink (const char *path, const char *path2) {               // path2 is the new link; path is only text: it need not exist
+  char kp[FS_PATH], kp2[FS_PATH], name2[FS_PATH];
+  struct stat st;
+  int r = -1;
+  path = kpath (path, kp);  path2 = kpath (path2, kp2);
+  if (!*path || strlen (path) >= FS_PATH - 1) return -1;
+  fs_enter ();
+  if (fs_resolve (path2, name2, NOFOLLOW) != 0) r = -1;
+  else if (book_u_stat (name2, &st) == 0) set_errno (17);           // EEXIST (the book would write the target into the file that is there)
+  else r = book_u_symlink (path, name2);
+  fs_leave ();
+  return r;
+}
+
+int u_readlink (char *path, char *restrict buf, size_t bufsize) {   // returns the length, as in Unix (the book's function returns 0)
+  char kp[FS_PATH], name[FS_PATH], target[FS_PATH];
+  struct stat st;
+  int n = -1;
+  path = (char *) kpath (path, kp);
+  fs_enter ();
+  if (fs_resolve (path, name, NOFOLLOW) == 0 && book_u_stat (name, &st) == 0 && is_link (&st)) n = link_target (&st, target);
+  fs_leave ();
+  if (n > (int) bufsize) n = bufsize;
+  if (n > 0) memcpy (buf, target, n);
+  return n;
+}
 @
 
 \section{The test program}
