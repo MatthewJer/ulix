@@ -2,6 +2,7 @@
 """Runs shell commands in a login session of Ulix under qemu and prints what they write (a helper for trying things out).
 
 usage: pyrun.py KERNEL DISK.img [-t SECONDS] COMMAND...      (each COMMAND is one line for the shell; the disk is not changed)
+Environment: QEMU_PORT, QEMU_FAST=1 (hvf), KERNEL_ARGS (the kernel command line, e.g. "v3d=fake"), QEMU_MEM (MByte, 256)
 """
 import os, re, socket, subprocess, sys, time
 
@@ -14,7 +15,8 @@ PORT = int(os.environ.get('QEMU_PORT', 45190))
 PROMPT = rb'esser@ulix\[\d+\]:(/[\w/]*)\$ '
 STATUS = re.compile(rb'\x1b7\x1b\[25;1H\x1b\[0;97;4[14]m.{80}\x1b\[0m\x1b8', re.S)
 
-cmd = ['qemu-system-aarch64', '-M', 'virt', '-cpu', 'cortex-a72', '-m', '256', '-display', 'none', '-monitor', 'none', '-kernel', kernel,
+cmd = ['qemu-system-aarch64', '-M', 'virt', *(['-accel', 'hvf', '-cpu', 'host'] if os.environ.get('QEMU_FAST') == '1' else ['-cpu', 'cortex-a72']),
+       '-m', os.environ.get('QEMU_MEM', '256'), '-append', os.environ.get('KERNEL_ARGS', ''), '-display', 'none', '-monitor', 'none', '-kernel', kernel,
        '-snapshot', '-drive', 'file=%s,format=raw,if=none,id=hd0' % disk, '-device', 'virtio-blk-device,drive=hd0',
        '-device', 'virtio-rng-device', '-smp', '2', '-serial', 'tcp:127.0.0.1:%d,server=on,wait=on' % PORT]
 qemu = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

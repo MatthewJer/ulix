@@ -64,6 +64,15 @@ See `LICENCE-CHECK-musl.md`.
 | what we add | `arm64/libc/gui/` (`lv_conf.h`, `lvport.c/h`, `guievent.h`, `icons.h`, `icons.list`), `arm64/libc/lvtest.c`, `arm64/tools/mkicons.py`, `arm64/tools/lvgl_test.py`, rules in `arm64/libc/Makefile`; the chapter "The GUI Toolkit" in `lit/gui.nw`; no patches |
 | what it costs | LVGL compiles to 1.0 MByte of `liblvgl.a` (the 117 icons at four sizes are another 0.5 MByte); `lvtest.elf` is 1.2 MByte with symbols, 0.97 MByte of code and data; build: 13 s on one core, 2.3 s with `make -j8` (15 cores); needs `malloc`, `memcpy`, `snprintf`, `clock_gettime` from musl; Pillow on the host for the icons (without it: six built-in shapes); `make GUI=0` leaves it out (default: on when `third_party/lvgl` is checked out) |
 
+### mesa (OpenGL and Vulkan, issues #92 to #96)
+
+| field | content |
+|---|---|
+| upstream, tag | <https://gitlab.freedesktop.org/mesa/mesa> `mesa-25.0.7` (commit 742a20f), shallow submodule: `git submodule update --init --depth 1 third_party/mesa` (364 MByte) |
+| licence | MIT; some parts Apache-2.0, BSL-1.0, SGI-B-2.0; see `LICENCE-CHECK-mesa.md` (one interface header is GPL-2.0 with the Linux-syscall-note) |
+| what we add | `arm64/lit/mesa.nw` (a small libdrm, the choice of the driver, the connection of Vulkan to our windows, the example `cube`, tests), `arm64/lit/v3d.nw` (the kernel driver), `arm64/libc/mesa/` (`mesa.mk`, `setup.sh`), `arm64/tools/fetch-mesa-tools.sh`; no patches |
+| what it costs | Meson, Ninja and Bison 3 on the host: `arm64/tools/fetch-mesa-tools.sh` fetches them once into `arm64/host-tools` (82 MByte); 105 MByte of objects; programs of 7 to 14 MByte; the root disk has 128 instead of 64 MByte. `make MESA=0` leaves it out (default: on when the submodule and the host programs are there) |
+
 ### nano (the release tarball in `third_party/nano`, not a submodule)
 
 See `LICENCE-CHECK-nano.md`: GNU nano 8.7.1, GPL-3.0-or-later, unmodified; it needs only ncurses. `make NANO=0` leaves it out.

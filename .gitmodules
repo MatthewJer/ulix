@@ -55,3 +55,7 @@
 	path = third_party/bootstrap-icons
 	url = https://github.com/twbs/icons.git
 	shallow = true
+[submodule "third_party/mesa"]
+	path = third_party/mesa
+	url = https://gitlab.freedesktop.org/mesa/mesa.git
+	shallow = true

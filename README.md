@@ -44,14 +44,15 @@ The foreign code (musl, BearSSL, CPython and the libraries behind it) is not cop
     arm64/tools/fetch-llvm.sh                                                       # ... plus the C++ library (sparse checkout, 150 MByte)
     git submodule update --init third_party/bearssl                                 # TLS=1: no --depth, the BearSSL server refuses single commits
     git submodule update --init --depth 1 third_party/lvgl third_party/bootstrap-icons   # the GUI toolkit (GUI=1; without them the default is GUI=0)
+    git submodule update --init --depth 1 third_party/mesa && arm64/tools/fetch-mesa-tools.sh   # OpenGL and Vulkan (MESA=1; without them the default is MESA=0)
 
 The text editor nano (`/bin/nano`, with colours for Python, C and C++) is the one exception: GNU nano 8.7.1 is the unmodified release tarball, unpacked in
 `third_party/nano` and part of the repository (its git tree needs gnulib to make `configure`); nothing to fetch. `make NANO=0` leaves it out
 (`third_party/LICENCE-CHECK-nano.md`).
 
 `make` in `arm64/` first runs `make check-submodules`. A missing submodule stops the build at once with the list of directories and the command that
-fetches them, instead of failing later on a missing header. `make TLS=0`, `make ARCHIVE=0`, `make PYTHON=0` and `make GUI=0` leave out the features that need
-BearSSL, libarchive, CPython and their libraries, or LVGL (the default of `GUI` is 1 when `third_party/lvgl` is checked out and 0 when it is not), and then the check does not ask for these submodules either.
+fetches them, instead of failing later on a missing header. `make TLS=0`, `make ARCHIVE=0`, `make PYTHON=0`, `make GUI=0` and `make MESA=0` leave out the features that need
+BearSSL, libarchive, CPython and their libraries, LVGL, or Mesa (the default of `GUI` is 1 when `third_party/lvgl` is checked out and 0 when it is not), and then the check does not ask for these submodules either.
 
 ## Branches and releases (fork; issue #15)
 This is how the repository is used today, written down so that it stays the same with more people:

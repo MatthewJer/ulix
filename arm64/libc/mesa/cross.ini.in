@@ -1,0 +1,16 @@
+# Meson cross file for Mesa on Ulix: the compilers are the wrappers musl-cc and musl-c++ (@LIBC@ is replaced by the Makefile)
+[binaries]
+c = '@LIBC@/musl-cc'
+cpp = '@LIBC@/musl-c++'
+ar = '@CROSS@ar'
+strip = '@CROSS@strip'
+pkg-config = '@LIBC@/mesa/pkg-config'
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'cortex-a72'
+endian = 'little'
+[built-in options]
+# Ulix speaks the system call interface of Linux, so Mesa may take its Linux branches (futex, clock_gettime, ...); the few headers they want are in libc/mesa
+c_args = ['-D__linux__', '-D_GNU_SOURCE', '-I@LIBC@/mesa', '-ffunction-sections', '-fdata-sections']
+cpp_args = ['-D__linux__', '-I@LIBC@/mesa', '-ffunction-sections', '-fdata-sections']

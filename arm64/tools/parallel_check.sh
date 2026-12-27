@@ -55,6 +55,7 @@ JOBLIST=(
   "desktop|the desktop: startx starts winsrv, desktop and panel; start menu, task buttons, desktop icons, Log out, a crashed panel is restarted (TCP ports 47820, 47821)|desktop|virt||256"
   "winterm|the terminal window winterm: text read off the screen dump, ls, Ctrl+C, history, resize to 100x30, nano, scroll-back, two windows, closing ends the shell (TCP ports 47840, 47841)|winterm|virt||256"
   "files|the file manager /musl/files: operations on the host, then in qemu with a USB mouse, keyboard and stick: listing, folders, new folder, copy, paste, delete, rename, menu, move to a stick, eject, pulled stick (TCP ports 47860, 47861)|files|virt||256"
+  "gl|3D graphics: Mesa with the CPU, the V3D driver and Vulkan with a model of the GPU, windows and the whole screen; needs the programs of MESA=1 (TCP ports 47920 to 47925)|gl|virt||256"
   "guikernel|kernel parts of the window server: shared memory, 64 sockets, owner of keyboard and screen, keymap (virt and raspi4b)|guikernel|virt||128"
   "dtram|memory banks of the device trees of 1 to 8 GByte Pis (on the host)|dtram|host||128"
   "daemon|services: service and daemon, /etc/rc.d, pid file, a daemon on its own terminal, started at boot by rc.conf|daemon|virt||128"
@@ -109,7 +110,7 @@ if [ "$1" = "--job" ]; then
       QEMU_BOARD=rpi4 HAVE_DISK2=1 HAVE_DISK3=1 QEMU_PORT=$port python3 tools/$script.py $img sd.img > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
       [ $rc -eq 0 ] && grep -q "all passed" <<< "$sum" && st=ok || st=FAILED ;;
-    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|gui|winterm|guikernel|desktop|files)
+    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|gui|winterm|guikernel|desktop|files|gl)
       case $kind in
         usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbaudio) python3 tools/usbaudio_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
@@ -123,6 +124,8 @@ if [ "$1" = "--job" ]; then
         gui) python3 tools/gui_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         desktop) python3 tools/desktop_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         winterm) python3 tools/winterm_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        gl) if test -f libc/build/cube.elf; then python3 tools/gl_test.py ulix-shell.bin $DISK > "$log" 2>&1
+            else echo "skipped: built with MESA=0" > "$log"; fi ;;
         files) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/files_test tools/files_test.c && gen/files_test && python3 tools/files_test.py ulix-shell.bin $DISK; } > "$log" 2>&1 ;;
         guikernel) { mkdir -p gen && cc -Wall -Werror -o gen/keymap_test tools/keymap_test.c && gen/keymap_test && python3 tools/gui_kernel_test.py ulix-shell.bin $DISK kernel8-shell.img sd.img; } > "$log" 2>&1 ;;
         dtram) sh tools/dt_host_test.sh > "$log" 2>&1 ;;

@@ -6,6 +6,7 @@ PHDRS {
   rodata PT_LOAD FLAGS(4);   /* R   */
   data   PT_LOAD FLAGS(6);   /* R+W */
   ehhdr  PT_GNU_EH_FRAME;    /* where the unwinder finds the call-frame tables (.eh_frame_hdr): C++ exceptions need it */
+  note   PT_NOTE;            /* the build ID (only with --build-id): a hash of the program; Mesa names its caches after it */
   tls    PT_TLS;            /* the thread-local variables (__thread, _Thread_local): musl's start-up code copies .tdata for each thread */
 }
 SECTIONS
@@ -16,6 +17,7 @@ SECTIONS
   .rodata : { *(.rodata*) *(.gcc_except_table*) } :rodata
   .eh_frame_hdr : { *(.eh_frame_hdr) } :rodata :ehhdr
   .eh_frame : { KEEP(*(.eh_frame)) } :rodata
+  .note.gnu.build-id : { *(.note.gnu.build-id) } :rodata :note
   . = ALIGN(4096);
   .data   : {
     *(.data*) *(.got*)
@@ -27,5 +29,5 @@ SECTIONS
   .tdata  : { *(.tdata .tdata.* .gnu.linkonce.td.*) } :data :tls
   .tbss   : { *(.tbss .tbss.* .gnu.linkonce.tb.*) *(.tcommon) } :data :tls
   .bss    : { *(.bss*) *(COMMON) } :data
-  /DISCARD/ : { *(.comment) *(.note*) *(.ARM.attributes) }
+  /DISCARD/ : { *(.comment) *(.note.GNU-stack) *(.note.gnu.property) *(.note.ABI-tag) *(.ARM.attributes) }
 }

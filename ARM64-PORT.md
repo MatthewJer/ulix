@@ -1968,3 +1968,57 @@ The crash (focus change inside the event) was already gone, but a click left the
 `stress all` (45 to 150 s, nine runs without a failure: 4 CPUs/64 MByte, 2 CPUs/48 MByte, swap on the root disk only, once with the emulated Cortex-A72; the old kernel failed within 45 s). Kernel tests with 1, 2 and 4 CPUs, with 64 MByte, and of the Pi image on qemu's `raspi4b` (774 s; that image was built before the last changes for a machine without a network card and for `ls`/`rm`). `libc-test` (18 new checks for links in `filetest`), `socket-test` (9 new checks for the loopback in `sockext`, also run on a machine without a card: `net_dev_mac` read through a null pointer there), `files-test` (three new checks for the path bar), and the tests of shell, daemons, telnet, ssh, listen, net, dhcp-retry, python, httpd and desktop. The x86 kernel of the book was built in a copy and boots to its shells. A complete `make pcheck` was not run.
 
 Not tested: anything on the real board. That is #155, the last open issue of M4 (mouse, hot plug, PWM/USB/HDMI sound, mixer, 4 and 8 GByte models).
+
+## 95. 3D graphics: Mesa, a V3D driver, OpenGL and Vulkan (branch `m7-3d`; chapters `lit/v3d.nw`, `lit/mesa.nw`; issues #92 to #96, epic #11; milestone M7)
+
+### 95.1 The decisions of the two spikes (#92, #94)
+
+- **Mesa 25.0.7**, unmodified submodule, built with its own Meson build into static libraries. 25.0 is the last line with *OSMesa*, which draws OpenGL into memory: the buffer of a window is memory, so OpenGL needs neither EGL nor GLX.
+- **softpipe** and not llvmpipe for drawing with the CPU: it needs no LLVM.
+- **The kernel interface is the one of Linux for this one chip** (`/dev/dri/renderD128`, the ioctls of `v3d_drm.h`, which is MIT). So Mesa's drivers `v3d` (OpenGL) and `v3dv` (Vulkan) stay unmodified.
+- **A submission returns when the job is done.** The kernel has no job queues and no fences; the fences of Mesa are flags in user space (`libc/mesa/drm.c`, our small libdrm). Lost: a program cannot prepare the next picture while the GPU draws this one. The thread sleeps meanwhile, the CPU is free.
+- One address space of the GPU for all programs, as Linux does it. A job can therefore reach the objects of another program if it guesses their addresses.
+
+### 95.2 The kernel driver (#95)
+
+`v3d.c` (memory, page table, jobs, interrupts, reset), `v3dsys.c` (sleeping), `v3dmodel.c` (a model of the hardware for the tests). The GPU is switched on by the first program that opens the device, never at boot: a mistake there cannot stop the machine from starting. A job with a wrong address or without an end (2 s) gives `EIO` to its program, and the GPU is reset.
+
+`v3d=fake` on the kernel command line uses the model instead of hardware (it knows memory, control lists and tiles; no shaders), `v3d=trace` also prints every packet.
+
+New system call for all programs: `sysinfo` (179); Mesa sizes its memory by it.
+
+### 95.3 OpenGL and Vulkan for programs (#93, #96)
+
+- OpenGL: `OSMesaMakeCurrent` with the buffer of a window or of `/dev/fb0`. `ULIX_GL=soft` or `v3d` chooses the driver; default: the GPU if there is one.
+- Vulkan: `vkGetInstanceProcAddr`, then a surface: `vkCreateWindowSurfaceULIX` (a window) or `VK_KHR_display` (the whole screen, standard). Swapchain with FIFO (60 pictures a second) and IMMEDIATE.
+- Both fit into one program, so a program can offer them as backends to choose from. `/musl/cube [gl | vk] [screen]` is the example.
+- Each finished picture is copied by the CPU into the window. That is the first place to look when it is too slow.
+
+### 95.4 Build
+
+`arm64/tools/fetch-mesa-tools.sh` once (Meson, Ninja, Mako, Bison 3 into `arm64/host-tools`), then `make` as always. `MESA=1` is the default when these and the submodule are there; without them everything is built as before. With Mesa the root disk has 128 MByte (`ROOT_ZONES`).
+
+`libc/musl.ld` keeps the build ID now (a program header `PT_NOTE`, only with `--build-id`): Mesa's Vulkan driver does not start without it.
+
+### 95.5 Tests
+
+`make gl-test` (`tools/gl_test.py`, job `gl` of `parallel_check.sh`; about 35 s with the emulated Cortex-A72) starts three machines:
+
+- *soft*: `/musl/gltest`, 9 checks of real pixels with softpipe (triangle, depth, blending, texture, GLSL), and the cube on the whole screen, looked at in a screen dump;
+- *model* (`v3d=fake`): `/musl/v3dtest`, 18 checks of the driver without Mesa (memory, refused addresses, a job without end, programs killed during a job); Mesa's OpenGL and Vulkan drivers clear, store and copy pictures; a Vulkan swapchain on the whole screen; `cube` with both drivers (shaders are compiled, jobs run, **no triangle appears**: the model has no shader processors);
+- *window*: a Vulkan swapchain in a window of the window server, `cube` with OpenGL in a window, and Vulkan does not get the whole screen while the window server has it.
+
+Also run after the changes, with the 128 MByte disk: the complete build with Python, `tar` and `sd.img`; kernel tests with 1 and 4 CPUs; the tests of libc, shell, socket, daemon, nano, ssh, python, archive, pty, input, lvgl, ramfb, gui, winterm, desktop and files (these with hvf); on qemu's `raspi4b` the shell session, `fbmap`, and `gltest` (softpipe, 9 checks, 5.8 s). Two tests knew only the 64 MByte disk and accept both sizes now. `make pcheck` was not run.
+
+### 95.6 Open: only the board can show it
+
+qemu has no V3D, and its device tree of the Pi has no node for one. So on a Raspberry Pi 4 nobody has seen yet:
+
+1. switching the GPU on (mailbox, reset line, bus bridges). The first program that opens the device does it, and that is also what every OpenGL program does by default. If this goes wrong, the machine may stop; `ULIX_GL=soft` avoids it;
+2. the interrupt, the clock and the flushing of the caches;
+3. a triangle drawn by the GPU, with OpenGL or with Vulkan;
+4. the speed, and whether the memory is enough on 1 GByte.
+
+Order on the board: `/musl/v3dtest`, `/musl/gltest clear`, `/musl/gltest`, `/musl/vktest`, `/musl/vktest screen`, `/musl/cube gl`, `/musl/cube vk` (the last two in windows, after `startx`).
+
+For the PSP emulator later: the Vulkan backend is prepared (standard functions, `VK_KHR_display`, swapchain). Not there: a port of SDL or of PPSSPP itself, MSAA was not tried, and compute shaders and the texture unit were never run by the model.

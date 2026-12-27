@@ -1,0 +1,15 @@
+#!/bin/sh
+# musl-c++: the C++ compiler for foreign programs (Mesa), the sister of musl-cc: aarch64-elf-g++ with the headers of libc++ (libcxx.mk) and musl.
+# It only compiles; the programs are linked by the rules of libc/Makefile, which name the C++ libraries themselves.
+HERE=$(cd "$(dirname "$0")" && pwd)
+SYSROOT=$HERE/build/sysroot
+LLVM=$HERE/../../third_party/llvm-project
+CXX=${CROSS:-aarch64-elf-}g++
+for a in "$@"; do shift; case "$a" in -pthread) ;; *) set -- "$@" "$a" ;; esac; done
+INC="-nostdinc -nostdinc++ -isystem $HERE/build/libcxx/include -isystem $LLVM/libcxx/include -isystem $SYSROOT/include -isystem $($CXX -print-file-name=include)"
+for a in "$@"; do
+  case "$a" in -c|-E|-S) exec $CXX -D_GNU_SOURCE -fno-pic -mno-outline-atomics $INC "$@" ;; esac
+done
+# linking (only the checks of Meson and CMake do it)
+exec $CXX -fno-pic -mno-outline-atomics $INC -static -nostdlib -nostartfiles -z max-page-size=4096 -z noexecstack -L"$SYSROOT/lib" \
+  "$SYSROOT/lib/crt1.o" "$SYSROOT/lib/crti.o" "$@" "$SYSROOT/lib/libc++.a" "$SYSROOT/lib/libunwind.a" "$SYSROOT/lib/libc.a" -lgcc "$SYSROOT/lib/crtn.o"

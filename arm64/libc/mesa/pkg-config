@@ -1,0 +1,13 @@
+#!/bin/sh
+# A pkg-config for the Meson build of Mesa: it knows the two libraries of our sysroot that Mesa asks for, so that the host needs no pkg-config and
+# nothing of the host can slip into a program for Ulix. libdrm is our own small one (libc/mesa/drm.c, chapter "3D Graphics" of lit/mesa.nw).
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+case "$*" in *--version*) case "$*" in *--atleast*) ;; *) echo 0.29.2; exit 0 ;; esac ;; esac
+for a in "$@"; do case "$a" in libdrm|zlib) lib=$a ;; -*) ;; *) test -n "$lib" || exit 1 ;; esac; done
+test -n "$lib" || exit 1
+case "$lib" in libdrm) version=2.4.124 cflags=-I$HERE/mesa libs=-L$HERE/build/sysroot/lib\ -ldrm ;;
+               zlib)   version=1.3.1   cflags= libs=-L$HERE/build/sysroot/lib\ -lz ;; esac
+for a in "$@"; do
+  case "$a" in --modversion) echo $version ;; --cflags*) echo $cflags ;; --libs*) echo $libs ;; --variable*) echo ;; esac
+done
+exit 0

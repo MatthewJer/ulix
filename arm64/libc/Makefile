@@ -43,6 +43,17 @@ PYTHON ?= 0
 ifeq ($(PYTHON),1)
 PROGS += python
 endif
+# Mesa (third_party/mesa, chapter "3D Graphics: Mesa" of lit/mesa.nw): OpenGL and Vulkan. The default is MESA=1 when the submodule is checked out and the programs
+# that build it are there (tools/fetch-mesa-tools.sh), else MESA=0. The rules are in mesa/mesa.mk.
+MESA ?= $(if $(and $(wildcard ../../third_party/mesa/meson.build),$(wildcard ../host-tools/venv/bin/meson),$(wildcard ../host-tools/bison/bin/bison)),1,0)
+GLPROGS = gltest
+VKPROGS = vktest
+BOTHPROGS = cube
+ifeq ($(MESA),1)
+PROGS += $(GLPROGS) $(VKPROGS) $(BOTHPROGS) v3dtest
+endif
+empty =
+space = $(empty) $(empty)
 THIRD = $(abspath ../../third_party)
 CPYTHON = $(THIRD)/cpython
 BUILD_PYTHON ?= $(shell command -v python3.12)
@@ -260,6 +271,10 @@ $(B)/python.elf: $(B)/python/Makefile $(B)/dl/dlshim.o $(B)/dl/semshim.o FORCE .
 	$(PYLINK) >> $(B)/python/make.log 2>&1
 	$(CROSS)strip -o $@ $(B)/python/python.exe
 	python3 ../tools/mark_musl.py $@
+
+ifeq ($(MESA),1)
+include mesa/mesa.mk
+endif
 
 # --- LVGL (unmodified submodule, built out of tree, file by file; chapter "The GUI Toolkit") ---
 # Only the directories of the core, the software renderer, the widgets of lv_conf.h and tiny_ttf are compiled: not src/libs (decoders with other licences), not src/drivers,

@@ -1,0 +1,1384 @@
+\chapter{3D Graphics: Mesa}
+\label{ch:mesa}
+
+OpenGL and Vulkan are descriptions of functions, some thousand pages each. \emph{Mesa} is the free implementation of both, and it is as big as an operating system. We do not write one: Mesa
+is an unmodified submodule ([[third_party/mesa]], release 25.0.7), and this chapter is what has to stand around it so that it works on Ulix. The kernel's part is chapter~\ref{ch:v3d}.
+
+\section{Which parts of Mesa, and why}
+\label{sec:mesa:route}
+
+Mesa is a box of parts. These are the ones we use:
+
+\begin{tabular}{lll}
+ & draws with & what a program calls \\
+\emph{softpipe} & the CPU & OpenGL 3.3 \\
+\emph{v3d} & the GPU of the Pi 4 & OpenGL (compatibility profile 2.1) \\
+\emph{v3dv} & the GPU of the Pi 4 & Vulkan 1.3
+\end{tabular}
+
+\paragraph{The CPU driver.} Mesa has two: \emph{llvmpipe} is fast because it compiles shaders to machine code, but for that it needs LLVM, another 100 MByte of library. \emph{softpipe} interprets the
+shaders. It is slow and small, and everything that a driver can get wrong can be compared with it. It works on every machine, also in qemu.
+
+\paragraph{How a program gets a picture.} On Linux a program asks EGL or GLX for a ``context'' in a window of X11 or Wayland. Ulix has neither, and does not need them for OpenGL: Mesa contains \emph{OSMesa}, the off-screen
+interface: \texttt{OSMesaMakeCurrent (context, memory, \ldots)} says ``draw into this memory''. The buffer of a window of our window server \emph{is} memory (chapter~\ref{ch:winsrv}), so the window is
+already done. (Release 25.0 is the last line of Mesa with OSMesa. That is why we stay on it.) For Vulkan there is an official way to connect a window system, and we write that connection (section~\ref{sec:mesa:wsi}).
+
+\paragraph{The build.} Mesa is built with Meson and Ninja and generates a good part of its sources with Python programs. [[tools/fetch-mesa-tools.sh]] fetches these programs once into
+[[host-tools/]]; nothing is installed in the system. The rules are in [[libc/mesa/mesa.mk]]. Without the submodule or the programs, \texttt{make} leaves out the 3D programs ([[MESA=0]]), and
+everything else is built as before. All libraries are static, as everywhere on Ulix, so each 3D program is 7 to 14 MByte big.
+
+\section{Our libdrm}
+\label{sec:mesa:drm}
+
+Mesa's V3D drivers talk to the kernel through a small library, \emph{libdrm}. We write the few functions that they call. The names and structures are those of the real one, so that Mesa can stay unmodified.
+
+The interesting part is what a \emph{fence} is. A program that gives work to a GPU wants to know when it is done: it passes a fence, and the fence is ``signalled'' at the end. On Linux fences are objects
+of the kernel, because jobs of several processes wait for each other. On Ulix the call that submits a job returns when the job is done (section~\ref{sec:v3d:split}). So a fence is one bit in a table of the process,
+and [[drmIoctl]] sets it after the call. The waiting is still needed: another thread may wait for a fence whose job has not been submitted yet.
+
+<<libc/mesa/drm.c>>=
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+#include "xf86drm.h"
+#include "xf86drmMode.h"
+#include "drm-uapi/v3d_drm.h"
+
+#define RENDER_NODE "/dev/dri/renderD128"
+
+/* --- fences: a table of flags. The kernel runs a job to its end before the ioctl returns, so a fence is signalled as soon as the submission has returned --- */
+#define MAX_SYNC 1024
+static struct { char used, signalled; } sync_table[MAX_SYNC];          /* handle n is entry n; 0 is "no fence" */
+static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  sync_changed = PTHREAD_COND_INITIALIZER;
+
+static int fail (int err) { errno = err;  return -1; }
+static int valid (uint32_t h) { return h > 0 && h < MAX_SYNC && sync_table[h].used; }
+
+static int set_all (const uint32_t *handles, uint32_t count, int value) {
+  int ok = 1;
+  pthread_mutex_lock (&sync_lock);
+  for (uint32_t i = 0; i < count; i++)
+    if (valid (handles[i])) sync_table[handles[i]].signalled = value;  else ok = 0;
+  pthread_cond_broadcast (&sync_changed);
+  pthread_mutex_unlock (&sync_lock);
+  return ok ? 0 : fail (ENOENT);
+}
+
+int drmSyncobjCreate (int fd, uint32_t flags, uint32_t *handle) {
+  (void) fd;
+  pthread_mutex_lock (&sync_lock);
+  uint32_t h = 1;
+  while (h < MAX_SYNC && sync_table[h].used) h++;
+  if (h < MAX_SYNC) { sync_table[h].used = 1;  sync_table[h].signalled = (flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0; }
+  pthread_mutex_unlock (&sync_lock);
+  if (h == MAX_SYNC) return fail (ENOMEM);
+  *handle = h;
+  return 0;
+}
+int drmSyncobjDestroy (int fd, uint32_t handle) {
+  (void) fd;
+  pthread_mutex_lock (&sync_lock);
+  int ok = valid (handle);
+  if (ok) sync_table[handle].used = 0;
+  pthread_mutex_unlock (&sync_lock);
+  return ok ? 0 : fail (ENOENT);
+}
+int drmSyncobjReset (int fd, const uint32_t *handles, uint32_t count)  { (void) fd;  return set_all (handles, count, 0); }
+int drmSyncobjSignal (int fd, const uint32_t *handles, uint32_t count) { (void) fd;  return set_all (handles, count, 1); }
+
+/* the deadline is a time of CLOCK_MONOTONIC; the condition variable is woken every 10 ms at the latest, so that it is not missed */
+int drmSyncobjWait (int fd, uint32_t *handles, unsigned count, int64_t deadline_ns, unsigned flags, uint32_t *first_signaled) {
+  (void) fd;
+  int result = 0;
+  pthread_mutex_lock (&sync_lock);
+  for (;;) {
+    unsigned done = 0;
+    for (unsigned i = 0; i < count; i++) {
+      if (!valid (handles[i])) { result = ENOENT;  goto out; }
+      if (sync_table[handles[i]].signalled && done++ == 0 && first_signaled) *first_signaled = i;
+    }
+    if (done == count || (done > 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL))) break;
+    if (!(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT)) { result = EINVAL;  break; }     /* nothing submitted that could ever signal it */
+    struct timespec now;
+    clock_gettime (CLOCK_MONOTONIC, &now);
+    if (now.tv_sec * 1000000000LL + now.tv_nsec >= deadline_ns) { result = ETIME;  break; }
+    clock_gettime (CLOCK_REALTIME, &now);
+    now.tv_nsec += 10000000;
+    if (now.tv_nsec >= 1000000000) { now.tv_nsec -= 1000000000;  now.tv_sec++; }
+    pthread_cond_timedwait (&sync_changed, &sync_lock, &now);
+  }
+out:
+  pthread_mutex_unlock (&sync_lock);
+  return result ? fail (result) : 0;
+}
+
+/* A "sync file" is a descriptor that stands for a fence. Only a signalled fence can be exported, so the descriptor has nothing to tell: /dev/null will do. */
+int drmSyncobjExportSyncFile (int fd, uint32_t handle, int *sync_file_fd) {
+  (void) fd;
+  pthread_mutex_lock (&sync_lock);
+  int ready = valid (handle) && sync_table[handle].signalled;
+  pthread_mutex_unlock (&sync_lock);
+  if (!ready) return fail (EINVAL);
+  *sync_file_fd = open ("/dev/null", O_RDWR | O_CLOEXEC);
+  return *sync_file_fd < 0 ? -1 : 0;
+}
+int drmSyncobjImportSyncFile (int fd, uint32_t handle, int sync_file_fd) { (void) sync_file_fd;  return drmSyncobjSignal (fd, &handle, 1); }
+
+/* not there: timelines (drmGetCap says so; Mesa builds them from simple fences) and everything that hands an object to another process */
+int drmSyncobjHandleToFD (int fd, uint32_t handle, int *obj_fd)    { (void) fd; (void) handle; (void) obj_fd;  return fail (ENOSYS); }
+int drmSyncobjFDToHandle (int fd, int obj_fd, uint32_t *handle)    { (void) fd; (void) obj_fd; (void) handle;  return fail (ENOSYS); }
+int drmSyncobjTimelineSignal (int fd, const uint32_t *h, uint64_t *p, uint32_t n) { (void) fd; (void) h; (void) p; (void) n;  return fail (ENOSYS); }
+int drmSyncobjTimelineWait (int fd, uint32_t *h, uint64_t *p, unsigned n, int64_t t, unsigned f, uint32_t *first) { (void) p;  return drmSyncobjWait (fd, h, n, t, f, first); }
+int drmSyncobjQuery (int fd, uint32_t *h, uint64_t *p, uint32_t n) { (void) fd; (void) h; (void) p; (void) n;  return fail (ENOSYS); }
+int drmSyncobjQuery2 (int fd, uint32_t *h, uint64_t *p, uint32_t n, uint32_t f) { (void) f;  return drmSyncobjQuery (fd, h, p, n); }
+int drmSyncobjTransfer (int fd, uint32_t d, uint64_t dp, uint32_t s, uint64_t sp, uint32_t f) { (void) fd; (void) d; (void) dp; (void) s; (void) sp; (void) f;  return fail (ENOSYS); }
+int drmPrimeHandleToFD (int fd, uint32_t handle, uint32_t flags, int *prime_fd) { (void) fd; (void) handle; (void) flags; (void) prime_fd;  return fail (ENOSYS); }
+int drmPrimeFDToHandle (int fd, int prime_fd, uint32_t *handle)    { (void) fd; (void) prime_fd; (void) handle;  return fail (ENOSYS); }
+
+/* --- the ioctl: the kernel does the job, then the fences of the submission are set --- */
+
+/* the list of extensions of a submission: waits for the fences of the first kind, or signals those of the second */
+static int multi_sync (uint64_t extensions, int fd, int signal) {
+  for (struct drm_v3d_extension *e = (void *) (uintptr_t) extensions; e; e = (void *) (uintptr_t) e->next) {
+    if (e->id != DRM_V3D_EXT_ID_MULTI_SYNC) return fail (EINVAL);
+    struct drm_v3d_multi_sync *ms = (struct drm_v3d_multi_sync *) e;
+    struct drm_v3d_sem *sems = (void *) (uintptr_t) (signal ? ms->out_syncs : ms->in_syncs);
+    for (uint32_t i = 0; i < (signal ? ms->out_sync_count : ms->in_sync_count); i++)
+      if (signal ? drmSyncobjSignal (fd, &sems[i].handle, 1)
+                 : drmSyncobjWait (fd, &sems[i].handle, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, 0)) return -1;
+  }
+  return 0;
+}
+
+int drmIoctl (int fd, unsigned long request, void *arg) {
+  uint64_t extensions = 0;
+  uint32_t out_sync = 0, flags = 0;
+  request = (uint32_t) request;
+  if (request == DRM_IOCTL_V3D_SUBMIT_CL)       { struct drm_v3d_submit_cl *s = arg;   extensions = s->extensions;  out_sync = s->out_sync;  flags = s->flags; }
+  else if (request == DRM_IOCTL_V3D_SUBMIT_TFU) { struct drm_v3d_submit_tfu *s = arg;  extensions = s->extensions;  out_sync = s->out_sync;  flags = s->flags; }
+  else if (request == DRM_IOCTL_V3D_SUBMIT_CSD) { struct drm_v3d_submit_csd *s = arg;  extensions = s->extensions;  out_sync = s->out_sync;  flags = s->flags; }
+  if (!(flags & DRM_V3D_SUBMIT_EXTENSION)) extensions = 0;
+  if (multi_sync (extensions, fd, 0)) return -1;
+  int r;
+  do r = ioctl (fd, request, arg); while (r < 0 && (errno == EINTR || errno == EAGAIN));
+  if (r < 0) return r;
+  if (out_sync && drmSyncobjSignal (fd, &out_sync, 1)) return -1;
+  return multi_sync (extensions, fd, 1);
+}
+
+int drmCloseBufferHandle (int fd, uint32_t handle) { struct drm_gem_close c = { .handle = handle };  return drmIoctl (fd, DRM_IOCTL_GEM_CLOSE, &c); }
+
+int drmGetCap (int fd, uint64_t capability, uint64_t *value) {
+  (void) fd;
+  *value = capability == DRM_CAP_SYNCOBJ;            /* no timelines, no PRIME, no dumb buffers */
+  return 0;
+}
+
+/* --- which devices are there: one, if the kernel has found the GPU --- */
+drmVersionPtr drmGetVersion (int fd) {
+  struct drm_v3d_get_param p = { .param = DRM_V3D_PARAM_V3D_CORE0_IDENT0 };
+  if (ioctl (fd, (uint32_t) DRM_IOCTL_V3D_GET_PARAM, &p) < 0) return 0;
+  drmVersionPtr v = calloc (1, sizeof *v);
+  if (!v) return 0;
+  v->version_major = 1;  v->name = strdup ("v3d");  v->name_len = 3;  v->date = strdup ("");  v->desc = strdup ("Broadcom V3D graphics (Ulix)");
+  return v;
+}
+void drmFreeVersion (drmVersionPtr v) { if (v) { free (v->name);  free (v->date);  free (v->desc);  free (v); } }
+
+struct one_device { drmDevice dev;  char *nodes[DRM_NODE_MAX];  drmPlatformBusInfo bus;  drmPlatformDeviceInfo info;  char *compatible[2]; };
+int drmGetDevice2 (int fd, uint32_t flags, drmDevicePtr *device) {
+  (void) fd; (void) flags;
+  struct one_device *d = calloc (1, sizeof *d);
+  if (!d) return -ENOMEM;
+  d->nodes[DRM_NODE_PRIMARY] = "/dev/dri/card0";  d->nodes[DRM_NODE_CONTROL] = "";  d->nodes[DRM_NODE_RENDER] = RENDER_NODE;
+  strcpy (d->bus.fullname, "/v3dbus/v3d@7ec04000");
+  d->compatible[0] = "brcm,2711-v3d";
+  d->info.compatible = d->compatible;
+  d->dev = (drmDevice) { .nodes = d->nodes, .available_nodes = 1 << DRM_NODE_RENDER, .bustype = DRM_BUS_PLATFORM, .businfo.platform = &d->bus, .deviceinfo.platform = &d->info };
+  *device = &d->dev;
+  return 0;
+}
+int drmGetDevices2 (uint32_t flags, drmDevicePtr devices[], int max_devices) {
+  int fd = open (RENDER_NODE, O_RDWR | O_CLOEXEC);            /* (the node is no entry of a directory) */
+  if (fd < 0) return 0;
+  close (fd);
+  if (!devices || max_devices < 1) return 1;
+  return drmGetDevice2 (-1, flags, &devices[0]) ? 0 : 1;
+}
+void drmFreeDevice (drmDevicePtr *device) { if (device && *device) { free (*device);  *device = 0; } }      /* (dev is the first member of one_device) */
+void drmFreeDevices (drmDevicePtr devices[], int count) { for (int i = 0; i < count; i++) drmFreeDevice (&devices[i]); }
+int drmDevicesEqual (drmDevicePtr a, drmDevicePtr b) { (void) a; (void) b;  return 1; }                 /* there is only one */
+char *drmGetDeviceNameFromFd2 (int fd) { (void) fd;  return strdup (RENDER_NODE); }
+char *drmGetRenderDeviceNameFromFd (int fd) { (void) fd;  return strdup (RENDER_NODE); }
+int drmGetNodeTypeFromFd (int fd) { (void) fd;  return DRM_NODE_RENDER; }
+
+/* --- the display: none --- */
+int drmIsKMS (int fd) { (void) fd;  return 0; }
+int drmIsMaster (int fd) { (void) fd;  return 0; }
+drmModeResPtr drmModeGetResources (int fd) { (void) fd;  errno = ENODEV;  return 0; }
+void drmModeFreeResources (drmModeResPtr p) { (void) p; }
+drmModeConnectorPtr drmModeGetConnector (int fd, uint32_t id) { (void) fd; (void) id;  errno = ENODEV;  return 0; }
+void drmModeFreeConnector (drmModeConnectorPtr p) { (void) p; }
+
+/* --- not DRM: Mesa asks which file its code was loaded from, and finds the build ID there, the name of its cache of compiled shaders. In a program without shared
+   libraries musl answers "I do not know", and the V3D driver takes that badly. There is one file: the program itself. --- */
+extern const char __ehdr_start[];                    /* (from the linker: the first byte of the program) */
+int dladdr (const void *addr, Dl_info *info) { (void) addr;  *info = (Dl_info) { .dli_fname = "", .dli_fbase = (void *) __ehdr_start };  return 1; }
+@
+
+
+\subsection{The headers}
+The interface, as far as it is needed. The descriptions of the calls themselves ([[drm-uapi/v3d_drm.h]]) come from Mesa; only the types they use are ours.
+
+<<libc/mesa/xf86drm.h>>=
+/* A small libdrm for Ulix: what Mesa's V3D drivers call (chapter "3D Graphics: Mesa" of lit/mesa.nw). The names, the structures and the constants are the
+   interface of the real libdrm, so that Mesa stays unmodified; the implementation (drm.c) is ours. */
+#ifndef XF86DRM_H
+#define XF86DRM_H
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include "drm-uapi/drm.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DRM_NODE_PRIMARY 0          /* sets the display mode (Ulix has none: the firmware does it) */
+#define DRM_NODE_CONTROL 1
+#define DRM_NODE_RENDER  2          /* renders only: /dev/dri/renderD128 */
+#define DRM_NODE_MAX     3
+#define DRM_BUS_PCI      0
+#define DRM_BUS_USB      1
+#define DRM_BUS_PLATFORM 2          /* part of the chip, known from the device tree */
+#define DRM_BUS_HOST1X   3
+#define DRM_PLATFORM_DEVICE_NAME_LEN 512
+#define DRM_IOCTL_BASE_CHAR 'd'
+
+typedef struct { int version_major, version_minor, version_patchlevel;  int name_len;  char *name;  int date_len;  char *date;  int desc_len;  char *desc; } drmVersion, *drmVersionPtr;
+typedef struct { uint16_t domain;  uint8_t bus, dev, func; } drmPciBusInfo, *drmPciBusInfoPtr;
+typedef struct { uint16_t vendor_id, device_id, subvendor_id, subdevice_id;  uint8_t revision_id; } drmPciDeviceInfo, *drmPciDeviceInfoPtr;
+typedef struct { char fullname[DRM_PLATFORM_DEVICE_NAME_LEN]; } drmPlatformBusInfo, *drmPlatformBusInfoPtr;
+typedef struct { char **compatible; } drmPlatformDeviceInfo, *drmPlatformDeviceInfoPtr;
+typedef struct _drmDevice {
+  char **nodes;                     /* DRM_NODE_MAX paths */
+  int available_nodes;              /* bit n: nodes[n] is there */
+  int bustype;
+  union { drmPciBusInfoPtr pci;  drmPlatformBusInfoPtr platform; } businfo;
+  union { drmPciDeviceInfoPtr pci;  drmPlatformDeviceInfoPtr platform; } deviceinfo;
+} drmDevice, *drmDevicePtr;
+
+extern int drmIoctl (int fd, unsigned long request, void *arg);
+extern int drmGetCap (int fd, uint64_t capability, uint64_t *value);
+extern drmVersionPtr drmGetVersion (int fd);
+extern void drmFreeVersion (drmVersionPtr v);
+extern int drmGetDevices2 (uint32_t flags, drmDevicePtr devices[], int max_devices);
+extern int drmGetDevice2 (int fd, uint32_t flags, drmDevicePtr *device);
+extern void drmFreeDevice (drmDevicePtr *device);
+extern void drmFreeDevices (drmDevicePtr devices[], int count);
+extern int drmDevicesEqual (drmDevicePtr a, drmDevicePtr b);
+extern char *drmGetDeviceNameFromFd2 (int fd);
+extern char *drmGetRenderDeviceNameFromFd (int fd);
+extern int drmGetNodeTypeFromFd (int fd);
+extern int drmIsKMS (int fd);
+extern int drmIsMaster (int fd);
+extern int drmPrimeHandleToFD (int fd, uint32_t handle, uint32_t flags, int *prime_fd);
+extern int drmPrimeFDToHandle (int fd, int prime_fd, uint32_t *handle);
+extern int drmCloseBufferHandle (int fd, uint32_t handle);
+
+extern int drmSyncobjCreate (int fd, uint32_t flags, uint32_t *handle);
+extern int drmSyncobjDestroy (int fd, uint32_t handle);
+extern int drmSyncobjReset (int fd, const uint32_t *handles, uint32_t count);
+extern int drmSyncobjSignal (int fd, const uint32_t *handles, uint32_t count);
+extern int drmSyncobjWait (int fd, uint32_t *handles, unsigned count, int64_t deadline_ns, unsigned flags, uint32_t *first_signaled);
+extern int drmSyncobjExportSyncFile (int fd, uint32_t handle, int *sync_file_fd);
+extern int drmSyncobjImportSyncFile (int fd, uint32_t handle, int sync_file_fd);
+extern int drmSyncobjHandleToFD (int fd, uint32_t handle, int *obj_fd);
+extern int drmSyncobjFDToHandle (int fd, int obj_fd, uint32_t *handle);
+extern int drmSyncobjTimelineSignal (int fd, const uint32_t *handles, uint64_t *points, uint32_t count);
+extern int drmSyncobjTimelineWait (int fd, uint32_t *handles, uint64_t *points, unsigned count, int64_t deadline_ns, unsigned flags, uint32_t *first_signaled);
+extern int drmSyncobjQuery (int fd, uint32_t *handles, uint64_t *points, uint32_t count);
+extern int drmSyncobjQuery2 (int fd, uint32_t *handles, uint64_t *points, uint32_t count, uint32_t flags);
+extern int drmSyncobjTransfer (int fd, uint32_t dst, uint64_t dst_point, uint32_t src, uint64_t src_point, uint32_t flags);
+#ifdef __cplusplus
+}
+#endif
+#endif
+@
+
+<<libc/mesa/xf86drmMode.h>>=
+/* The part of libdrm that sets display modes. Ulix has no such thing (the firmware sets the mode, /dev/fb0 is the screen): the types are there for the compiler,
+   the functions in drm.c say "no display". */
+#ifndef XF86DRMMODE_H
+#define XF86DRMMODE_H
+#include "xf86drm.h"
+#include "drm-uapi/drm_mode.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef enum { DRM_MODE_CONNECTED = 1, DRM_MODE_DISCONNECTED = 2, DRM_MODE_UNKNOWNCONNECTION = 3 } drmModeConnection;
+typedef struct { int count_fbs;  uint32_t *fbs;  int count_crtcs;  uint32_t *crtcs;  int count_connectors;  uint32_t *connectors;  int count_encoders;  uint32_t *encoders;
+                 uint32_t min_width, max_width, min_height, max_height; } drmModeRes, *drmModeResPtr;
+typedef struct { uint32_t connector_id;  drmModeConnection connection; } drmModeConnector, *drmModeConnectorPtr;
+extern drmModeResPtr drmModeGetResources (int fd);
+extern void drmModeFreeResources (drmModeResPtr p);
+extern drmModeConnectorPtr drmModeGetConnector (int fd, uint32_t id);
+extern void drmModeFreeConnector (drmModeConnectorPtr p);
+#ifdef __cplusplus
+}
+#endif
+#endif
+@
+
+<<libc/mesa/libsync.h>>=
+/* "Sync files" for Mesa (the interface of Android's libsync). On Ulix only a fence that is already signalled can become a descriptor (drm.c), so there is
+   never anything to wait for, and two of them together are again a signalled one. */
+#ifndef LIBSYNC_H
+#define LIBSYNC_H
+#include <fcntl.h>
+#include <unistd.h>
+static inline int sync_wait (int fd, int timeout) { (void) fd; (void) timeout;  return 0; }
+static inline int sync_merge (const char *name, int fd1, int fd2) { (void) name; (void) fd2;  return fcntl (fd1, F_DUPFD_CLOEXEC, 0); }
+static inline int sync_accumulate (const char *name, int *fd1, int fd2) { (void) name;  if (*fd1 < 0) *fd1 = fcntl (fd2, F_DUPFD_CLOEXEC, 0);  return *fd1 < 0 ? -1 : 0; }
+#endif
+@
+
+<<libc/mesa/linux/types.h>>=
+/* The integer types that the interface headers of DRM use (ours: musl has no <linux/types.h>). */
+#ifndef ULIX_LINUX_TYPES_H
+#define ULIX_LINUX_TYPES_H
+#include <stdint.h>
+typedef uint8_t __u8;    typedef int8_t __s8;
+typedef uint16_t __u16;  typedef int16_t __s16;
+typedef uint32_t __u32;  typedef int32_t __s32;
+typedef unsigned long __kernel_size_t;
+typedef unsigned long long __u64;  typedef long long __s64;
+#endif
+@
+
+<<libc/mesa/asm/ioctl.h>>=
+/* the macros _IO, _IOR, _IOW and _IOWR: musl has them in <sys/ioctl.h> */
+#include <sys/ioctl.h>
+@
+
+
+\section{OpenGL: which driver?}
+\label{sec:mesa:gl}
+
+OSMesa was made for drawing with the CPU, but inside it only asks for ``a screen'', Mesa's word for a graphics device. We answer that question ourselves: the GPU, if the kernel has one, else the CPU. With the
+environment variable \texttt{ULIX\_GL} (\texttt{soft} or \texttt{v3d}) the user decides. With the GPU the finished picture is copied from its memory into the window; that is the price of the simple interface.
+
+<<libc/mesa/ulixgl.c>>=
+/* Which driver draws? The off-screen library of Mesa (OSMesa) asks this function for a "screen", its word for one graphics device. */
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "pipe/p_screen.h"
+#include "frontend/drm_driver.h"
+#include "util/xmlconfig.h"
+#include "softpipe/sp_public.h"
+#include "sw/null/null_sw_winsys.h"
+#include "v3d/drm/v3d_drm_public.h"
+
+/* the GPU, if the kernel has one (chapter "The V3D GPU"); NULL if not */
+static struct pipe_screen *gpu_screen (void) {
+  static driOptionCache no_options, no_info;                    /* Mesa's drivers can be tuned with an XML file; we have none */
+  static const struct pipe_screen_config config = { .options = &no_options, .options_info = &no_info };
+  int fd = open ("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+  if (fd < 0) return NULL;
+  driParseOptionInfo (&no_info, NULL, 0);
+  struct pipe_screen *screen = v3d_drm_screen_create (fd, &config);
+  close (fd);                                                   /* (the driver has made a descriptor of its own) */
+  return screen;
+}
+
+/* softpipe: every pixel is computed by the CPU, with the plainest code that Mesa has */
+static struct pipe_screen *soft_screen (void) { return softpipe_create_screen (null_sw_create ()); }
+
+struct pipe_screen *osmesa_create_screen (void) {
+  const char *want = getenv ("ULIX_GL");                        /* "soft": the CPU, "v3d": the GPU or nothing; without it: the GPU if there is one */
+  setenv ("MESA_SHADER_CACHE_DISABLE", "true", 0);              /* no files with compiled shaders in the home directory */
+  struct pipe_screen *screen = NULL;
+  if (!want || strcmp (want, "soft") != 0) screen = gpu_screen ();
+  if (!screen && want && strcmp (want, "v3d") == 0) { fprintf (stderr, "OpenGL: no V3D GPU\n");  return NULL; }
+  return screen ? screen : soft_screen ();
+}
+@
+
+
+\section{Vulkan: a window and the whole screen}
+\label{sec:mesa:wsi}
+
+In Vulkan a program does not draw into a window but into an \emph{image}, and a ring of such images, the \emph{swapchain}, belongs to a \emph{surface}, the place where they are shown. A picture goes like this:
+\emph{acquire} (which image is free?), draw, \emph{present} (show it). We say what a surface is on Ulix. There are two:
+
+\begin{itemize}
+\item a \textbf{window}: \texttt{vkCreateWindowSurfaceULIX}, our own function, as every window system has its own;
+\item the \textbf{whole screen}: \texttt{VK\_KHR\_display} from the standard. A program that knows it (the PSP emulator PPSSPP is one) needs no change for this. While the window server runs, it owns the screen, and this way is refused.
+\end{itemize}
+
+This is what a program with a choice of the ``backend'' needs: the same window can be used by OpenGL or by Vulkan, and both drivers fit into one program (the example [[cube]] below does it). They do not fit without help: the OpenGL driver
+and the Vulkan driver contain functions with the same names, because on Linux they are different shared libraries. [[mesa.mk]] links Vulkan into one object file first, in which only two names stay visible.
+
+<<libc/mesa/ulixvk.h>>=
+/* Vulkan on Ulix (chapter "3D Graphics: Mesa"). A program gets every function from vkGetInstanceProcAddr, as usual. Two ways lead to the screen:
+   - a window of the window server: vkCreateWindowSurfaceULIX, with a window that win_create () has made;
+   - the whole screen: vkCreateDisplayPlaneSurfaceKHR of the standard (VK_KHR_display).
+   In both cases a swapchain as everywhere (VK_KHR_swapchain). When the window has got a new size, vkQueuePresentKHR says VK_ERROR_OUT_OF_DATE_KHR. */
+#ifndef ULIXVK_H
+#define ULIXVK_H
+#include <vulkan/vulkan.h>
+struct win;
+#ifdef __cplusplus
+extern "C" {
+#endif
+VkResult vkCreateWindowSurfaceULIX (VkInstance instance, struct win *win, const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
+typedef VkResult (*PFN_vkCreateWindowSurfaceULIX) (VkInstance, struct win *, const VkAllocationCallbacks *, VkSurfaceKHR *);
+#ifdef __cplusplus
+}
+#endif
+#endif
+@
+
+<<libc/mesa/screen.h>>=
+/* The whole screen, /dev/fb0 (chapter "Screen"), for programs that draw without the window server. */
+#ifndef SCREEN_H
+#define SCREEN_H
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct screen { int fd;  uint32_t *pixels;  uint32_t width, height, pitch;  size_t size; };       /* XRGB8888; pitch and size in bytes */
+
+/* opens the device and asks for the size; 0, or -1 if there is no screen (or one with other pixels) */
+static inline int screen_open (struct screen *s) {
+  struct { uint32_t xres, yres, virt[2], offset[2], bits_per_pixel, rest[33]; } var;                                   /* fb_var_screeninfo of Linux: 160 bytes */
+  struct { char id[16];  unsigned long start;  uint32_t len, type[3];  uint16_t steps[3];  uint32_t line_length;  uint8_t rest[28]; } fix;      /* fb_fix_screeninfo: 80 bytes */
+  s->fd = open ("/dev/fb0", O_RDWR | O_CLOEXEC);
+  if (s->fd < 0) return -1;
+  if (ioctl (s->fd, 0x4600, &var) || ioctl (s->fd, 0x4602, &fix) || var.bits_per_pixel != 32) { close (s->fd);  return -1; }
+  *s = (struct screen) { .fd = s->fd, .width = var.xres, .height = var.yres, .pitch = fix.line_length, .size = fix.len };
+  return 0;
+}
+/* The program becomes the owner of the screen, so that the console does not paint into its picture; the screen goes back when the program ends.
+   -1: the window server has it already */
+static inline int screen_take (struct screen *s) {
+  void *p = mmap (0, s->size, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0);
+  if (p == MAP_FAILED || ioctl (s->fd, 0x4680, 0)) return -1;
+  s->pixels = p;
+  return 0;
+}
+#endif
+@
+
+
+The connection itself. The GPU's own arrangement of pixels is not the one of the screen (it stores small blocks, so that neighbours in the picture are neighbours in memory). Mesa lets the GPU copy each finished image into a buffer with
+ordinary lines, and we copy the lines into the window. That is one copy more than necessary, and the simplest thing that is right.
+
+<<libc/mesa/wsi_ulix.c>>=
+/* Vulkan on the screen of Ulix: how a finished picture gets into a window of the window server, or on the whole screen.
+ *
+ * Mesa calls this "WSI" (window system integration). Its frame (wsi_common.c) manages the swapchain, the ring of pictures that a program draws into one after the other;
+ * for each window system there is a file that knows how to show one. This is the one for Ulix. It takes the place of the file for displays without a window system
+ * (wsi_common_display.c, which needs the mode setting of Linux), so Mesa itself is unchanged.
+ *
+ * The GPU draws in its own arrangement of the pixels. After each picture it copies it into a buffer with ordinary lines (Mesa does that: a "buffer blit"), and we copy
+ * the lines into the window. */
+#include <time.h>
+#include <unistd.h>
+#include "vk_alloc.h"
+#include "vk_instance.h"
+#include "vk_physical_device.h"
+#include "vk_util.h"
+#include "wsi_common_entrypoints.h"
+#include "wsi_common_private.h"
+#include "../win.h"
+#include "screen.h"
+#include "ulixvk.h"
+
+/* A surface is where pictures go: a window, or the screen (win is NULL) */
+struct ulix_surface {
+  VkIcdSurfaceBase base;                             /* (first: Mesa looks at the platform in it) */
+  struct win *win;
+  struct screen screen;
+};
+
+/* --- what the swapchain asks the surface --- */
+static void size_of (const struct ulix_surface *s, VkExtent2D *e) {
+  *e = s->win ? (VkExtent2D) { s->win->width, s->win->height } : (VkExtent2D) { s->screen.width, s->screen.height };
+}
+
+static VkResult get_support (VkIcdSurfaceBase *surface, struct wsi_device *wsi, uint32_t family, VkBool32 *supported) { *supported = VK_TRUE;  return VK_SUCCESS; }
+
+static VkResult get_capabilities2 (VkIcdSurfaceBase *surface, struct wsi_device *wsi, const void *info_next, VkSurfaceCapabilities2KHR *caps) {
+  VkSurfaceCapabilitiesKHR *c = &caps->surfaceCapabilities;
+  c->minImageCount = 2;                              /* one to draw into while the other one is shown */
+  c->maxImageCount = 0;                              /* (no limit) */
+  size_of ((struct ulix_surface *) surface, &c->currentExtent);
+  c->minImageExtent = c->maxImageExtent = c->currentExtent;      /* a picture has the size of the window */
+  c->supportedTransforms = c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+  c->maxImageArrayLayers = 1;
+  c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+  c->supportedUsageFlags = wsi_caps_get_image_usage ();
+  return VK_SUCCESS;
+}
+
+/* blue in the lowest byte, as the window server and the frame buffer have it */
+static const VkFormat formats[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+static VkResult get_formats (VkIcdSurfaceBase *surface, struct wsi_device *wsi, uint32_t *count, VkSurfaceFormatKHR *list) {
+  VK_OUTARRAY_MAKE_TYPED (VkSurfaceFormatKHR, out, list, count);
+  for (int i = 0; i < 2; i++) vk_outarray_append_typed (VkSurfaceFormatKHR, &out, f) *f = (VkSurfaceFormatKHR) { formats[i], VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+  return vk_outarray_status (&out);
+}
+static VkResult get_formats2 (VkIcdSurfaceBase *surface, struct wsi_device *wsi, const void *info_next, uint32_t *count, VkSurfaceFormat2KHR *list) {
+  VK_OUTARRAY_MAKE_TYPED (VkSurfaceFormat2KHR, out, list, count);
+  for (int i = 0; i < 2; i++) vk_outarray_append_typed (VkSurfaceFormat2KHR, &out, f) f->surfaceFormat = (VkSurfaceFormatKHR) { formats[i], VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+  return vk_outarray_status (&out);
+}
+
+/* FIFO: at most 60 pictures a second (every program may rely on this one); IMMEDIATE: as many as it can */
+static VkResult get_present_modes (VkIcdSurfaceBase *surface, struct wsi_device *wsi, uint32_t *count, VkPresentModeKHR *list) {
+  VK_OUTARRAY_MAKE_TYPED (VkPresentModeKHR, out, list, count);
+  vk_outarray_append_typed (VkPresentModeKHR, &out, m) *m = VK_PRESENT_MODE_FIFO_KHR;
+  vk_outarray_append_typed (VkPresentModeKHR, &out, m) *m = VK_PRESENT_MODE_IMMEDIATE_KHR;
+  return vk_outarray_status (&out);
+}
+
+static VkResult get_present_rectangles (VkIcdSurfaceBase *surface, struct wsi_device *wsi, uint32_t *count, VkRect2D *list) {
+  VK_OUTARRAY_MAKE_TYPED (VkRect2D, out, list, count);
+  vk_outarray_append_typed (VkRect2D, &out, r) { r->offset = (VkOffset2D) { 0, 0 };  size_of ((struct ulix_surface *) surface, &r->extent); }
+  return vk_outarray_status (&out);
+}
+
+/* --- the swapchain --- */
+struct ulix_swapchain {
+  struct wsi_swapchain base;
+  struct ulix_surface *surface;
+  VkExtent2D extent;
+  struct timespec next;                              /* FIFO: when the next picture may be shown */
+  struct { struct wsi_image base;  int busy; } images[];         /* busy: the program draws into it */
+};
+
+static struct wsi_image *get_wsi_image (struct wsi_swapchain *chain, uint32_t i) { return &((struct ulix_swapchain *) chain)->images[i].base; }
+
+static VkResult acquire_next_image (struct wsi_swapchain *chain, const VkAcquireNextImageInfoKHR *info, uint32_t *index) {
+  struct ulix_swapchain *c = (struct ulix_swapchain *) chain;
+  for (uint32_t i = 0; i < chain->image_count; i++)
+    if (!c->images[i].busy) { c->images[i].busy = 1;  *index = i;  return VK_SUCCESS; }
+  return info->timeout ? VK_TIMEOUT : VK_NOT_READY;  /* the program has them all: only it can give one back */
+}
+
+static void wait_for_turn (struct ulix_swapchain *c) {
+  struct timespec now;
+  clock_nanosleep (CLOCK_MONOTONIC, TIMER_ABSTIME, &c->next, NULL);
+  clock_gettime (CLOCK_MONOTONIC, &now);
+  if (now.tv_sec - c->next.tv_sec > 1) c->next = now;            /* (a program that was slow does not get to catch up) */
+  c->next.tv_nsec += 1000000000 / 60;
+  if (c->next.tv_nsec >= 1000000000) { c->next.tv_nsec -= 1000000000;  c->next.tv_sec++; }
+}
+
+static VkResult queue_present (struct wsi_swapchain *chain, uint32_t index, uint64_t present_id, const VkPresentRegionKHR *damage) {
+  struct ulix_swapchain *c = (struct ulix_swapchain *) chain;
+  struct ulix_surface *s = c->surface;
+  const struct wsi_image *image = &c->images[index].base;
+  VkExtent2D now;
+  VkResult r = chain->wsi->WaitForFences (chain->device, 1, &chain->fences[index], VK_TRUE, ~0ull);        /* until the GPU has drawn and copied it */
+  c->images[index].busy = 0;
+  if (r != VK_SUCCESS) return r;
+  size_of (s, &now);
+  if (now.width != c->extent.width || now.height != c->extent.height) return VK_ERROR_OUT_OF_DATE_KHR;     /* the window has a new size: the program makes a new swapchain */
+  if (chain->present_mode == VK_PRESENT_MODE_FIFO_KHR) wait_for_turn (c);
+  uint8_t *to = (uint8_t *) (s->win ? s->win->pixels : s->screen.pixels);
+  uint32_t pitch = s->win ? (uint32_t) s->win->pitch : s->screen.pitch;
+  for (uint32_t y = 0; y < c->extent.height; y++)
+    memcpy (to + y * pitch, (uint8_t *) image->cpu_map + y * image->row_pitches[0], c->extent.width * 4);
+  if (s->win) win_damage (s->win, 0, 0, c->extent.width, c->extent.height);
+  return VK_SUCCESS;
+}
+
+static VkResult swapchain_destroy (struct wsi_swapchain *chain, const VkAllocationCallbacks *alloc) {
+  struct ulix_swapchain *c = (struct ulix_swapchain *) chain;
+  for (uint32_t i = 0; i < chain->image_count; i++) if (c->images[i].base.image != VK_NULL_HANDLE) wsi_destroy_image (chain, &c->images[i].base);
+  wsi_swapchain_finish (chain);
+  vk_free (alloc, c);
+  return VK_SUCCESS;
+}
+
+static VkResult create_swapchain (VkIcdSurfaceBase *surface, VkDevice device, struct wsi_device *wsi, const VkSwapchainCreateInfoKHR *info,
+                                  const VkAllocationCallbacks *alloc, struct wsi_swapchain **out) {
+  struct ulix_swapchain *c = vk_zalloc (alloc, sizeof *c + info->minImageCount * sizeof c->images[0], 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+  if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  const struct wsi_cpu_image_params params = { .base.image_type = WSI_IMAGE_TYPE_CPU };        /* the finished picture is wanted by the CPU */
+  VkResult r = wsi_swapchain_init (wsi, &c->base, device, info, &params.base, alloc);
+  if (r != VK_SUCCESS) { vk_free (alloc, c);  return r; }
+  c->surface = (struct ulix_surface *) surface;
+  c->extent = info->imageExtent;
+  c->base.destroy = swapchain_destroy;
+  c->base.get_wsi_image = get_wsi_image;
+  c->base.acquire_next_image = acquire_next_image;
+  c->base.queue_present = queue_present;
+  c->base.present_mode = wsi_swapchain_get_present_mode (wsi, info);
+  c->base.image_count = info->minImageCount;
+  clock_gettime (CLOCK_MONOTONIC, &c->next);
+  for (uint32_t i = 0; i < c->base.image_count; i++)
+    if ((r = wsi_create_image (&c->base, &c->base.image_info, &c->images[i].base)) != VK_SUCCESS) {
+      c->images[i].base.image = VK_NULL_HANDLE;      /* (Mesa has already thrown away what there was of this one) */
+      swapchain_destroy (&c->base, alloc);
+      return r;
+    }
+  *out = &c->base;
+  return VK_SUCCESS;
+}
+
+/* On Linux the memory of a picture for the screen comes from another device, the one of the display, and Mesa asks for that with a note in the request. We have one kind of
+   memory: we take the note away. */
+static PFN_vkAllocateMemory allocate_memory;
+static VKAPI_ATTR VkResult VKAPI_CALL allocate_plain (VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *alloc, VkDeviceMemory *mem) {
+  VkMemoryAllocateInfo plain = *info;
+  plain.pNext = NULL;
+  return allocate_memory (device, &plain, alloc, mem);
+}
+
+/* --- the three functions that wsi_common.c calls --- */
+static struct wsi_interface interface = {
+  .get_support = get_support, .get_capabilities2 = get_capabilities2, .get_formats = get_formats, .get_formats2 = get_formats2,
+  .get_present_modes = get_present_modes, .get_present_rectangles = get_present_rectangles, .create_swapchain = create_swapchain,
+};
+VkResult wsi_display_init_wsi (struct wsi_device *wsi, const VkAllocationCallbacks *alloc, int display_fd) {
+  wsi->wsi[VK_ICD_WSI_PLATFORM_DISPLAY] = &interface;
+  if (wsi->AllocateMemory != allocate_plain) { allocate_memory = wsi->AllocateMemory;  wsi->AllocateMemory = allocate_plain; }
+  return VK_SUCCESS;
+}
+void wsi_display_finish_wsi (struct wsi_device *wsi, const VkAllocationCallbacks *alloc) { }
+void wsi_display_setup_syncobj_fd (struct wsi_device *wsi, int fd) { }
+
+/* --- how a program gets a surface --- */
+static struct ulix_surface *new_surface (VkInstance instance_, const VkAllocationCallbacks *alloc, VkSurfaceKHR *out) {
+  VK_FROM_HANDLE (vk_instance, instance, instance_);
+  struct ulix_surface *s = vk_zalloc2 (&instance->alloc, alloc, sizeof *s, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+  if (!s) return NULL;
+  s->base.platform = VK_ICD_WSI_PLATFORM_DISPLAY;
+  *out = VkIcdSurfaceBase_to_handle (&s->base);
+  return s;
+}
+
+VkResult vkCreateWindowSurfaceULIX (VkInstance instance, struct win *win, const VkAllocationCallbacks *alloc, VkSurfaceKHR *surface) {
+  struct ulix_surface *s = new_surface (instance, alloc, surface);
+  if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  s->win = win;
+  return VK_SUCCESS;
+}
+
+/* Fullscreen is standard Vulkan, VK_KHR_display: there is one display with one mode and one plane. (SDL and PPSSPP know this way.) */
+#define THE_DISPLAY ((VkDisplayKHR) 1)
+#define THE_MODE    ((VkDisplayModeKHR) 1)
+static int screen_size (VkExtent2D *e) {
+  struct screen s;
+  if (screen_open (&s)) return -1;
+  close (s.fd);
+  *e = (VkExtent2D) { s.width, s.height };
+  return 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL wsi_GetPhysicalDeviceDisplayPropertiesKHR (VkPhysicalDevice dev, uint32_t *count, VkDisplayPropertiesKHR *list) {
+  VK_OUTARRAY_MAKE_TYPED (VkDisplayPropertiesKHR, out, list, count);
+  VkExtent2D e;
+  if (screen_size (&e) == 0)
+    vk_outarray_append_typed (VkDisplayPropertiesKHR, &out, d)
+      *d = (VkDisplayPropertiesKHR) { .display = THE_DISPLAY, .displayName = "/dev/fb0", .physicalResolution = e, .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR };
+  return vk_outarray_status (&out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR (VkPhysicalDevice dev, uint32_t *count, VkDisplayPlanePropertiesKHR *list) {
+  VK_OUTARRAY_MAKE_TYPED (VkDisplayPlanePropertiesKHR, out, list, count);
+  vk_outarray_append_typed (VkDisplayPlanePropertiesKHR, &out, p) *p = (VkDisplayPlanePropertiesKHR) { .currentDisplay = THE_DISPLAY };
+  return vk_outarray_status (&out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL wsi_GetDisplayPlaneSupportedDisplaysKHR (VkPhysicalDevice dev, uint32_t plane, uint32_t *count, VkDisplayKHR *list) {
+  VK_OUTARRAY_MAKE_TYPED (VkDisplayKHR, out, list, count);
+  vk_outarray_append_typed (VkDisplayKHR, &out, d) *d = THE_DISPLAY;
+  return vk_outarray_status (&out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL wsi_GetDisplayModePropertiesKHR (VkPhysicalDevice dev, VkDisplayKHR display, uint32_t *count, VkDisplayModePropertiesKHR *list) {
+  VK_OUTARRAY_MAKE_TYPED (VkDisplayModePropertiesKHR, out, list, count);
+  VkExtent2D e;
+  if (screen_size (&e) == 0)
+    vk_outarray_append_typed (VkDisplayModePropertiesKHR, &out, m)
+      *m = (VkDisplayModePropertiesKHR) { .displayMode = THE_MODE, .parameters = { .visibleRegion = e, .refreshRate = 60000 } };
+  return vk_outarray_status (&out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL wsi_GetDisplayPlaneCapabilitiesKHR (VkPhysicalDevice dev, VkDisplayModeKHR mode, uint32_t plane, VkDisplayPlaneCapabilitiesKHR *caps) {
+  VkExtent2D e = { 0, 0 };
+  screen_size (&e);
+  *caps = (VkDisplayPlaneCapabilitiesKHR) { .supportedAlpha = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR,
+    .minSrcExtent = e, .maxSrcExtent = e, .minDstExtent = e, .maxDstExtent = e };
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateDisplayPlaneSurfaceKHR (VkInstance instance, const VkDisplaySurfaceCreateInfoKHR *info, const VkAllocationCallbacks *alloc, VkSurfaceKHR *surface) {
+  struct ulix_surface *s = new_surface (instance, alloc, surface);
+  if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  if (screen_open (&s->screen) == 0) {
+    if (screen_take (&s->screen) == 0) return VK_SUCCESS;
+    close (s->screen.fd);
+  }
+  VK_FROM_HANDLE (vk_instance, i, instance);
+  vk_free2 (&i->alloc, alloc, s);
+  return VK_ERROR_INITIALIZATION_FAILED;             /* no screen, or the window server has it */
+}
+
+/* There is no "loader" on Ulix that would look for drivers: the one driver is part of the program. */
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr (VkInstance instance, const char *name);
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr (VkInstance instance, const char *name) {
+  if (!instance) setenv ("MESA_SHADER_CACHE_DISABLE", "true", 0);        /* (the first call of every program) */
+  if (strcmp (name, "vkCreateWindowSurfaceULIX") == 0) return (PFN_vkVoidFunction) vkCreateWindowSurfaceULIX;
+  return vk_icdGetInstanceProcAddr (instance, name);
+}
+@
+
+
+\section{An example: a cube, twice}
+\label{sec:mesa:cube}
+
+[[cube]] draws a turning cube with either interface, in a window or on the whole screen. The two halves do the same. It is worth comparing them: OpenGL has a \emph{current state} that every call changes a little, and the driver has to find out
+what a call means at the moment of drawing. In Vulkan the program says everything in advance: which images are drawn into and what happens to them (render pass), the complete state of the GPU with the
+compiled shaders (pipeline), who waits for whom (semaphores, fences). That is much more to write, and there is much less that the driver has to guess.
+
+Vulkan wants shaders in a compiled form, SPIR-V. [[tools/cube_spirv.py]] writes the two short ones instruction by instruction, so the build needs no compiler for them.
+
+<<libc/cube.c>>=
+// A turning cube, drawn with OpenGL or with Vulkan, in a window or on the whole screen (chapter "3D Graphics: Mesa" of lit/mesa.nw).
+//   cube [gl | vk] [screen] [-n PICTURES]            the default is OpenGL in a window, until the window is closed; ULIX_GL=soft lets the CPU draw
+//                                                    -n: ends by itself, two seconds after the last picture
+// The two halves do the same thing, so they can be compared: Vulkan says explicitly what OpenGL assumes.
+#define VK_NO_PROTOTYPES
+#include <GL/osmesa.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "mesa/screen.h"
+#include "mesa/ulixvk.h"
+#include "win.h"
+#include "cube_spv.h"
+
+static struct win *win;                              // NULL: the whole screen
+static struct screen scr;
+static int width, height;                            // of the picture
+
+struct vertex { float pos[3], colour[3]; };
+static struct vertex cube[36];
+
+static void make_cube (void) {                       // six faces of two triangles, each face with its own colour
+  static const float colours[6][3] = { { 1, .2, .2 }, { .2, 1, .2 }, { .3, .4, 1 }, { 1, 1, .2 }, { 1, .3, 1 }, { .2, 1, 1 } };
+  static const float corner[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
+  for (int f = 0; f < 6; f++) for (int v = 0; v < 6; v++) {
+    struct vertex *p = &cube[f * 6 + v];
+    int axis = f / 2;
+    p->pos[axis] = f % 2 ? 1 : -1;  p->pos[(axis + 1) % 3] = corner[v][0];  p->pos[(axis + 2) % 3] = corner[v][1];
+    memcpy (p->colour, colours[f], sizeof p->colour);
+  }
+}
+
+// the matrix that turns the cube, moves it away from the eye and makes far things small; column after column, as both interfaces want it
+static void multiply (float *r, const float *a, const float *b) {
+  for (int c = 0; c < 4; c++) for (int l = 0; l < 4; l++) { r[c * 4 + l] = 0;  for (int k = 0; k < 4; k++) r[c * 4 + l] += a[k * 4 + l] * b[c * 4 + k]; }
+}
+static void matrix (float *m, float t, int vulkan) {
+  float a = t, b = 0.6f * t, n = 1, f = 20, w = (float) width / height, t1[16], t2[16];
+  float ry[16] = { cosf (a), 0, -sinf (a), 0,  0, 1, 0, 0,  sinf (a), 0, cosf (a), 0,  0, 0, 0, 1 };
+  float rx[16] = { 1, 0, 0, 0,  0, cosf (b), sinf (b), 0,  0, -sinf (b), cosf (b), 0,  0, 0, 0, 1 };
+  float move[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, -6, 1 };
+  float project[16] = { 2 / w, 0, 0, 0,  0, 2, 0, 0,  0, 0, -(f + n) / (f - n), -1,  0, 0, -2 * f * n / (f - n), 0 };
+  if (vulkan) { project[5] = -2;  project[10] = -f / (f - n);  project[14] = -f * n / (f - n); }          // Vulkan: y points down, depth goes from 0 to 1 and not from -1 to 1
+  multiply (t1, rx, ry);  multiply (t2, move, t1);  multiply (m, project, t2);
+}
+
+// ----- OpenGL -----
+static OSMesaContext gl;
+static int gl_start (void) {
+  gl = OSMesaCreateContextExt (OSMESA_BGRA, 24, 0, 0, NULL);
+  return gl ? 0 : -1;
+}
+static int gl_draw (float t) {
+  float m[16];
+  if (!OSMesaMakeCurrent (gl, win ? win->pixels : scr.pixels, GL_UNSIGNED_BYTE, width, height)) return -1;       // (the window may have a new buffer)
+  OSMesaPixelStore (OSMESA_Y_UP, 0);
+  OSMesaPixelStore (OSMESA_ROW_LENGTH, (win ? win->pitch : (int) scr.pitch) / 4);
+  glViewport (0, 0, width, height);
+  glClearColor (0.1, 0.1, 0.2, 1);
+  glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glEnable (GL_DEPTH_TEST);
+  matrix (m, t, 0);
+  glMatrixMode (GL_PROJECTION);
+  glLoadMatrixf (m);
+  glEnableClientState (GL_VERTEX_ARRAY);  glEnableClientState (GL_COLOR_ARRAY);
+  glVertexPointer (3, GL_FLOAT, sizeof (struct vertex), cube[0].pos);
+  glColorPointer (3, GL_FLOAT, sizeof (struct vertex), cube[0].colour);
+  glDrawArrays (GL_TRIANGLES, 0, 36);
+  glFinish ();                                       // the picture is copied into the window here
+  if (win) win_damage (win, 0, 0, width, height);
+  return glGetError () ? -1 : 0;
+}
+static const char *gl_name (void) { static char s[200];  snprintf (s, sizeof s, "OpenGL %s, %s", glGetString (GL_VERSION), glGetString (GL_RENDERER));  return s; }
+
+// ----- Vulkan -----
+#define IMAGES 2
+PFN_vkVoidFunction vkGetInstanceProcAddr (VkInstance instance, const char *name);
+#define VK(name) ((PFN_##name) vkGetInstanceProcAddr (instance, #name))
+#define TRY(call) do { VkResult r_ = call;  if (r_ != VK_SUCCESS) { printf ("cube: %s: %d\n", #call, r_);  return -1; } } while (0)
+static VkInstance instance;  static VkPhysicalDevice gpu;  static VkDevice device;  static VkQueue queue;
+static VkSurfaceKHR surface;  static VkSwapchainKHR chain;  static VkRenderPass pass;  static VkPipelineLayout layout;  static VkPipeline pipeline;
+static VkCommandBuffer cmd;  static VkSemaphore ready, drawn;  static VkFence done;  static VkBuffer vertices;
+static VkImage depth;  static VkDeviceMemory depth_mem;  static VkImageView depth_view, views[IMAGES];  static VkFramebuffer framebuffers[IMAGES];
+static VkPhysicalDeviceProperties props;
+
+static VkDeviceMemory memory_for (VkMemoryRequirements m) {
+  VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = m.size };        // (type 0: the driver has only one)
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  VK (vkAllocateMemory) (device, &ai, NULL, &mem);
+  return mem;
+}
+static int make_view (VkImage image, VkFormat format, VkImageAspectFlags aspect, VkImageView *view) {
+  VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = { aspect, 0, 1, 0, 1 } };
+  TRY (VK (vkCreateImageView) (device, &vi, NULL, view));
+  return 0;
+}
+
+static int vk_size (void) {                          // everything that depends on the size of the window; again after each change
+  if (chain) {
+    VK (vkDeviceWaitIdle) (device);
+    for (int i = 0; i < IMAGES; i++) { VK (vkDestroyFramebuffer) (device, framebuffers[i], NULL);  VK (vkDestroyImageView) (device, views[i], NULL); }
+    VK (vkDestroyImageView) (device, depth_view, NULL);  VK (vkDestroyImage) (device, depth, NULL);  VK (vkFreeMemory) (device, depth_mem, NULL);
+    VK (vkDestroySwapchainKHR) (device, chain, NULL);
+  }
+  VkSwapchainCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface, .minImageCount = IMAGES, .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+    .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, .imageExtent = { width, height }, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR };
+  TRY (VK (vkCreateSwapchainKHR) (device, &ci, NULL, &chain));
+  VkImage images[IMAGES];
+  uint32_t n = IMAGES;
+  TRY (VK (vkGetSwapchainImagesKHR) (device, chain, &n, images));
+  VkImageCreateInfo di = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT, .extent = { width, height, 1 }, .mipLevels = 1, .arrayLayers = 1,
+    .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT };
+  VkMemoryRequirements m;
+  TRY (VK (vkCreateImage) (device, &di, NULL, &depth));
+  VK (vkGetImageMemoryRequirements) (device, depth, &m);
+  TRY (VK (vkBindImageMemory) (device, depth, depth_mem = memory_for (m), 0));
+  if (make_view (depth, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, &depth_view)) return -1;
+  for (int i = 0; i < IMAGES; i++) {
+    if (make_view (images[i], VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &views[i])) return -1;
+    VkImageView both[2] = { views[i], depth_view };
+    VkFramebufferCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 2, .pAttachments = both, .width = width, .height = height, .layers = 1 };
+    TRY (VK (vkCreateFramebuffer) (device, &fi, NULL, &framebuffers[i]));
+  }
+  return 0;
+}
+
+static int make_pipeline (void) {                    // the whole state of the GPU for this kind of drawing in one object; the shaders are compiled here
+  VkShaderModule module[2];
+  VkShaderModuleCreateInfo mi[2] = { { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vertex_spv, .pCode = vertex_spv },
+                                     { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof fragment_spv, .pCode = fragment_spv } };
+  for (int i = 0; i < 2; i++) TRY (VK (vkCreateShaderModule) (device, &mi[i], NULL, &module[i]));
+  VkPipelineShaderStageCreateInfo stages[2] = {
+    { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = module[0], .pName = "main" },
+    { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = module[1], .pName = "main" } };
+  VkPushConstantRange push = { VK_SHADER_STAGE_VERTEX_BIT, 0, 64 };
+  VkPipelineLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &push };
+  TRY (VK (vkCreatePipelineLayout) (device, &li, NULL, &layout));
+  VkVertexInputBindingDescription binding = { 0, sizeof (struct vertex), VK_VERTEX_INPUT_RATE_VERTEX };
+  VkVertexInputAttributeDescription attributes[2] = { { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 }, { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof (struct vertex, colour) } };
+  VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding,
+    .vertexAttributeDescriptionCount = 2, .pVertexAttributeDescriptions = attributes };
+  VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+  VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+  VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1 };
+  VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+  VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS };
+  VkPipelineColorBlendAttachmentState plain = { .colorWriteMask = 15 };
+  VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &plain };
+  VkDynamicState dynamic[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+  VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dynamic };
+  VkGraphicsPipelineCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp,
+    .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = layout, .renderPass = pass };
+  TRY (VK (vkCreateGraphicsPipelines) (device, VK_NULL_HANDLE, 1, &pi, NULL, &pipeline));
+  return 0;
+}
+
+static int vk_start (void) {
+  const char *iext[] = { "VK_KHR_surface", "VK_KHR_display" }, *dext[] = { "VK_KHR_swapchain" };
+  VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "cube", .apiVersion = VK_API_VERSION_1_0 };
+  VkInstanceCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = 2, .ppEnabledExtensionNames = iext };
+  TRY (VK (vkCreateInstance) (&ii, NULL, &instance));
+  uint32_t n = 1;
+  if (VK (vkEnumeratePhysicalDevices) (instance, &n, &gpu) || n < 1) { printf ("cube: no GPU for Vulkan\n");  return -1; }
+  VK (vkGetPhysicalDeviceProperties) (gpu, &props);
+  float one = 1;
+  VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one };
+  VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .enabledExtensionCount = 1, .ppEnabledExtensionNames = dext };
+  TRY (VK (vkCreateDevice) (gpu, &di, NULL, &device));
+  VK (vkGetDeviceQueue) (device, 0, 0, &queue);
+
+  if (win) TRY (((PFN_vkCreateWindowSurfaceULIX) vkGetInstanceProcAddr (instance, "vkCreateWindowSurfaceULIX")) (instance, win, NULL, &surface));
+  else {
+    VkDisplayPropertiesKHR d;
+    VkDisplayModePropertiesKHR m;
+    n = 1;  VK (vkGetPhysicalDeviceDisplayPropertiesKHR) (gpu, &n, &d);
+    if (n < 1) return -1;
+    VK (vkGetDisplayModePropertiesKHR) (gpu, d.display, &n, &m);
+    VkDisplaySurfaceCreateInfoKHR si = { .sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR, .displayMode = m.displayMode, .transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+      .alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR, .imageExtent = m.parameters.visibleRegion };
+    TRY (VK (vkCreateDisplayPlaneSurfaceKHR) (instance, &si, NULL, &surface));
+  }
+
+  // a render pass: draw into a colour image and a depth image, both cleared first; the colour image is kept, for the screen
+  VkAttachmentDescription at[2] = {
+    { .format = VK_FORMAT_B8G8R8A8_UNORM, .samples = 1, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR },
+    { .format = VK_FORMAT_D32_SFLOAT, .samples = 1, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL } };
+  VkAttachmentReference colour = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }, z = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+  VkSubpassDescription sub = { .colorAttachmentCount = 1, .pColorAttachments = &colour, .pDepthStencilAttachment = &z };
+  VkRenderPassCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2, .pAttachments = at, .subpassCount = 1, .pSubpasses = &sub };
+  TRY (VK (vkCreateRenderPass) (device, &ri, NULL, &pass));
+  if (make_pipeline ()) return -1;
+
+  VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof cube, .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT };
+  VkMemoryRequirements m;
+  void *p;
+  TRY (VK (vkCreateBuffer) (device, &bi, NULL, &vertices));
+  VK (vkGetBufferMemoryRequirements) (device, vertices, &m);
+  VkDeviceMemory mem = memory_for (m);
+  TRY (VK (vkBindBufferMemory) (device, vertices, mem, 0));
+  TRY (VK (vkMapMemory) (device, mem, 0, VK_WHOLE_SIZE, 0, &p));
+  memcpy (p, cube, sizeof cube);
+
+  VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
+  VkCommandPool pool;
+  TRY (VK (vkCreateCommandPool) (device, &pi, NULL, &pool));
+  VkCommandBufferAllocateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1 };
+  TRY (VK (vkAllocateCommandBuffers) (device, &ci, &cmd));
+  VkSemaphoreCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+  VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+  TRY (VK (vkCreateSemaphore) (device, &si, NULL, &ready));
+  TRY (VK (vkCreateSemaphore) (device, &si, NULL, &drawn));
+  TRY (VK (vkCreateFence) (device, &fi, NULL, &done));
+  return vk_size ();
+}
+
+static int vk_draw (float t) {
+  static int w, h;
+  uint32_t i;
+  if ((w || h) && (w != width || h != height) && vk_size ()) return -1;
+  w = width;  h = height;
+  TRY (VK (vkAcquireNextImageKHR) (device, chain, ~0ull, ready, VK_NULL_HANDLE, &i));
+  float m[16];
+  matrix (m, t, 1);
+  VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+  TRY (VK (vkBeginCommandBuffer) (cmd, &bi));
+  VkClearValue clear[2] = { { .color = { .float32 = { 0.1, 0.1, 0.2, 1 } } }, { .depthStencil = { 1, 0 } } };
+  VkRenderPassBeginInfo rb = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = framebuffers[i], .renderArea = { { 0, 0 }, { width, height } }, .clearValueCount = 2, .pClearValues = clear };
+  VkViewport view = { 0, 0, width, height, 0, 1 };
+  VkRect2D whole = { { 0, 0 }, { width, height } };
+  VkDeviceSize zero = 0;
+  VK (vkCmdBeginRenderPass) (cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+  VK (vkCmdBindPipeline) (cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+  VK (vkCmdSetViewport) (cmd, 0, 1, &view);
+  VK (vkCmdSetScissor) (cmd, 0, 1, &whole);
+  VK (vkCmdBindVertexBuffers) (cmd, 0, 1, &vertices, &zero);
+  VK (vkCmdPushConstants) (cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, m);
+  VK (vkCmdDraw) (cmd, 36, 1, 0, 0);
+  VK (vkCmdEndRenderPass) (cmd);
+  TRY (VK (vkEndCommandBuffer) (cmd));
+  VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &ready, .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cmd,
+    .signalSemaphoreCount = 1, .pSignalSemaphores = &drawn };
+  TRY (VK (vkQueueSubmit) (queue, 1, &si, done));
+  VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &drawn, .swapchainCount = 1, .pSwapchains = &chain, .pImageIndices = &i };
+  VkResult r = VK (vkQueuePresentKHR) (queue, &pi);
+  TRY (VK (vkWaitForFences) (device, 1, &done, VK_TRUE, ~0ull));
+  TRY (VK (vkResetFences) (device, 1, &done));
+  if (r == VK_ERROR_OUT_OF_DATE_KHR) return vk_size ();
+  return r == VK_SUCCESS ? 0 : -1;
+}
+static const char *vk_name (void) { static char s[300];  snprintf (s, sizeof s, "Vulkan %u.%u, %s", VK_VERSION_MAJOR (props.apiVersion), VK_VERSION_MINOR (props.apiVersion), props.deviceName);  return s; }
+
+// ----- the program: it does not care which of the two it is -----
+static const struct backend { const char *arg;  int (*start) (void);  int (*draw) (float t);  const char *(*name) (void); } backends[] = {
+  { "gl", gl_start, gl_draw, gl_name }, { "vk", vk_start, vk_draw, vk_name } };
+
+static double seconds (void) { struct timespec t;  clock_gettime (CLOCK_MONOTONIC, &t);  return t.tv_sec + t.tv_nsec / 1e9; }
+
+int main (int argc, char **argv) {
+  const struct backend *b = &backends[0];
+  int screen = 0, pictures = 0, n = 0;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp (argv[i], "gl") == 0) b = &backends[0];
+    else if (strcmp (argv[i], "vk") == 0) b = &backends[1];
+    else if (strcmp (argv[i], "screen") == 0) screen = 1;
+    else if (strcmp (argv[i], "-n") == 0 && i + 1 < argc) pictures = atoi (argv[++i]);
+    else { printf ("usage: cube [gl | vk] [screen] [-n PICTURES]\n");  return 1; }
+  }
+  make_cube ();
+  if (screen) {
+    if (screen_open (&scr) || (b == &backends[0] && screen_take (&scr))) { printf ("cube: no screen (is the window server running?)\n");  return 1; }      // (Vulkan takes it by itself)
+    width = scr.width;  height = scr.height;
+  } else {
+    if (win_connect ("cube") || !(win = win_create (WP_K_NORMAL, WP_AUTO, WP_AUTO, 320, 240, b == &backends[1] ? "Cube (Vulkan)" : "Cube (OpenGL)"))) { printf ("cube: no window server\n");  return 1; }
+    width = win->width;  height = win->height;
+  }
+  if (b->start ()) { printf ("cube: cannot start %s\n", b->arg);  return 1; }
+  double t0 = seconds ();
+  for (int open = 1; open && (!pictures || n < pictures); n++) {
+    if (b->draw (n * 0.03f)) { printf ("cube: drawing failed at picture %d\n", n);  return 1; }
+    if (n == 0) { printf ("cube: %s, %d x %d\n", b->name (), width, height);  fflush (stdout); }
+    struct wp_msg m;
+    int r = 0;
+    while (win && (r = win_next (&m, 0)) > 0) if (m.h.type == WP_E_CLOSE_REQ) open = 0;
+    if (r < 0) break;                                // the window server has gone
+    if (win) { width = win->width;  height = win->height; }
+  }
+  double t = seconds () - t0;
+  printf ("cube: %d pictures in %.1f s, %.1f per second\n", n, t, n / t);
+  fflush (stdout);
+  if (pictures) sleep (2);
+  return 0;
+}
+@
+
+
+\section{Tests}
+\label{sec:mesa:tests}
+
+\texttt{make gl-test} runs everything of this chapter and the last one in qemu, in three machines at the same time ([[tools/gl_test.py]]). qemu has no V3D. So the \emph{complete} drawing is tested with softpipe, and the way through the
+GPU driver with the model of section~\ref{sec:v3d:model}, which knows memory, control lists and tiles, but runs no shaders. A picture that is cleared, stored and copied passes through all layers there:
+Mesa, our libdrm, the system call, the page table of the GPU, the control lists. A triangle does not: that the GPU of the board draws one is only shown by \texttt{/musl/gltest} \emph{on the board}.
+
+[[gltest]] draws small pictures into memory and looks at single pixels:
+
+<<libc/gltest.c>>=
+// OpenGL without a window: draws small pictures into memory and looks at the pixels (chapter "3D Graphics: Mesa" of lit/mesa.nw).
+//   gltest          all checks           gltest clear    only the checks that need no shader (for the model of the GPU, which has no QPUs)
+#define GL_GLEXT_PROTOTYPES
+#include <GL/osmesa.h>
+#include <GL/glext.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define W 128
+#define H 96
+static unsigned char pixels[H * W * 4] __attribute__ ((aligned (16)));          // R, G, B, A; line 0 is the bottom one, as OpenGL counts
+static int checks, failed;
+
+static void check (int ok, const char *what) { checks++;  if (!ok) failed++;  printf ("gltest: %-4s %s\n", ok ? "ok" : "FAIL", what); }
+
+// is the pixel this colour? (+- 2: the rounding of a driver is its own business)
+static int is (int x, int y, int r, int g, int b) {
+  const unsigned char *p = &pixels[(y * W + x) * 4];
+  int ok = abs (p[0] - r) <= 2 && abs (p[1] - g) <= 2 && abs (p[2] - b) <= 2;
+  if (!ok) printf ("gltest: pixel %d,%d is %d %d %d, expected %d %d %d\n", x, y, p[0], p[1], p[2], r, g, b);
+  return ok;
+}
+static void rect (float x0, float y0, float x1, float y1, float z) {
+  glBegin (GL_QUADS);  glVertex3f (x0, y0, z);  glVertex3f (x1, y0, z);  glVertex3f (x1, y1, z);  glVertex3f (x0, y1, z);  glEnd ();
+}
+
+static void test_clear (void) {
+  glClearColor (1, 0.5, 0, 1);
+  glClear (GL_COLOR_BUFFER_BIT);
+  glFinish ();
+  int all = 1;
+  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (pixels[(y * W + x) * 4] != 255 || abs (pixels[(y * W + x) * 4 + 1] - 128) > 1 || pixels[(y * W + x) * 4 + 2]) all = 0;
+  check (all && is (0, 0, 255, 128, 0), "glClear fills every pixel");
+  glClearColor (0, 0, 1, 1);
+  glClear (GL_COLOR_BUFFER_BIT);
+  glFinish ();
+  check (is (0, 0, 0, 0, 255) && is (W - 1, H - 1, 0, 0, 255), "a second picture replaces the first");
+}
+
+static void test_fixed (void) {                      // the OpenGL of the 1990s: no shader in sight, Mesa writes them itself
+  glClearColor (0, 0, 0, 1);
+  glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glColor3f (1, 0, 0);
+  glBegin (GL_TRIANGLES);  glVertex2f (-1, -1);  glVertex2f (1, -1);  glVertex2f (-1, 1);  glEnd ();
+  glFinish ();
+  check (is (4, 4, 255, 0, 0) && is (W - 4, H - 4, 0, 0, 0), "a triangle covers one half");
+
+  glEnable (GL_DEPTH_TEST);
+  glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glColor3f (0, 1, 0);  rect (-0.5, -0.5, 0.5, 0.5, -0.5);            // near
+  glColor3f (0, 0, 1);  rect (-1, -1, 1, 1, 0.5);                     // far, and drawn later
+  glFinish ();
+  glDisable (GL_DEPTH_TEST);
+  check (is (W / 2, H / 2, 0, 255, 0) && is (2, 2, 0, 0, 255), "the depth test keeps the nearer surface");
+
+  glEnable (GL_BLEND);
+  glBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  glClear (GL_COLOR_BUFFER_BIT);
+  glColor4f (1, 1, 1, 0.5);  rect (-1, -1, 1, 1, 0);
+  glFinish ();
+  glDisable (GL_BLEND);
+  check (is (9, 9, 128, 128, 128), "half transparent white over black is grey");
+}
+
+static void test_texture (void) {
+  static const unsigned char tex[4 * 4] = { 255,0,0,255,  0,255,0,255,  0,0,255,255,  255,255,255,255 };      // 2 x 2 texels
+  GLuint t;
+  glGenTextures (1, &t);
+  glBindTexture (GL_TEXTURE_2D, t);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex);
+  glEnable (GL_TEXTURE_2D);
+  glColor3f (1, 1, 1);
+  glBegin (GL_QUADS);
+  glTexCoord2f (0, 0);  glVertex2f (-1, -1);   glTexCoord2f (1, 0);  glVertex2f (1, -1);
+  glTexCoord2f (1, 1);  glVertex2f (1, 1);     glTexCoord2f (0, 1);  glVertex2f (-1, 1);
+  glEnd ();
+  glFinish ();
+  glDisable (GL_TEXTURE_2D);
+  glDeleteTextures (1, &t);
+  check (is (5, 5, 255, 0, 0) && is (W - 5, 5, 0, 255, 0) && is (5, H - 5, 0, 0, 255) && is (W - 5, H - 5, 255, 255, 255), "a texture of four texels");
+}
+
+static GLuint shader (GLenum type, const char *text) {
+  GLuint s = glCreateShader (type);
+  GLint ok;
+  glShaderSource (s, 1, &text, 0);
+  glCompileShader (s);
+  glGetShaderiv (s, GL_COMPILE_STATUS, &ok);
+  if (!ok) { char log[500];  glGetShaderInfoLog (s, sizeof log, 0, log);  printf ("gltest: %s\n", log); }
+  return s;
+}
+
+static void test_shader (void) {                     // our own shaders: GLSL is compiled while the program runs
+  static const float corner[] = { -1, -1,  1, -1,  -1, 1,  1, 1 };
+  GLuint p = glCreateProgram (), vbo;
+  GLint ok;
+  glAttachShader (p, shader (GL_VERTEX_SHADER, "#version 120\nattribute vec2 at; varying vec2 v; void main () { v = at * 0.5 + 0.5; gl_Position = vec4 (at, 0.0, 1.0); }"));
+  glAttachShader (p, shader (GL_FRAGMENT_SHADER, "#version 120\nvarying vec2 v; uniform float blue; void main () { float s = 0.0; for (int i = 0; i < 4; i++) s += v.x * 0.25;"
+                                                 " gl_FragColor = vec4 (s, v.y, blue, 1.0); }"));
+  glBindAttribLocation (p, 0, "at");
+  glLinkProgram (p);
+  glGetProgramiv (p, GL_LINK_STATUS, &ok);
+  check (ok, "a GLSL program is compiled and linked");
+  glUseProgram (p);
+  glUniform1f (glGetUniformLocation (p, "blue"), 0.25);
+  glGenBuffers (1, &vbo);
+  glBindBuffer (GL_ARRAY_BUFFER, vbo);
+  glBufferData (GL_ARRAY_BUFFER, sizeof corner, corner, GL_STATIC_DRAW);
+  glEnableVertexAttribArray (0);
+  glVertexAttribPointer (0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+  glDrawArrays (GL_TRIANGLE_STRIP, 0, 4);
+  glFinish ();
+  glDisableVertexAttribArray (0);
+  glUseProgram (0);
+  glDeleteBuffers (1, &vbo);
+  glDeleteProgram (p);
+  check (is (W / 4, H / 2, 64, 128, 64) && is (3 * W / 4, H / 4, 192, 65, 64), "the shader's colours run from corner to corner");
+}
+
+int main (int argc, char **argv) {
+  struct timespec t0, t1;
+  OSMesaContext c = OSMesaCreateContextExt (OSMESA_RGBA, 24, 8, 0, NULL);
+  if (!c || !OSMesaMakeCurrent (c, pixels, GL_UNSIGNED_BYTE, W, H)) { puts ("gltest: no OpenGL context");  return 1; }
+  printf ("gltest: OpenGL %s\ngltest: renderer %s\n", glGetString (GL_VERSION), glGetString (GL_RENDERER));
+  glViewport (0, 0, W, H);
+  clock_gettime (CLOCK_MONOTONIC, &t0);
+  test_clear ();
+  if (argc < 2 || strcmp (argv[1], "clear") != 0) { test_fixed ();  test_texture ();  test_shader (); }
+  check (glGetError () == GL_NO_ERROR, "OpenGL reports no error");
+  clock_gettime (CLOCK_MONOTONIC, &t1);
+  OSMesaDestroyContext (c);
+  printf ("gltest: %d checks, %d failed, %ld ms\n", checks, failed, (long) ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000));
+  return failed != 0;
+}
+@
+
+
+[[vktest]] does the same for Vulkan, as far as it goes without shaders, and shows six pictures in a swapchain:
+
+<<libc/vktest.c>>=
+// Vulkan: what the driver says about itself, a picture in memory, and one on the screen (chapter "3D Graphics: Mesa" of lit/mesa.nw).
+//   vktest            clears an image and looks at the pixels (no shader: works with the model of the GPU, too)
+//   vktest screen     ... and shows pictures on the whole screen        vktest window     ... or in a window of the window server
+#define VK_NO_PROTOTYPES
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "mesa/ulixvk.h"
+#include "win.h"
+
+PFN_vkVoidFunction vkGetInstanceProcAddr (VkInstance instance, const char *name);
+static VkInstance instance;
+static VkPhysicalDevice gpu;
+static VkDevice device;
+static VkQueue queue;
+static VkCommandBuffer cmd;
+static int checks, failed;
+
+#define VK(name) ((PFN_##name) vkGetInstanceProcAddr (instance, #name))
+static int check (int ok, const char *what) { checks++;  if (!ok) failed++;  printf ("vktest: %-4s %s\n", ok ? "ok" : "FAIL", what);  return ok; }
+#define TRY(call) do { VkResult r_ = call;  if (r_ != VK_SUCCESS) { printf ("vktest: FAIL %s: %d\n", #call, r_);  exit (1); } } while (0)
+
+static void start (void) {
+  const char *iext[] = { "VK_KHR_surface", "VK_KHR_display" }, *dext[] = { "VK_KHR_swapchain" };
+  VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "vktest", .apiVersion = VK_API_VERSION_1_1 };
+  VkInstanceCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = 2, .ppEnabledExtensionNames = iext };
+  TRY (VK (vkCreateInstance) (&ii, NULL, &instance));
+  uint32_t n = 1;
+  VkResult r = VK (vkEnumeratePhysicalDevices) (instance, &n, &gpu);
+  if (r != VK_SUCCESS || n < 1) { printf ("vktest: no Vulkan device (%d)\n", r);  exit (2); }
+  VkPhysicalDeviceProperties p;
+  VK (vkGetPhysicalDeviceProperties) (gpu, &p);
+  VkPhysicalDeviceMemoryProperties mem;
+  VK (vkGetPhysicalDeviceMemoryProperties) (gpu, &mem);
+  printf ("vktest: %s, Vulkan %u.%u.%u, %u MByte\n", p.deviceName, VK_VERSION_MAJOR (p.apiVersion), VK_VERSION_MINOR (p.apiVersion), VK_VERSION_PATCH (p.apiVersion), (unsigned) (mem.memoryHeaps[0].size >> 20));
+  float one = 1;
+  VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one };
+  VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .enabledExtensionCount = 1, .ppEnabledExtensionNames = dext };
+  TRY (VK (vkCreateDevice) (gpu, &di, NULL, &device));
+  VK (vkGetDeviceQueue) (device, 0, 0, &queue);
+  VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
+  VkCommandPool pool;
+  TRY (VK (vkCreateCommandPool) (device, &pi, NULL, &pool));
+  VkCommandBufferAllocateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1 };
+  TRY (VK (vkAllocateCommandBuffers) (device, &ci, &cmd));
+}
+
+static void barrier (VkImage image, VkImageLayout from, VkImageLayout to) {
+  VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+    .oldLayout = from, .newLayout = to, .image = image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+  VK (vkCmdPipelineBarrier) (cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+static void begin (void) {
+  VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+  TRY (VK (vkBeginCommandBuffer) (cmd, &bi));
+}
+static void clear (VkImage image, float r, float g, float b, VkImageLayout after) {
+  VkClearColorValue colour = { .float32 = { r, g, b, 1 } };
+  VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+  barrier (image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  VK (vkCmdClearColorImage) (cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &all);
+  barrier (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, after);
+}
+static VkDeviceMemory memory (VkMemoryRequirements *m) {
+  VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = m->size };       // (this driver has one type of memory)
+  VkDeviceMemory mem;
+  TRY (VK (vkAllocateMemory) (device, &ai, NULL, &mem));
+  return mem;
+}
+
+#define W 200
+#define H 150
+static void in_memory (void) {                       // clear an image, copy it into a buffer, look
+  VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = { W, H, 1 }, .mipLevels = 1, .arrayLayers = 1,
+    .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+  VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = W * H * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+  VkImage image;  VkBuffer buffer;  VkMemoryRequirements m;  uint32_t *px;
+  TRY (VK (vkCreateImage) (device, &ii, NULL, &image));
+  VK (vkGetImageMemoryRequirements) (device, image, &m);
+  TRY (VK (vkBindImageMemory) (device, image, memory (&m), 0));
+  TRY (VK (vkCreateBuffer) (device, &bi, NULL, &buffer));
+  VK (vkGetBufferMemoryRequirements) (device, buffer, &m);
+  VkDeviceMemory mem = memory (&m);
+  TRY (VK (vkBindBufferMemory) (device, buffer, mem, 0));
+  TRY (VK (vkMapMemory) (device, mem, 0, VK_WHOLE_SIZE, 0, (void **) &px));
+  memset (px, 0x11, W * H * 4);
+  begin ();
+  clear (image, 1, 0.5, 0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { W, H, 1 } };
+  VK (vkCmdCopyImageToBuffer) (cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+  TRY (VK (vkEndCommandBuffer) (cmd));
+  VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+  VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+  VkFence fence;
+  TRY (VK (vkCreateFence) (device, &fi, NULL, &fence));
+  TRY (VK (vkQueueSubmit) (queue, 1, &si, fence));
+  check (VK (vkWaitForFences) (device, 1, &fence, VK_TRUE, 2000000000ull) == VK_SUCCESS, "the fence is signalled when the GPU is ready");
+  int wrong = 0;
+  for (int i = 0; i < W * H; i++) if (px[i] != 0xff0080ff && px[i] != 0xff007fff) wrong++;
+  if (wrong) printf ("vktest: %d of %d pixels are wrong, the first one is %08x\n", wrong, W * H, px[0]);
+  check (!wrong, "an image is cleared and copied into a buffer");
+}
+
+static void on_screen (int window) {
+  VkSurfaceKHR surface;
+  struct win *w = NULL;
+  if (window) {
+    if (win_connect ("vktest") || !(w = win_create (WP_K_NORMAL, WP_AUTO, WP_AUTO, 320, 240, "Vulkan"))) { check (0, "a window");  return; }
+    TRY (((PFN_vkCreateWindowSurfaceULIX) vkGetInstanceProcAddr (instance, "vkCreateWindowSurfaceULIX")) (instance, w, NULL, &surface));
+  } else {
+    uint32_t n = 1;
+    VkDisplayPropertiesKHR d = { 0 };
+    VkDisplayModePropertiesKHR m;
+    VK (vkGetPhysicalDeviceDisplayPropertiesKHR) (gpu, &n, &d);
+    if (!check (n == 1, "there is a display")) return;
+    TRY (VK (vkGetDisplayModePropertiesKHR) (gpu, d.display, &n, &m));
+    printf ("vktest: display %s, %u x %u\n", d.displayName, m.parameters.visibleRegion.width, m.parameters.visibleRegion.height);
+    VkDisplaySurfaceCreateInfoKHR si = { .sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR, .displayMode = m.displayMode, .transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+      .alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR, .imageExtent = m.parameters.visibleRegion };
+    TRY (VK (vkCreateDisplayPlaneSurfaceKHR) (instance, &si, NULL, &surface));
+  }
+  VkSurfaceCapabilitiesKHR caps;
+  TRY (VK (vkGetPhysicalDeviceSurfaceCapabilitiesKHR) (gpu, surface, &caps));
+  VkSwapchainCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface, .minImageCount = 2, .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+    .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, .imageExtent = caps.currentExtent, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR };
+  VkSwapchainKHR chain;
+  TRY (VK (vkCreateSwapchainKHR) (device, &ci, NULL, &chain));
+  VkImage images[2];
+  uint32_t n = 2;
+  TRY (VK (vkGetSwapchainImagesKHR) (device, chain, &n, images));
+  VkSemaphore ready, drawn;
+  VkSemaphoreCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+  TRY (VK (vkCreateSemaphore) (device, &si, NULL, &ready));
+  TRY (VK (vkCreateSemaphore) (device, &si, NULL, &drawn));
+  VkResult r = VK_SUCCESS;
+  int shown = 0;
+  for (; shown < 6 && r == VK_SUCCESS; shown++) {    // red, green, blue, and again: the last one stays
+    uint32_t i;
+    if ((r = VK (vkAcquireNextImageKHR) (device, chain, 1000000000ull, ready, VK_NULL_HANDLE, &i))) break;
+    begin ();
+    clear (images[i], shown % 3 == 0, shown % 3 == 1, shown % 3 == 2, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    TRY (VK (vkEndCommandBuffer) (cmd));
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo sub = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &ready, .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cmd,
+      .signalSemaphoreCount = 1, .pSignalSemaphores = &drawn };
+    TRY (VK (vkQueueSubmit) (queue, 1, &sub, VK_NULL_HANDLE));
+    VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &drawn, .swapchainCount = 1, .pSwapchains = &chain, .pImageIndices = &i };
+    r = VK (vkQueuePresentKHR) (queue, &pi);
+    TRY (VK (vkQueueWaitIdle) (queue));
+  }
+  if (r) printf ("vktest: picture %d: %d\n", shown, r);
+  check (shown == 6 && r == VK_SUCCESS, "six pictures through a swapchain");
+  if (w) check (w->pixels[0] << 8 == 0x0000ff00 && w->pixels[w->width * w->height - 1] << 8 == 0x0000ff00, "the last one, blue, is in the window");
+  printf ("vktest: showing the last picture\n");
+  fflush (stdout);
+  sleep (3);                                         // (time for a screen shot)
+  VK (vkDestroySwapchainKHR) (device, chain, NULL);
+  VK (vkDestroySurfaceKHR) (instance, surface, NULL);
+}
+
+int main (int argc, char **argv) {
+  start ();
+  in_memory ();
+  if (argc > 1) on_screen (strcmp (argv[1], "window") == 0);
+  VK (vkDeviceWaitIdle) (device);
+  printf ("vktest: %d checks, %d failed\n", checks, failed);
+  return failed != 0;
+}
+@
+

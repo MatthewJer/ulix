@@ -490,6 +490,7 @@ struct platform {
   u64 pci_cfg, pci_mem_pci, pci_mem_cpu, pci_mem_size;   // PCI Express: configuration space, window for the BARs (as the devices see it, as the cores see it, size); 0: no PCI (usb.nw)
   u64 fwcfg;                     // qemu's fw_cfg device (virt: 0x9020000), 0: none; the frame buffer "ramfb" is configured through it (ramfb.c)
   u64 mbox;                      // the mailbox of the VideoCore (frame buffer, clocks), 0: none (mbox.c, chapter "Screen")
+  u64 v3d;  int v3d_irq;         // the 3D part of the GPU of the Raspberry Pi 4, 0: none (v3d.c)
   int timer_irq;                 // INTID of the EL1 physical timer (a PPI)
   int ncpus;  u64 cpu_mpidr[MAX_CPUS];
   u64 cpu_release[MAX_CPUS];     // spin table: the address where the firmware's loop waits for the entry address of each CPU (0: none)
@@ -715,7 +716,7 @@ static u32 range_sum (u32 ino, u32 offset, u32 len, u32 piece, int *requests) {
 static void disk_test (void) {
   static u8 a[1024] __attribute__ ((aligned (16))), b[1024] __attribute__ ((aligned (16)));
   CHECK (blk_init () == 0, "virtio-blk device found and initialised");
-  CHECK (blk_capacity () == 131072, "capacity is 131072 sectors (64 MByte: the x86 image copied into a bigger file system by tools/minix_copy.py; ROOT_ZONES in the Makefile)");
+  CHECK (blk_capacity () == 131072 || blk_capacity () == 262144, "the disk has 64 MByte, or 128 with the 3D programs (the x86 image copied into a bigger file system by tools/minix_copy.py; ROOT_ZONES in the Makefile)");
 
   CHECK (blk_read (2, a, 2) == 0 && a[24] == 0x5A && a[25] == 0x4D, "superblock read, Minix v3 magic 0x4D5A (the extended format; its magic is at byte 24)");
   unsigned ninodes = a[0] | (a[1] << 8) | (a[2] << 16) | ((unsigned) a[3] << 24), firstdata = a[10] | (a[11] << 8);
@@ -800,6 +801,8 @@ static void console_main (void) {
   extern int net_init (void);
   extern void net_configure_from_command_line (void), dbg_init (void);      // DBG-HTTP: dbg_init
   dbg_init ();                                                              // DBG-HTTP: debug=http on the command line
+  extern void v3d_boot (void);
+  v3d_boot ();                                                    // the GPU of the Raspberry Pi 4 (chapter "The V3D GPU"): only its page table for now
   extern int usb_init (void);
   extern void fatfs_automount (void);
   usb_init ();                                                    // a USB keyboard and mouse, if the board has an xHCI controller (chapter "USB")

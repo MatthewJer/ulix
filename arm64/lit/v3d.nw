@@ -1,0 +1,1028 @@
+\chapter{The V3D GPU}
+\label{ch:v3d}
+
+The Raspberry Pi 4 has a graphics processor, a VideoCore VI, whose 3D part is called \emph{V3D} (version 4.2). This chapter is the kernel's side of 3D graphics: a small driver, and a
+model of the hardware for the tests. The big part, which turns the calls of OpenGL and Vulkan into programs for the GPU, is Mesa, and it is an ordinary library of user space
+(chapter~\ref{ch:mesa}).
+
+\section{Who does what}
+\label{sec:v3d:split}
+
+A program (through Mesa) prepares a picture completely by itself: it asks the kernel for memory that the GPU can reach, writes vertices, textures, compiled shaders and
+\emph{control lists} into it, and then asks the kernel to start the list. A control list is a program of a simple kind: a row of packets, each with a number in its first byte (``set the
+viewport'', ``draw 300 vertices'', ``store this tile''). A picture takes two lists:
+
+\begin{itemize}
+\item the \emph{binner list} (BCL) computes where every triangle lands and writes, for each tile of (say) 64 by 64 pixels, a list of the triangles that touch it;
+\item the \emph{render list} (RCL) then draws tile after tile in a small and very fast memory inside the GPU, and stores each finished tile.
+\end{itemize}
+
+The kernel understands neither triangles nor shaders. It has four jobs, the same as for the CPU: \emph{memory} (which frames the GPU sees at which address), \emph{protection} (it sees no others),
+\emph{scheduling} (one job after the other) and \emph{waiting} (a process sleeps until its job is done).
+
+\paragraph{The interface.} Mesa's driver was written for the kernel interface of Linux, ``DRM''. All of DRM is far too much for us, but what this one driver asks for is little, and its
+description (the header [[v3d_drm.h]] in Mesa) is under the MIT licence. So we take the calls as they are and Mesa stays unmodified. The device is \texttt{/dev/dri/renderD128}; the calls are [[ioctl]]s:
+
+\begin{tabular}{ll}
+[[GET_PARAM]] & which chip, which abilities \\
+[[CREATE_BO]], [[GEM_CLOSE]] & a new \emph{buffer object} (memory for the GPU), and give it back \\
+[[MMAP_BO]] & the offset with which [[mmap]] shows a buffer object to the program \\
+[[GET_BO_OFFSET]] & its address as the GPU sees it \\
+[[SUBMIT_CL]] & run a binner list and a render list \\
+[[SUBMIT_TFU]] & run the unit that converts textures \\
+[[SUBMIT_CSD]] & run a compute shader \\
+[[WAIT_BO]] & wait until no job uses the object
+\end{tabular}
+
+\paragraph{One simplification carries everything.} In Linux a job is only \emph{queued} by the call, and an elaborate system of fences tells who has to wait for whom. Our
+\texttt{SUBMIT} calls return \emph{when the job is done}. The calling thread sleeps meanwhile, so the CPU is free for others; what is lost is that a program could prepare the next picture while the GPU draws
+this one. For that the kernel needs no queues and no fences, [[WAIT_BO]] has nothing to do, and Mesa's fences become flags in user space ([[drm.c]], section~\ref{sec:mesa:drm}).
+
+\section{Buffer objects and the page table of the GPU}
+
+The V3D has an MMU of its own, simpler than that of the CPU: one table with a 32 bit entry for each 4 KByte page of a 4 GByte address space, thus 4 MByte in one piece. It is allocated at boot (later
+there may be no 1024 frames in a row), and only if there is a GPU. An entry is the frame number with two flags, \emph{valid} and \emph{writable}. An access to a page without a valid entry stops the job
+and interrupts the CPU: a program with a wild pointer cannot make the GPU overwrite the kernel.
+
+The page table is also our only record of which frames belong to a buffer object: the object itself is just a range of pages. All objects are in one list, sorted by address, and a new one goes into
+the first gap that is big enough. Page 0 stays empty, because the hardware takes some addresses of 0 for ``none''.
+
+All programs share the one address space, as they do under Linux. A program can only \emph{close} and \emph{map} its own objects, but a shader that is made for it could read the objects of another program. To separate
+them each client would need its own table of 4 MByte.
+
+The GPU does not look into the caches of the CPU. The frames of an object are therefore written back and dropped from the caches once, when they are allocated, and mapped uncached into the program (as
+the frame buffer is).
+
+<<v3d.h>>=
+#ifndef V3D_H
+#define V3D_H
+#include "ulix.h"
+
+// Where the parts are on a BCM2711, as the CPU sees them (the numbers of the device tree)
+#define V3D_HUB    0xFEC00000UL                   // the "hub": MMU, texture formatting unit
+#define V3D_CORE   0xFEC04000UL                   // the one "core": control lists, shader processors, caches
+#define V3D_ASB    0xFEC11000UL                   // the bridges between the V3D and the bus of the chip
+#define V3D_PM     0xFE100000UL                   // the power management
+
+<<v3d.h: registers>>
+<<v3d.h: the ioctls>>
+
+u32  v3dmodel_read (u64 reg);                     // v3dmodel.c: the GPU that is not there ("v3d=fake" on the command line)
+void v3dmodel_write (u64 reg, u32 value);
+void v3dmodel_init (u64 table_pa, int trace);
+#endif
+@
+
+The registers: names and numbers of the chip. There is no data sheet. They are facts taken from the MIT licensed files of Mesa and from the register names in the driver of Linux (no code was taken from there).
+
+<<v3d.h: registers>>=
+// hub
+#define HUB_AXICFG       (V3D_HUB + 0x000)
+#define HUB_UIFCFG       (V3D_HUB + 0x004)
+#define HUB_IDENT(n)     (V3D_HUB + 0x008 + 4 * (n))
+#define HUB_INT          (V3D_HUB + 0x050)         // + INT_STS and so on
+#define   HUB_INT_WRV    (1u << 5)                 //   write to a read-only page
+#define   HUB_INT_PTI    (1u << 4)                 //   page without a valid entry
+#define   HUB_INT_CAP    (1u << 3)                 //   address above the limit
+#define   HUB_INT_TFUC   (1u << 1)                 //   the texture unit has converted a picture
+#define   HUB_INT_BAD    (HUB_INT_WRV | HUB_INT_PTI | HUB_INT_CAP)
+#define TFU_SU           (V3D_HUB + 0x404)
+#define TFU_ICFG         (V3D_HUB + 0x408)         // writing it starts the unit
+#define TFU_IIA          (V3D_HUB + 0x40c)
+#define TFU_ICA          (V3D_HUB + 0x410)
+#define TFU_IIS          (V3D_HUB + 0x414)
+#define TFU_IUA          (V3D_HUB + 0x418)
+#define TFU_IOA          (V3D_HUB + 0x41c)
+#define TFU_IOS          (V3D_HUB + 0x420)
+#define TFU_COEF(n)      (V3D_HUB + 0x424 + 4 * (n))
+#define   TFU_ICFG_IOC   1u                        //   interrupt on completion
+#define MMUC_CONTROL     (V3D_HUB + 0x1000)        // the cache of the page table
+#define   MMUC_FLUSHING  4u
+#define   MMUC_FLUSH     2u
+#define   MMUC_ENABLE    1u
+#define MMU_CTL          (V3D_HUB + 0x1200)
+#define   MMU_ON         ((1u << 26) | (1u << 25) | (1u << 19) | (1u << 18) | (1u << 16) | (1u << 11) | (1u << 10) | 1u)   // all three errors: abort and interrupt
+#define   MMU_TLB_CLEARING (1u << 7)
+#define   MMU_TLB_CLEAR  (1u << 2)
+#define MMU_PT_PA_BASE   (V3D_HUB + 0x1204)
+#define MMU_ILLEGAL_ADDR (V3D_HUB + 0x1230)        // where a refused access goes instead
+#define   MMU_ILLEGAL_ON (1u << 31)
+#define MMU_VIO_ID       (V3D_HUB + 0x122c)
+#define MMU_VIO_ADDR     (V3D_HUB + 0x1234)        // the refused address, without its last 8 bits
+#define PTE_V3D_VALID    (1u << 28)
+#define PTE_V3D_WRITE    (1u << 29)
+#define PTE_V3D_PFN      0x00ffffffu
+// core
+#define CORE_IDENT(n)    (V3D_CORE + 0x000 + 4 * (n))
+#define CORE_MISCCFG     (V3D_CORE + 0x018)
+#define   MISCCFG_OVRTMUOUT 1u
+#define CORE_SLCACTL     (V3D_CORE + 0x024)
+#define CORE_L2TCACTL    (V3D_CORE + 0x030)
+#define   L2T_TMUWCF     (1u << 8)                 //   write out what the texture units still hold
+#define   L2T_FLUSH      1u                        //   write back and forget
+#define   L2T_CLEAN      5u                        //   write back
+#define   L2T_BUSY       1u
+#define CORE_L2TFLSTA    (V3D_CORE + 0x034)
+#define CORE_L2TFLEND    (V3D_CORE + 0x038)
+#define CORE_INT         (V3D_CORE + 0x050)
+#define   INT_CSDDONE    (1u << 7)
+#define   INT_OUTOMEM    (1u << 2)                 //   the binner needs more memory for its lists
+#define   INT_FLDONE     (1u << 1)                 //   binner list done
+#define   INT_FRDONE     (1u << 0)                 //   render list done
+// both have the same six interrupt registers
+#define INT_STS          0x00
+#define INT_CLR          0x08
+#define INT_MSK_SET      0x10                      // 1: do not interrupt
+#define INT_MSK_CLR      0x14                      // 1: interrupt
+#define CLE_CT0CA        (V3D_CORE + 0x110)        // where the control list is just now
+#define CLE_CT1CA        (V3D_CORE + 0x114)
+#define CLE_CT0QTS       (V3D_CORE + 0x15c)        // the tile state array
+#define   CT0QTS_ENABLE  2u
+#define CLE_CT0QBA       (V3D_CORE + 0x160)        // start and end of the binner list; writing the end starts it
+#define CLE_CT1QBA       (V3D_CORE + 0x164)        // ... of the render list
+#define CLE_CT0QEA       (V3D_CORE + 0x168)
+#define CLE_CT1QEA       (V3D_CORE + 0x16c)
+#define CLE_CT0QMA       (V3D_CORE + 0x170)        // memory for the lists that the binner writes: address, size
+#define CLE_CT0QMS       (V3D_CORE + 0x174)
+#define PTB_BPOA         (V3D_CORE + 0x308)        // ... and more of it, when it ran out
+#define PTB_BPOS         (V3D_CORE + 0x30c)
+#define CSD_CFG(n)       (V3D_CORE + 0x904 + 4 * (n))      // a compute job; writing number 0 starts it
+#define CORE_ERR_STAT    (V3D_CORE + 0xf20)
+// power
+#define PM_GRAFX         (V3D_PM + 0x10c)
+#define   PM_PASSWORD    0x5a000000u
+#define   PM_V3DRSTN     (1u << 6)                 //   0: the V3D is held in reset
+#define ASB_V3D_S        (V3D_ASB + 0x08)
+#define ASB_V3D_M        (V3D_ASB + 0x0c)
+#define   ASB_REQ_STOP   1u
+#define   ASB_ACK        2u
+@
+
+The arguments of the calls have the layout of [[v3d_drm.h]]. A test of the host compares the two (section~\ref{sec:v3d:tests}).
+
+<<v3d.h: the ioctls>>=
+enum { V3D_NR_GEM_CLOSE = 0x09, V3D_NR_SUBMIT_CL = 0x40, V3D_NR_WAIT_BO, V3D_NR_CREATE_BO, V3D_NR_MMAP_BO, V3D_NR_GET_PARAM, V3D_NR_GET_BO_OFFSET, V3D_NR_SUBMIT_TFU, V3D_NR_SUBMIT_CSD };
+struct v3d_gem_close     { u32 handle, pad; };
+struct v3d_submit_cl     { u32 bcl_start, bcl_end, rcl_start, rcl_end, in_sync_bcl, in_sync_rcl, out_sync, qma, qms, qts;  u64 bo_handles;  u32 bo_handle_count, flags, perfmon_id, pad;  u64 extensions; };
+struct v3d_wait_bo       { u32 handle, pad;  u64 timeout_ns; };
+struct v3d_create_bo     { u32 size, flags, handle, offset; };
+struct v3d_mmap_bo       { u32 handle, flags;  u64 offset; };
+struct v3d_get_param     { u32 param, pad;  u64 value; };
+struct v3d_get_bo_offset { u32 handle, offset; };
+struct v3d_submit_tfu    { u32 icfg, iia, iis, ica, iua, ioa, ios, coef[4], bo_handles[4], in_sync, out_sync, flags;  u64 extensions;  u32 v71[2]; };
+struct v3d_submit_csd    { u32 cfg[7], coef[4], pad0;  u64 bo_handles;  u32 bo_handle_count, in_sync, out_sync, perfmon_id;  u64 extensions;  u32 flags, pad; };
+union  v3d_args { struct v3d_gem_close gem_close;  struct v3d_submit_cl cl;  struct v3d_wait_bo wait;  struct v3d_create_bo create;  struct v3d_mmap_bo mmap;
+                  struct v3d_get_param param;  struct v3d_get_bo_offset offset;  struct v3d_submit_tfu tfu;  struct v3d_submit_csd csd; };
+@
+
+\section{The driver}
+
+<<v3d.c>>=
+#include "ulix.h"
+#include "plat.h"
+#include "delay.h"
+#include "cache.h"
+#include "v3d.h"
+
+#define E_IO    5
+#define E_NOMEM 12
+#define E_INVAL 22
+#define FS_DRM  8                                  // the file system number of an open /dev/dri/renderD128 (named shared memory is 7)
+
+extern u64  arch_ram_frames (void);
+extern int  mbox_property (u32 *buf);
+extern void gic_enable (int irq);
+extern const char *plat_cmdline (void);
+extern void kill_hold_inc (void), kill_hold_dec (void);        // smp.c: a signal waits until the thread leaves the kernel
+extern void gpu_enter (void), gpu_leave (void), gpu_sleep (void), gpu_wake (void);      // v3dsys.c
+
+int v3d_irq = 0;                                   // for irq.c; 0: none
+static int fake;                                   // the GPU is the model of v3dmodel.c
+
+// every access to the hardware goes through these two
+static u32  rd (u64 reg)            { return fake ? v3dmodel_read (reg) : *(volatile u32 *) (KERNEL_VA + reg); }
+static void wr (u64 reg, u32 value) { if (fake) v3dmodel_write (reg, value);  else { __asm__ volatile ("dsb sy");  *(volatile u32 *) (KERNEL_VA + reg) = value; } }
+
+static int wait_clear (u64 reg, u32 bits, const char *what) {              // the short waits of the hardware: at most 1 ms
+  for (int us = 0; us < 1000; us++) { if (!(rd (reg) & bits)) return 0;  delay_us (1); }
+  printf ("v3d: %s: register 0x%lx stays 0x%x\n", what, reg, rd (reg));
+  return -1;
+}
+
+<<v3d.c: buffer objects>>
+<<v3d.c: power>>
+<<v3d.c: jobs>>
+<<v3d.c: the device>>
+@
+
+<<v3d.c: buffer objects>>=
+#define PT_PAGES 1024                              // the page table: 4 MByte,
+#define V3D_PAGES (1u << 20)                       // an entry for each page of 4 GByte
+#define MAX_BO   8192
+#define MAX_CLIENT 32
+
+static volatile u32 *table;                        // (used with the caches off for the GPU's sake: see pte_set)
+static u64 table_pa, scratch_pa;                   // scratch: a page that takes the accesses that were refused
+static struct bo { u32 page, pages;  short next, client; } bos[MAX_BO];    // number 0 is the empty page 0 and the head of the list, sorted by page. client -1: free entry
+static struct { int refs; } clients[MAX_CLIENT];   // one for each open () of the device
+#define KERNEL_CLIENT MAX_CLIENT                   // the owner of the memory that the binner asks for
+static int tlb_old;                                // the table has changed since the GPU's TLB was cleared
+
+static void pte_set (u32 page, u32 count) {        // entries were changed: write them back to where the GPU reads
+  cache_clean ((const void *) &table[page], count * 4);
+  tlb_old = 1;
+}
+
+static struct bo *bo_of (int client, u32 handle) { return handle > 0 && handle < MAX_BO && bos[handle].client == client ? &bos[handle] : 0; }
+
+static void bo_free (int h) {
+  struct bo *b = &bos[h];
+  int prev = 0;
+  while (bos[prev].next != h) prev = bos[prev].next;
+  for (u32 p = b->page; p < b->page + b->pages; p++)
+    if (table[p]) { free_frame ((u64) (table[p] & PTE_V3D_PFN) << 12);  table[p] = 0; }        // (a program that still maps the frame has a reference of its own)
+  pte_set (b->page, b->pages);
+  bos[prev].next = b->next;
+  b->client = -1;
+}
+
+static int bo_create (int client, u32 size) {      // the number of the new object, or minus an error number
+  u32 pages = (size + 4095UL) >> 12;
+  if (!pages) return -E_INVAL;
+  if (pages > ((long) arch_ram_frames () - frames_in_use) / 2) return -E_NOMEM;       // never more than half of what is free
+  int h = 1, prev = 0;
+  while (h < MAX_BO && bos[h].client != -1) h++;
+  if (h == MAX_BO) return -E_NOMEM;
+  while (bos[prev].next && bos[bos[prev].next].page - (bos[prev].page + bos[prev].pages) < pages) prev = bos[prev].next;        // the first gap that is big enough
+  u32 page = bos[prev].page + bos[prev].pages;
+  if (page + pages > V3D_PAGES) return -E_NOMEM;
+  bos[h] = (struct bo) { .page = page, .pages = pages, .next = bos[prev].next, .client = client };
+  bos[prev].next = h;
+  for (u32 p = page; p < page + pages; p++) {
+    u64 pa = alloc_frame_try ();                   // zeroed; may sleep, while a page is swapped out
+    if (!pa) { bo_free (h);  return -E_NOMEM; }
+    cache_flush_inval (KVA (pa), 4096);
+    table[p] = (u32) (pa >> 12) | PTE_V3D_VALID | PTE_V3D_WRITE;
+  }
+  pte_set (page, pages);
+  return h;
+}
+@
+
+\subsection{Power}
+
+After a cold start the V3D is off, and a read of its registers does not fail, it stops the whole computer: the bus waits for an answer for ever. So the order matters, and nothing is touched at boot: the GPU is
+switched on when a program opens the device for the first time. If it goes wrong, it goes wrong there, and Ulix without 3D is not affected. Each step is announced before it is made: the last line on
+the screen names the step that did not return.
+
+\begin{enumerate}
+\item Ask the firmware (mailbox, chapter~\ref{ch:video}) for the power domain of the V3D and for its clock, at the highest rate it allows.
+\item Release the reset line, bit [[V3DRSTN]] of the power management. Its registers take a write only with a password in the upper byte.
+\item Open the two bridges to the bus, one for each direction: take back the request to stop and wait until the acknowledgement is gone.
+\item Read the identification: the letters ``V3D'' and the version.
+\end{enumerate}
+
+[[power (0)]] goes the way back. Off and on again is also the only reliable reset, which we need when a job does not end.
+
+<<v3d.c: power>>=
+static int powered;                                // 1: ready; 0: off (or never on); -1: there is no use in trying
+
+static u32 firmware (u32 tag, u32 id, u32 value, int say) {             // a mailbox message with two values; returns the second one of the answer
+  static u32 msg[9] __attribute__ ((aligned (64)));
+  int n = tag == 0x00038002 ? 3 : 2;               // (setting a clock rate has a third value, "do not touch the turbo setting": 0)
+  msg[0] = 4 * (6 + n);  msg[1] = 0;  msg[2] = tag;  msg[3] = 4 * n;  msg[4] = 0;  msg[5] = id;  msg[6] = value;  msg[7] = 0;  msg[8] = 0;
+  int r = mbox_property (msg);
+  if (say) printf ("v3d: firmware tag 0x%x (%u, %u): %s, %u\n", tag, id, value, r ? "no answer" : "ok", msg[6]);
+  return r ? 0 : msg[6];
+}
+
+static int bridge (u64 reg, int open) {
+  wr (reg, PM_PASSWORD | ((rd (reg) & 0xffffff & ~ASB_REQ_STOP) | (open ? 0 : ASB_REQ_STOP)));
+  for (int us = 0; us < 100; us++) { if (((rd (reg) & ASB_ACK) == 0) == open) return 0;  delay_us (1); }
+  printf ("v3d: the bridge 0x%lx does not %s (0x%x)\n", reg, open ? "open" : "close", rd (reg));
+  return -1;
+}
+
+static void reset_line (int run) { wr (PM_GRAFX, PM_PASSWORD | ((rd (PM_GRAFX) & 0xffffff & ~PM_V3DRSTN) | (run ? PM_V3DRSTN : 0)));  delay_us (5); }
+
+static int mmu_flush (void) {                      // the GPU forgets the page table entries that it knows
+  wr (MMUC_CONTROL, MMUC_FLUSH | MMUC_ENABLE);
+  if (wait_clear (MMUC_CONTROL, MMUC_FLUSHING, "flush of the MMU cache")) return -1;
+  wr (MMU_CTL, MMU_ON | MMU_TLB_CLEAR);
+  if (wait_clear (MMU_CTL, MMU_TLB_CLEARING, "flush of the TLB")) return -1;
+  tlb_old = 0;
+  return 0;
+}
+
+static int power (int on) {
+  static int said;                                 // the steps are shown once
+  if (!on) {
+    powered = 0;
+    if (bridge (ASB_V3D_S, 0) | bridge (ASB_V3D_M, 0)) return -1;
+    reset_line (0);
+    return 0;
+  }
+  if (!fake) {
+    firmware (0x00038030, 10, 1, !said);           // SET_DOMAIN_STATE: V3D on
+    firmware (0x00038001, 5, 1, !said);            // SET_CLOCK_STATE: clock 5 is the V3D
+    u32 rate = firmware (0x00030004, 5, 0, !said); // GET_MAX_CLOCK_RATE
+    if (rate) firmware (0x00038002, 5, rate, !said);
+  }
+  if (!said) printf ("v3d: reset line, PM_GRAFX 0x%x\n", rd (PM_GRAFX));
+  reset_line (1);
+  if (!said) printf ("v3d: bridges, 0x%x 0x%x\n", rd (ASB_V3D_M), rd (ASB_V3D_S));
+  if (bridge (ASB_V3D_M, 1) || bridge (ASB_V3D_S, 1)) return -1;
+  if (!said) printf ("v3d: identification\n");
+  int before = faults;
+  expect_fault = 1;
+  u32 id = rd (CORE_IDENT (0)), rev = rd (CORE_IDENT (1));
+  __asm__ volatile ("dsb sy; isb");
+  expect_fault = 0;
+  if (faults != before || (id & 0xffffff) != 0x443356 || id >> 24 != 4 || (rev & 15) != 2) {      // "V3D", version 4.2
+    printf ("v3d: no V3D 4.2 here: identification 0x%x 0x%x\n", id, rev);
+    return -1;
+  }
+  if (!said) printf ("v3d: V3D %u.%u, %u shader processors%s\n", id >> 24, rev & 15, ((rev >> 4) & 15) * ((rev >> 8) & 15), fake ? " (a model, no hardware)" : "");
+  said = 1;
+  wr (CORE_MISCCFG, MISCCFG_OVRTMUOUT);
+  wr (CORE_L2TFLSTA, 0);  wr (CORE_L2TFLEND, ~0u);                         // a cache flush means the whole cache
+  wr (MMU_PT_PA_BASE, table_pa >> 12);
+  wr (MMU_ILLEGAL_ADDR, (u32) (scratch_pa >> 12) | MMU_ILLEGAL_ON);
+  if (mmu_flush ()) return -1;                                             // (switches the MMU on)
+  const u32 core = INT_OUTOMEM | INT_FLDONE | INT_FRDONE | INT_CSDDONE, hub = HUB_INT_BAD | HUB_INT_TFUC;
+  wr (CORE_INT + INT_CLR, ~0u);  wr (CORE_INT + INT_MSK_SET, ~core);  wr (CORE_INT + INT_MSK_CLR, core);
+  wr (HUB_INT + INT_CLR, ~0u);   wr (HUB_INT + INT_MSK_SET, ~hub);    wr (HUB_INT + INT_MSK_CLR, hub);
+  powered = 1;
+  return 0;
+}
+@
+
+\subsection{Jobs}
+
+One job runs at a time, and one thread is responsible for it: the one that made the call. It takes the GPU ([[gpu_enter]]), starts the job and sleeps in [[gpu_queue]]. The interrupt handler does as little as possible: it collects the
+interrupt bits in [[events]] and wakes the queue. The thread also wakes at every timer tick, collects the bits itself and looks at the time. So a lost interrupt costs at most 10 ms, and a job that does not end is noticed (after
+2 seconds: the GPU is reset, and the program gets [[EIO]]).
+
+There is a third reason to wake up: the binner writes its lists into memory that Mesa had to guess the size of, and when that is full, the GPU asks for more and waits ([[INT_OUTOMEM]]). Allocating memory may mean to swap a page out, which an interrupt
+handler cannot do; the thread can. The extra memory is freed when the picture is done.
+
+A signal does not end this sleep (state [[TSTATE_LOCKED]], and [[kill_hold_inc]] puts a deadly signal off): a program must not disappear, and its memory with it, while the GPU still writes there.
+
+<<v3d.c: jobs>>=
+static volatile u32 core_events, hub_events;       // the interrupt bits that arrived since the start of the job
+
+static void collect (void) {
+  u32 c = rd (CORE_INT + INT_STS), h = rd (HUB_INT + INT_STS);
+  if (c) wr (CORE_INT + INT_CLR, c);
+  if (h) wr (HUB_INT + INT_CLR, h);
+  core_events |= c;  hub_events |= h;
+}
+void v3d_interrupt (void) { if (powered == 1) collect ();  gpu_wake (); }      // irq.c
+
+static u64 now_us (void) {
+  u64 count, freq;
+  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (count));
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+  return count / freq * 1000000 + count % freq * 1000000 / freq;
+}
+
+#define SPILL      (256 * 1024)                    // more memory for the binner, in pieces of this size
+#define MAX_SPILL  64
+static int spill[MAX_SPILL], spills;
+
+static int give_memory (void) {
+  int h = spills < MAX_SPILL ? bo_create (KERNEL_CLIENT, SPILL) : -E_NOMEM;
+  if (h < 0) { printf ("v3d: no memory for the lists of the binner\n");  return h; }
+  spill[spills++] = h;
+  if (mmu_flush ()) return -E_IO;
+  wr (PTB_BPOA, bos[h].page << 12);
+  wr (PTB_BPOS, SPILL);
+  return 0;
+}
+
+// sleep until one of the bits has arrived
+static int wait_for (u32 core, u32 hub, const char *what) {
+  u64 start = now_us ();
+  for (;;) {
+    collect ();
+    if (hub_events & HUB_INT_BAD) {
+      printf ("v3d: %s: refused access (0x%x) at address 0x%x, unit %u\n", what, hub_events, rd (MMU_VIO_ADDR) << 8, rd (MMU_VIO_ID));
+      return -E_IO;
+    }
+    if (core_events & INT_OUTOMEM) {
+      core_events &= ~INT_OUTOMEM;
+      int r = give_memory ();
+      if (r) return r;
+    }
+    if ((core_events & core) | (hub_events & hub)) return 0;
+    u64 t = now_us () - start;
+    if (t > 2000000) {
+      printf ("v3d: %s does not end: lists at 0x%x and 0x%x, error status 0x%x\n", what, rd (CLE_CT0CA), rd (CLE_CT1CA), rd (CORE_ERR_STAT));
+      return -E_IO;
+    }
+    if (t < 20) continue;                          // very short jobs are not worth a change of threads
+    gpu_sleep ();
+  }
+}
+
+static void caches_invalidate (void) {             // the GPU forgets what it has read before: the program has changed the memory since
+  wr (CORE_L2TCACTL, L2T_FLUSH);
+  wr (CORE_SLCACTL, 0x0f0f0f0f);                   // the four small caches: textures (2), uniforms, instructions
+}
+static int caches_clean (void) {                   // what shaders have written goes to memory
+  if (wait_clear (CORE_L2TCACTL, L2T_BUSY, "cache")) return -1;            // (a clean during a flush would be lost)
+  wr (CORE_L2TCACTL, L2T_TMUWCF);
+  if (wait_clear (CORE_L2TCACTL, L2T_TMUWCF, "write combiner")) return -1;
+  wr (CORE_L2TCACTL, L2T_CLEAN);
+  return wait_clear (CORE_L2TCACTL, L2T_BUSY, "cache");
+}
+
+static int run_cl (const struct v3d_submit_cl *a) {
+  int r;
+  if (a->bcl_start != a->bcl_end) {
+    caches_invalidate ();
+    if (a->qma) { wr (CLE_CT0QMA, a->qma);  wr (CLE_CT0QMS, a->qms); }
+    if (a->qts) wr (CLE_CT0QTS, CT0QTS_ENABLE | a->qts);
+    wr (CLE_CT0QBA, a->bcl_start);
+    wr (CLE_CT0QEA, a->bcl_end);
+    if ((r = wait_for (INT_FLDONE, 0, "binner list"))) return r;
+  }
+  caches_invalidate ();
+  wr (CLE_CT1QBA, a->rcl_start);
+  wr (CLE_CT1QEA, a->rcl_end);
+  return wait_for (INT_FRDONE, 0, "render list");
+}
+
+static int run_tfu (const struct v3d_submit_tfu *a) {
+  wr (TFU_IIA, a->iia);  wr (TFU_IIS, a->iis);  wr (TFU_ICA, a->ica);  wr (TFU_IUA, a->iua);  wr (TFU_IOA, a->ioa);  wr (TFU_IOS, a->ios);
+  for (int i = 0; i < 4; i++) wr (TFU_COEF (i), a->coef[i]);
+  wr (TFU_ICFG, a->icfg | TFU_ICFG_IOC);
+  return wait_for (0, HUB_INT_TFUC, "texture unit");
+}
+
+static int run_csd (const struct v3d_submit_csd *a) {
+  caches_invalidate ();
+  for (int i = 1; i < 7; i++) wr (CSD_CFG (i), a->cfg[i]);
+  wr (CSD_CFG (0), a->cfg[0]);
+  return wait_for (INT_CSDDONE, 0, "compute job");
+}
+
+static int run (int nr, const union v3d_args *a) {
+  gpu_enter ();
+  int r = powered == 1 || power (1) == 0 ? 0 : -E_IO;
+  if (!r && tlb_old && mmu_flush ()) r = -E_IO;
+  if (!r) {
+    core_events = hub_events = 0;
+    r = nr == V3D_NR_SUBMIT_CL ? run_cl (&a->cl) : nr == V3D_NR_SUBMIT_TFU ? run_tfu (&a->tfu) : run_csd (&a->csd);
+    if (!r && caches_clean ()) r = -E_IO;
+    if (r) { printf ("v3d: reset\n");  power (0);  power (1); }           // the job is given up; the GPU must not go on with it
+  }
+  while (spills > 0) bo_free (spill[--spills]);
+  gpu_leave ();
+  return r;
+}
+@
+
+Sleeping needs the scheduler of the book, whose header does not go together with the one of the drivers. So these few lines are a file of their own.
+
+<<v3dsys.c>>=
+#include "ulix-api.h"
+
+extern void arch_resign (void);
+extern void kill_hold_inc (void), kill_hold_dec (void);        // smp.c
+
+static blocked_queue gpu_queue;                    // who waits for the end of a job, or for the GPU
+static int gpu_owner;                              // the thread that uses the GPU, 0: nobody
+
+void gpu_wake (void)  { while (gpu_queue.next) deblock (gpu_queue.next, &gpu_queue); }         // from the interrupts of the GPU and of the timer: everybody looks again
+void gpu_sleep (void) { block (&gpu_queue, TSTATE_LOCKED);  arch_resign (); }
+
+void gpu_enter (void) {
+  kill_hold_inc ();
+  while (gpu_owner) gpu_sleep ();
+  gpu_owner = current_task;
+}
+void gpu_leave (void) { gpu_owner = 0;  gpu_wake ();  kill_hold_dec (); }
+@
+
+\subsection{The device}
+
+A descriptor of file system number 8 is one \emph{client}. [[dup]] and [[fork]] make one more descriptor of the same client (Mesa uses [[dup]], and its buffer objects have to stay the same); when the last one is closed, the objects of
+the client are freed. That needs the GPU to be idle, because a job of the same client may still run: so [[v3d_close]] takes it, too.
+
+[[v3d_ioctl]] gets a copy of the arguments: [[linux_ioctl]] has copied them, and copies the answer back.
+
+<<v3d.c: the device>>=
+int is_v3d (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_DRM; }
+
+static int has_word (const char *p, const char *w) { while (*w && *p == *w) { p++;  w++; }  return !*w; }
+
+void v3d_boot (void) {                             // kmain and the book's start: is there a GPU? Nothing is switched on yet
+  for (const char *p = plat_cmdline (); *p; p++) if (has_word (p, "v3d=fake")) fake = 1;  else if (has_word (p, "v3d=trace")) fake = 2;
+  if (!fake && plat.v3d != V3D_HUB) return;        // (the addresses in v3d.h are those of the BCM2711)
+  table_pa = alloc_frames_contig (PT_PAGES);  table = KVA (table_pa);
+  scratch_pa = alloc_frames_contig (1);
+  cache_flush_inval (KVA (table_pa), PT_PAGES * 4096UL);
+  for (int i = 1; i < MAX_BO; i++) bos[i].client = -1;
+  bos[0] = (struct bo) { .page = 0, .pages = 1, .next = 0, .client = KERNEL_CLIENT };
+  if (fake) v3dmodel_init (table_pa, fake == 2);
+  else if (plat.v3d_irq) { v3d_irq = plat.v3d_irq;  gic_enable (v3d_irq); }
+  printf ("v3d: %s, interrupt %d; it is switched on when a program opens /dev/dri/renderD128\n", fake ? "a model of the GPU" : "GPU found", v3d_irq);
+}
+
+int v3d_open (void) {                              // the descriptor, or -1
+  if (!table || powered < 0) return -1;
+  gpu_enter ();
+  if (!powered && power (1)) powered = -1;         // (a second attempt would not be better)
+  gpu_leave ();
+  if (powered != 1) return -1;
+  for (int c = 0; c < MAX_CLIENT; c++) if (!clients[c].refs) { clients[c].refs = 1;  return (FS_DRM << 8) | c; }
+  return -1;
+}
+int v3d_reopen (int gfd) { clients[gfd & 0xff].refs++;  return gfd; }
+int v3d_close (int gfd) {
+  int c = gfd & 0xff;
+  if (--clients[c].refs > 0) return 0;
+  clients[c].refs = 1;                             // (nobody else gets the number while we may sleep)
+  gpu_enter ();
+  for (int h = 1; h < MAX_BO; h++) if (bos[h].client == c) bo_free (h);
+  gpu_leave ();
+  clients[c].refs = 0;
+  return 0;
+}
+
+// mmap: the frame at this offset (the address in the GPU's address space), 0 if it is not in an object of this client
+u64 v3d_frame (int gfd, u64 off) {
+  u32 page = off >> 12;
+  if (off >> 32) return 0;
+  for (int h = bos[0].next; h && bos[h].page <= page; h = bos[h].next)
+    if (page < bos[h].page + bos[h].pages) return bos[h].client == (gfd & 0xff) ? (u64) (table[page] & PTE_V3D_PFN) << 12 : 0;
+  return 0;
+}
+
+static long get_param (struct v3d_get_param *p) {
+  const u64 reg[] = { HUB_UIFCFG, HUB_IDENT (1), HUB_IDENT (2), HUB_IDENT (3), CORE_IDENT (0), CORE_IDENT (1), CORE_IDENT (2) };
+  if (p->param < 7) { p->value = rd (reg[p->param]);  return 0; }
+  if (p->param > 14) return -E_INVAL;
+  p->value = p->param <= 9 || p->param == 11;      // yes: TFU, CSD, CACHE_FLUSH, MULTISYNC_EXT; no: performance counters, CPU queue, big pages
+  return 0;
+}
+
+int v3d_ioctl_size (int nr) {                      // the size of the arguments, 0: no such call
+  switch (nr) {
+    case V3D_NR_GEM_CLOSE:     return sizeof (struct v3d_gem_close);
+    case V3D_NR_SUBMIT_CL:     return sizeof (struct v3d_submit_cl);
+    case V3D_NR_WAIT_BO:       return sizeof (struct v3d_wait_bo);
+    case V3D_NR_CREATE_BO:     return sizeof (struct v3d_create_bo);
+    case V3D_NR_MMAP_BO:       return sizeof (struct v3d_mmap_bo);
+    case V3D_NR_GET_PARAM:     return sizeof (struct v3d_get_param);
+    case V3D_NR_GET_BO_OFFSET: return sizeof (struct v3d_get_bo_offset);
+    case V3D_NR_SUBMIT_TFU:    return sizeof (struct v3d_submit_tfu);
+    case V3D_NR_SUBMIT_CSD:    return sizeof (struct v3d_submit_csd);
+  }
+  return 0;
+}
+
+long v3d_ioctl (int gfd, int nr, void *args) {     // 0, or minus an error number
+  union v3d_args *a = args;
+  int client = gfd & 0xff;
+  struct bo *b;
+  switch (nr) {
+    case V3D_NR_GET_PARAM: return get_param (&a->param);
+    case V3D_NR_CREATE_BO: {
+      kill_hold_inc ();
+      int h = bo_create (client, a->create.size);
+      kill_hold_dec ();
+      if (h < 0) return h;
+      a->create.handle = h;  a->create.offset = bos[h].page << 12;
+      return 0;
+    }
+    case V3D_NR_GEM_CLOSE:
+      if (!bo_of (client, a->gem_close.handle)) return -E_INVAL;
+      gpu_enter ();
+      if ((b = bo_of (client, a->gem_close.handle))) bo_free (a->gem_close.handle);      // (looked up again: we may have slept)
+      gpu_leave ();
+      return 0;
+    case V3D_NR_MMAP_BO:
+      if (!(b = bo_of (client, a->mmap.handle))) return -E_INVAL;
+      a->mmap.offset = (u64) b->page << 12;
+      return 0;
+    case V3D_NR_GET_BO_OFFSET:
+      if (!(b = bo_of (client, a->offset.handle))) return -E_INVAL;
+      a->offset.offset = b->page << 12;
+      return 0;
+    case V3D_NR_WAIT_BO: return bo_of (client, a->wait.handle) ? 0 : -E_INVAL;      // a job is over when its call returns
+    case V3D_NR_SUBMIT_CL: case V3D_NR_SUBMIT_TFU: case V3D_NR_SUBMIT_CSD: return run (nr, a);
+  }
+  return -E_INVAL;
+}
+@
+
+\subsection{Where it is connected}
+
+The other chapters have one or two lines for the GPU each: [[dt.c]] finds the node \texttt{brcm,2711-v3d} in the device tree (its status is ``disabled'' unless \texttt{config.txt} loads the graphics driver for Linux; we do not
+care, because we switch the GPU on ourselves), [[irq.c]] calls [[v3d_interrupt]] and, at each tick, [[gpu_wake]], [[pipes.c]] knows the name of the device and the new kind of descriptor, and [[linux_abi.c]] has the [[ioctl]] and the [[mmap]].
+
+\section{A GPU that is not there}
+\label{sec:v3d:model}
+
+QEMU has no V3D, not even in its Raspberry Pi. To test the driver without a board there is a model, as for the Wi-Fi chip (section~\ref{src:fakechip.c}): with \texttt{v3d=fake} on the kernel command line every access to a register goes to [[v3dmodel.c]].
+It is as strict as we know how to make it, for its purpose is to find mistakes:
+
+\begin{itemize}
+\item It has power, a reset line and bridges. An access while they are off is reported as what it would be on the board: \emph{the end}.
+\item All memory accesses go through the page table that the driver has built, and a missing or read-only page gives the interrupt of the MMU.
+\item It walks through the control lists, packet by packet, and knows the length of each. It checks that a binner list ends in a flush and a render list in its end mark; otherwise the job never ends, as on the hardware.
+\item A job takes a millisecond, so that the driver really sleeps.
+\item If there are triangles in the binner list, the binner once runs out of memory, so that this case is tested, too.
+\end{itemize}
+
+What does it draw? \emph{No triangles}: for those it would have to execute the machine code of the shaders, and that would be a project of its own. But the tile memory works: clearing it, loading a tile from a picture, storing it, in all the arrangements in memory that the GPU
+uses (straight lines, and the ``UIF'' format of nested blocks). So [[glClear]] and copies give real pixels, and they pass through the whole way from the program through Mesa, the kernel, the MMU, and back.
+
+It is a model of what we believe about the hardware, and not a proof that the belief is right.
+
+<<v3dmodel.c>>=
+#include "ulix.h"
+#include "v3d.h"
+
+<<v3dmodel.c: state>>
+<<v3dmodel.c: memory>>
+<<v3dmodel.c: tiles>>
+<<v3dmodel.c: control lists>>
+<<v3dmodel.c: registers>>
+@
+
+<<v3dmodel.c: state>>=
+static struct model {
+  u32 pm, asb_s, asb_m;                            // power
+  u32 hub[2], core[2];                             // interrupt status, mask
+  u32 mmu_ctl, pt_base, vio;
+  u32 bcl, rcl, qma, qms, bpoa;
+  u32 due_core, due_hub;  u64 due;                 // these interrupt bits appear at this time
+  int broken;                                      // the job in work met an error: it does not end
+} m = { .asb_s = ASB_REQ_STOP | ASB_ACK, .asb_m = ASB_REQ_STOP | ASB_ACK };
+static volatile u32 *mtable;                       // the page table
+
+static u64 clock_us (void) {
+  u64 count, freq;
+  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (count));
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+  return count * 1000 / (freq / 1000);
+}
+static void trouble (const char *what, u32 a, u32 b) { printf ("v3dmodel: ERROR: %s (0x%x, 0x%x)\n", what, a, b);  m.broken = 1; }
+static void later (u32 core, u32 hub) { m.due_core = core;  m.due_hub = hub;  m.due = clock_us () + 1000; }
+static int trace;                                  // "v3d=trace": print every packet
+void v3dmodel_init (u64 table_pa, int t) { mtable = KVA (table_pa);  trace = t; }
+@
+
+<<v3dmodel.c: memory>>=
+static u8 nowhere[64];
+static void *gpu (u32 addr, int write) {           // through the MMU; up to the end of the page
+  u32 e = mtable[addr >> 12];
+  if ((e & PTE_V3D_VALID) && (!write || (e & PTE_V3D_WRITE))) return KVA (((u64) (e & PTE_V3D_PFN) << 12) + (addr & 4095));
+  if (!m.broken) { m.hub[0] |= e & PTE_V3D_VALID ? HUB_INT_WRV : HUB_INT_PTI;  m.vio = addr >> 8; }
+  m.broken = 1;
+  return nowhere;
+}
+// The program sees this memory uncached, we see it through the cache: the line has to be dropped before a read, and written back after a write
+static void line_out (void *p) { __asm__ volatile ("dc civac, %0; dsb sy" :: "r" (p) : "memory"); }
+static u32 get32 (u32 addr) { u32 *p = gpu (addr, 0);  line_out (p);  return *(volatile u32 *) p; }
+static u8  get8 (u32 addr)  { return get32 (addr & ~3u) >> (8 * (addr & 3)); }
+static void put32 (u32 addr, u32 v) { u32 *p = gpu (addr, 1);  *(volatile u32 *) p = v;  line_out (p); }
+@
+
+A picture in memory is an array of 64 byte blocks (``utiles'', 4 by 4 pixels of 32 bit). In the raster format there are simply lines. In the UIF format four of them make a UIF block of 256 bytes, four of these in a row a group, and the groups are stacked in columns
+that are as high as the picture. In the variant ``XOR'' every second column has bit 4 of its block line inverted, so that neighbours are in different banks of the RAM. For small pictures there are ``lineartile'' (one row or column of utiles) and ``UB-linear'' (one or two UIF blocks wide).
+
+<<v3dmodel.c: tiles>>=
+#define RTS 4
+static struct {
+  u32 width, height, tw, th;                       // the picture and a tile, in pixels
+  struct { u32 words, clear[4]; } rt[RTS];         // render targets: 32 bit words per pixel (1, 2, 4)
+  u32 px[RTS][4096];                               // the tile memory
+  u32 tx, ty;                                      // the tile in work
+  u32 tiles_w, tiles_h, super_w, super_h;
+  u32 list, list_end;                              // the generic tile list
+} t;
+
+static void clear_tile (void) {
+  for (int r = 0; r < RTS; r++) for (u32 i = 0; i < t.tw * t.th * t.rt[r].words; i++) t.px[r][i] = t.rt[r].clear[i & (t.rt[r].words - 1)];
+}
+
+// the offset of pixel x, y; bytes: 4, 8 or 16 per pixel; size: for raster the bytes in a line, for UIF the height in UIF blocks
+static u32 pixel_offset (int format, u32 size, u32 bytes, u32 x, u32 y) {
+  if (format == 0) return y * size + x * bytes;
+  u32 uw = bytes == 16 ? 2 : 4, uh = bytes == 4 ? 4 : 2;                   // a utile
+  u32 in = (x % uw) * bytes + (y % uh) * uw * bytes;
+  if (format == 1) return 64 * (x / uw + y / uh) + in;
+  u32 bx = x / (2 * uw), by = y / (2 * uh);                                // the UIF block, and the utile in it
+  in += (x / uw % 2) * 64 + (y / uh % 2) * 128;
+  if (format == 2 || format == 3) return 256 * (by * (format - 1) + bx) + in;
+  if (format == 5 && (bx / 4) % 2) by ^= 16;
+  return 256 * (bx / 4 * size * 4 + by * 4 + bx % 4) + in;
+}
+
+static u32 words_of (u32 f) {                      // 32 bit words per pixel of an image format; 0: this model cannot do it
+  if (f == 9 || f == 12 || f == 15) return 4;                              // rgba32f, i, ui
+  if (f == 10 || f == 13 || f == 16 || f == 18 || f == 21 || f == 24) return 2;      // rg32, rgba16
+  if (f == 11 || f == 14 || f == 17 || f == 19 || f == 22 || f == 25 || f == 27 || f == 31 || f == 34) return 1;      // r32, rg16, rgba8
+  return 0;
+}
+
+static u32 bits (const u8 *p, int start, int size) {                       // a field of a packet; p: behind the number of the packet
+  u64 v = 0;
+  for (int i = 0; i < 5; i++) v |= (u64) p[start / 8 + i] << (8 * i);
+  return (v >> (start % 8)) & (size == 32 ? 0xffffffffu : (1u << size) - 1);
+}
+
+static void load_store (const u8 *p, int store) {
+  u32 what = bits (p, 0, 4), format = bits (p, 4, 3), image = bits (p, 12, 6), size = bits (p, 28, 20), addr = bits (p, 64, 32);
+  if (what == 8) return;                                                   // "none"
+  if (what > 8) { static int said;  if (!said++) printf ("v3dmodel: depth and stencil are not stored\n");  get32 (addr);  return; }
+  u32 n = words_of (image);
+  if (what >= RTS || !n || n != t.rt[what].words || format > 5 || bits (p, 10, 2)) { trouble ("this model cannot load or store the format", image, bits (p, 10, 2));  return; }
+  int swap = bits (p, 20, 1), reverse = bits (p, 19, 1), flip = bits (p, 7, 1);
+  if ((swap || reverse) && image != 27) { trouble ("swapped channels in this format", image, 0);  return; }
+  for (u32 y = 0; y < t.th && t.ty * t.th + y < t.height; y++)
+    for (u32 x = 0; x < t.tw && t.tx * t.tw + x < t.width; x++) {
+      u32 py = t.ty * t.th + y;
+      u32 a = addr + pixel_offset (format, size, 4 * n, t.tx * t.tw + x, flip ? t.height - 1 - py : py), *q = &t.px[what][(y * t.tw + x) * n];
+      if (m.broken) return;
+      for (u32 i = 0; i < n; i++) {
+        u32 v = store ? q[i] : get32 (a + 4 * i);
+        if (swap) v = (v & 0xff00ff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
+        if (reverse) v = v >> 24 | (v >> 8 & 0xff00) | (v << 8 & 0xff0000) | v << 24;
+        if (!store && bits (p, 18, 1)) v |= 0xff000000;                    // "force alpha 1"
+        if (store) put32 (a + 4 * i, v);  else q[i] = v;
+      }
+    }
+}
+@
+
+The lengths of the packets are from [[v3d_packet.xml]] of Mesa (V3D 4.2); 0 means that there is no such packet.
+
+<<v3dmodel.c: control lists>>=
+static const u8 length[128] = {
+   1,  1,  0,  0,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  2,  5,      // 0
+   5,  5,  1,  1,  9,  2,  8,  3,  0,  2,  1,  1,  0, 13, 13,  1,      // 16
+  10, 11, 14,  0, 10, 11, 14, 14,  0,  0,  0,  9,  9,  0,  0,  0,      // 32
+   0,  0,  0,  0,  0,  0,  5,  5,  2,  5,  0,  0,  0,  0,  0,  0,      // 48
+   5,  5,  5,  5,  0,  0,  0,  2,  5,  9,  2,  1,  3, 10,  0,  0,      // 64
+   6,  0,  0,  2,  5,  0,  9,  5,  1,  5,  0,  5,  5,  0,  0,  0,      // 80
+   4,  1,  5,  1,  5,  0,  0,  0,  5,  5,  9,  9,  9,  9,  9,  9,      // 96
+   0,  0,  0,  0,  0,  0,  0,  2,  9,  9,  9,  5,  4,  1,  2,  0,      // 112
+};
+
+static void rendering_mode (const u8 *p) {         // packet 121 has several kinds
+  static const u8 sizes[7][2] = { { 64, 64 }, { 64, 32 }, { 32, 32 }, { 32, 16 }, { 16, 16 }, { 16, 8 }, { 8, 8 } };
+  u32 sub = bits (p, 0, 4), r = bits (p, 4, 4) % RTS;                 // (the number of a render target, or their count minus 1)
+  if (sub == 0) {
+    t.width = bits (p, 8, 16);  t.height = bits (p, 24, 16);
+    u32 rts = r + 1, i = (rts > 2 ? 2 : rts > 1 ? 1 : 0) + bits (p, 40, 2) + bits (p, 43, 1);
+    if (bits (p, 42, 1)) trouble ("this model has no multisampling", 0, 0);
+    if (i > 6) i = 6;
+    t.tw = sizes[i][0];  t.th = sizes[i][1];
+  }
+  if (sub == 1) for (int i = 0; i < RTS; i++) t.rt[i].words = 1u << (bits (p, 4 + 8 * i, 2) % 3);
+  if (sub == 3) { t.rt[r].clear[0] = bits (p, 8, 32);  t.rt[r].clear[1] = bits (p, 40, 24); }
+  if (sub == 4) { t.rt[r].clear[1] |= bits (p, 8, 8) << 24;  t.rt[r].clear[2] = bits (p, 16, 24) | bits (p, 40, 8) << 24;  t.rt[r].clear[3] = bits (p, 48, 16); }
+  if (sub == 5) t.rt[r].clear[3] |= bits (p, 8, 16) << 16;
+}
+
+// walk through a list; end 0: up to its "return". Returns how the list ended: the number of its last packet
+static int draws;
+static int walk (u32 at, u32 end, int depth) {
+  int last = 0;
+  if (depth > 3) { trouble ("lists too deep", at, 0);  return 0; }
+  for (int n = 0; n < 1000000 && at != end && !m.broken; n++) {
+    u8 code = get8 (at), p[24];
+    if (code > 127 || !length[code]) { trouble ("no such packet", code, at);  return 0; }
+    for (int i = 0; i < length[code] - 1; i++) p[i] = get8 (at + 1 + i);
+    for (int i = length[code] - 1; i < 24; i++) p[i] = 0;
+    if (trace) { printf ("v3dmodel: %x: packet %d:", at, code);  for (int i = 0; i < length[code] - 1; i++) printf (" %x", p[i]);  printf ("\n"); }
+    at += length[code];
+    last = code;
+    if (code >= 32 && code <= 39) draws++;
+    switch (code) {
+      case 0: case 13: case 18: return last;                               // halt, end of rendering, return from a sub-list
+      case 16: at = bits (p, 0, 32);  break;                               // branch
+      case 17: walk (bits (p, 0, 32), 0, depth + 1);  break;               // branch to a sub-list
+      case 20: t.list = bits (p, 0, 32);  t.list_end = bits (p, 32, 32);  break;
+      case 23:                                                             // a "supertile": run the generic list for each of its tiles
+        for (u32 y = 0; y < t.super_h; y++) for (u32 x = 0; x < t.super_w; x++) {
+          t.tx = bits (p, 0, 8) * t.super_w + x;  t.ty = bits (p, 8, 8) * t.super_h + y;
+          if (t.tx < t.tiles_w && t.ty < t.tiles_h) walk (t.list, t.list_end, depth + 1);
+        }
+        break;
+      case 25: if (bits (p, 0, 1)) clear_tile ();  break;
+      case 29: load_store (p, 1);  break;
+      case 30: load_store (p, 0);  break;
+      case 121: rendering_mode (p);  break;
+      case 122: t.super_w = bits (p, 0, 8) + 1;  t.super_h = bits (p, 8, 8) + 1;  t.tiles_w = bits (p, 32, 12);  t.tiles_h = bits (p, 44, 12);  break;
+    }
+  }
+  return last;
+}
+
+static void run_bin (u32 end) {
+  m.broken = 0;  draws = 0;
+  if (!m.qma || !m.qms) trouble ("a binner list without memory for the tile lists", m.qma, m.qms);
+  else { gpu (m.qma, 1);  gpu (m.qma + m.qms - 1, 1); }
+  int last = walk (m.bcl, end, 0);
+  if (last != 4 && !m.broken) trouble ("the binner list does not end in a flush", last, end);
+  if (draws) { static int said;  if (!said++) printf ("v3dmodel: %d draw calls, but this model has no shader processors: nothing is drawn\n", draws); }
+  if (!m.broken) { m.bpoa = 0;  later (draws ? INT_OUTOMEM : INT_FLDONE, 0); }       // with something to draw: ask for memory first
+}
+static void run_render (u32 end) {
+  m.broken = 0;
+  for (int i = 0; i < RTS; i++) t.rt[i].words = 1;
+  int last = walk (m.rcl, end, 0);
+  if (last != 13 && !m.broken) trouble ("the render list does not end in its end mark", last, end);
+  if (!m.broken) later (INT_FRDONE, 0);
+}
+@
+
+<<v3dmodel.c: registers>>=
+static int alive (u64 reg) {                       // may the V3D be touched?
+  if ((m.pm & PM_V3DRSTN) && !(m.asb_s & ASB_ACK) && !(m.asb_m & ASB_ACK)) return 1;
+  printf ("v3dmodel: ERROR: access to register 0x%lx without power: the board would hang now\n", reg);
+  return 0;
+}
+static u32 *asb (u64 reg) { return reg == ASB_V3D_S ? &m.asb_s : reg == ASB_V3D_M ? &m.asb_m : 0; }
+
+u32 v3dmodel_read (u64 reg) {
+  if (reg == PM_GRAFX) return m.pm;
+  if (asb (reg)) return *asb (reg);
+  if (!alive (reg)) return 0xdeadbeef;
+  if ((m.due_core | m.due_hub) && clock_us () >= m.due) { m.core[0] |= m.due_core;  m.hub[0] |= m.due_hub;  m.due_core = m.due_hub = 0; }
+  switch (reg) {
+    case CORE_IDENT (0): return 0x04443356;        // "V3D", 4
+    case CORE_IDENT (1): return 0x81001422;        // .2, two slices with four processors
+    case CORE_IDENT (2): return 0x40078121;
+    case HUB_IDENT (3):  return 0x00000e00;
+    case HUB_UIFCFG:     return 0x00000045;
+    case CORE_INT + INT_STS: return m.core[0];
+    case HUB_INT + INT_STS:  return m.hub[0];
+    case MMU_VIO_ADDR:   return m.vio;
+    case MMU_CTL:        return m.mmu_ctl & ~(MMU_TLB_CLEAR | MMU_TLB_CLEARING);
+  }
+  return 0;                                        // (nothing is ever busy: the waits of the driver end at once)
+}
+
+void v3dmodel_write (u64 reg, u32 v) {
+  if (reg == PM_GRAFX || asb (reg)) {
+    if (v >> 24 != PM_PASSWORD >> 24) { printf ("v3dmodel: ERROR: write to 0x%lx without the password\n", reg);  return; }
+    v &= 0xffffff;
+    if (reg == PM_GRAFX) { m.pm = v;  if (!(v & PM_V3DRSTN)) { m.mmu_ctl = m.due_core = m.due_hub = 0;  m.core[0] = m.hub[0] = 0; } }
+    else *asb (reg) = v & ASB_REQ_STOP ? v | ASB_ACK : v & ~ASB_ACK;
+    return;
+  }
+  if (!alive (reg)) return;
+  int start = reg == CLE_CT0QEA || reg == CLE_CT1QEA || reg == TFU_ICFG || reg == CSD_CFG (0);
+  if (start && ((m.mmu_ctl & MMU_ON) != MMU_ON || KVA ((u64) m.pt_base << 12) != (void *) mtable)) { trouble ("a job without the MMU", m.mmu_ctl, m.pt_base);  return; }
+  switch (reg) {
+    case CORE_INT + INT_CLR: m.core[0] &= ~v;  break;
+    case HUB_INT + INT_CLR:  m.hub[0] &= ~v;   break;
+    case MMU_CTL:        m.mmu_ctl = v;  break;
+    case MMU_PT_PA_BASE: m.pt_base = v;  break;
+    case CLE_CT0QMA: m.qma = v;  break;
+    case CLE_CT0QMS: m.qms = v;  break;
+    case CLE_CT0QBA: m.bcl = v;  break;
+    case CLE_CT1QBA: m.rcl = v;  break;
+    case CLE_CT0QEA: run_bin (v);  break;
+    case CLE_CT1QEA: run_render (v);  break;
+    case PTB_BPOA:   m.bpoa = v;  break;
+    case PTB_BPOS:   m.broken = 0;  gpu (m.bpoa, 1);  gpu (m.bpoa + v - 1, 1);  if (!m.broken) later (INT_FLDONE, 0);  break;       // the binner goes on
+    case TFU_ICFG:   { static int said;  if (!said++) printf ("v3dmodel: the texture unit is not modelled: nothing is converted\n");  later (0, HUB_INT_TFUC);  break; }
+    case CSD_CFG (0): { static int said;  if (!said++) printf ("v3dmodel: compute shaders are not run\n");  later (INT_CSDDONE, 0);  break; }
+  }
+}
+@
+
+\section{Tests}
+\label{sec:v3d:tests}
+
+[[v3dtest]] calls the driver directly, without Mesa, and does what Mesa would never do: it gives a job an address that is not its own, a control list without an end, closes objects twice or those of another program, and lets itself be
+killed in the middle of a job. After each of these the next correct job must work. The render list is written by hand; it clears a picture of one tile and stores it. (The test takes the description of the interface from Mesa's
+header, not from ours, so a mistake in our structures would show, too.) It is part of \texttt{make gl-test} (section~\ref{sec:mesa:tests}) and can be run on the board.
+
+<<libc/v3dtest.c>>=
+// The kernel's GPU driver, called directly, without Mesa (chapter "The V3D GPU" of lit/v3d.nw): memory, protection, jobs that go wrong.
+//   v3dtest           the job with the wrong address and the one that never ends reset the GPU: the kernel reports both on the console, as it should
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "drm-uapi/v3d_drm.h"
+
+static int fd, checks, failed;
+static void check (int ok, const char *what) { checks++;  if (!ok) failed++;  printf ("v3dtest: %-4s %s\n", ok ? "ok" : "FAIL", what); }
+
+struct bo { uint32_t handle, addr;  uint8_t *map; };
+static struct bo new_bo (int size) {
+  struct drm_v3d_create_bo c = { .size = size };
+  struct drm_v3d_mmap_bo m = { 0 };
+  struct bo b = { 0 };
+  if (ioctl (fd, (uint32_t) DRM_IOCTL_V3D_CREATE_BO, &c)) return b;
+  m.handle = c.handle;
+  if (ioctl (fd, (uint32_t) DRM_IOCTL_V3D_MMAP_BO, &m)) return b;
+  void *p = mmap (0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
+  return (struct bo) { c.handle, c.offset, p == MAP_FAILED ? 0 : p };
+}
+static int gem_close (uint32_t handle) { struct drm_gem_close c = { .handle = handle };  return ioctl (fd, (uint32_t) DRM_IOCTL_GEM_CLOSE, &c); }
+
+/* a render list by hand: clear a picture of 64 by 64 pixels (one tile) and store it, line by line, at `target`. Returns its length */
+static uint8_t *put (uint8_t *p, int n, const void *bytes) { memcpy (p, bytes, n);  return p + n; }
+static int render_list (uint8_t *list, uint32_t tile_list, uint32_t target, uint32_t colour, int with_end) {
+  uint8_t *p = list;
+  uint8_t common[9] = { 121, 0x00, 64, 0, 64, 0, 0x40, 0, 0 };                    /* one render target, 64 x 64, no early Z */
+  uint8_t clear[9] = { 121, 0x03, colour, colour >> 8, colour >> 16, colour >> 24, 0, 0, 0 };
+  uint8_t kind[9] = { 121, 0x81, 0 }, zs[9] = { 121, 0x02 };                      /* 8 bits per channel; the Z clear value ends the settings */
+  uint8_t super[9] = { 122, 0, 0, 1, 1, 1, 0x10, 0, 0 };                          /* one supertile of one tile */
+  uint8_t generic[9] = { 20 }, square[3] = { 23, 0, 0 };
+  p = put (p, 9, common);  p = put (p, 9, clear);  p = put (p, 9, kind);  p = put (p, 9, zs);
+  p = put (p, 2, "\x7e\x04");                                                     /* tile list initial block size */
+  p = put (p, 9, super);
+  /* the first tile is only a dummy, to clear the tile memory: coordinates 0 0, end of loads, store nothing, clear, end of tile */
+  p = put (p, 4, "\x7c\0\0\0");  p = put (p, 1, "\x1a");  p = put (p, 13, "\x1d\x08\0\0\0\0\0\0\0\0\0\0\0");  p = put (p, 2, "\x19\x03");  p = put (p, 1, "\x1b");
+  p = put (p, 1, "\x13");                                                         /* flush the VCD cache */
+  uint8_t *t = list + 512, *t0 = t;
+  uint8_t store[13] = { 29, 0x00, 0xb0, 0x01, 0, 0, 0, 0, 0, target, target >> 8, target >> 16, target >> 24 };       /* rgba8, raster */
+  uint32_t stride = 64 * 4;
+  store[4] = stride @<< 4;  store[5] = stride >> 4;  store[6] = stride >> 12;
+  t = put (t, 1, "\x7d");  t = put (t, 1, "\x1a");  t = put (t, 13, store);  t = put (t, 1, "\x1b");  t = put (t, 1, "\x12");
+  uint32_t from = tile_list, to = tile_list + (t - t0);
+  memcpy (generic + 1, &from, 4);  memcpy (generic + 5, &to, 4);
+  p = put (p, 9, generic);  p = put (p, 3, square);
+  if (with_end) p = put (p, 1, "\x0d");                                           /* end of rendering */
+  return p - list;
+}
+static int render (struct bo list, uint32_t target, uint32_t colour, int with_end) {
+  int n = render_list (list.map, list.addr + 512, target, colour, with_end);
+  struct drm_v3d_submit_cl s = { .rcl_start = list.addr, .rcl_end = list.addr + n };
+  return ioctl (fd, (uint32_t) DRM_IOCTL_V3D_SUBMIT_CL, &s);
+}
+static int all (struct bo b, uint32_t colour) { for (int i = 0; i < 64 * 64; i++) if (((volatile uint32_t *) b.map)[i] != colour) return 0;  return 1; }
+
+int main (void) {
+  fd = open ("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+  if (fd < 0) { printf ("v3dtest: no GPU\n");  return 2; }
+  struct drm_v3d_get_param p = { .param = DRM_V3D_PARAM_V3D_CORE0_IDENT0 };
+  check (ioctl (fd, (uint32_t) DRM_IOCTL_V3D_GET_PARAM, &p) == 0 && p.value == 0x04443356, "the GPU says that it is a V3D 4");
+  p.param = 99;
+  check (ioctl (fd, (uint32_t) DRM_IOCTL_V3D_GET_PARAM, &p) == -1 && errno == EINVAL, "an unknown question: EINVAL");
+
+  struct bo list = new_bo (4096), pic = new_bo (64 * 64 * 4), other = new_bo (10000);
+  check (list.map && pic.map && other.map && list.addr && pic.addr != other.addr, "three buffer objects with different addresses, mapped");
+  int zero = 1;
+  for (int i = 0; i < 64 * 64 * 4; i++) if (pic.map[i]) zero = 0;
+  check (zero, "new memory is empty");
+  check (render (list, pic.addr, 0xff112233, 1) == 0 && all (pic, 0xff112233), "a render list clears a picture");
+  check (!other.map[0] && !other.map[9999], "and nothing else");
+
+  check (gem_close (other.handle) == 0 && gem_close (other.handle) == -1 && errno == EINVAL, "an object can be closed once");
+  other.map[5] = 7;
+  check (other.map[5] == 7, "its mapping stays valid");
+  check (render (list, other.addr, 0xffffffff, 1) == -1 && errno == EIO, "a job that writes to the closed object: EIO");
+  check (render (list, pic.addr, 0xff445566, 1) == 0 && all (pic, 0xff445566), "after the reset the GPU works again");
+  check (render (list, pic.addr, 0, 0) == -1 && errno == EIO, "a job that never ends is given up: EIO");
+  check (render (list, pic.addr, 0xff778899, 1) == 0 && all (pic, 0xff778899), "after the reset the GPU works again");
+
+  int mine = fd;
+  fd = open ("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+  check (gem_close (pic.handle) == -1 && errno == EINVAL, "another client cannot close the object");
+  check (mmap (0, 4096, PROT_READ, MAP_SHARED, fd, pic.addr) == MAP_FAILED, "nor map it");
+  close (fd);
+  fd = mine;
+  int twin = dup (fd);
+  close (twin);
+  check (render (list, pic.addr, 0xff000001, 1) == 0 && all (pic, 0xff000001), "closing a copy of the descriptor closes nothing");
+
+  int n = 0;                                          /* memory comes back: together this is far more than there is RAM */
+  for (; n < 200; n++) { struct bo b = new_bo (8 << 20);  if (!b.map) break;  b.map[0] = 1;  munmap (b.map, 8 << 20);  if (gem_close (b.handle)) break; }
+  check (n == 200, "200 times 8 MByte, one after the other");
+  struct drm_v3d_create_bo huge = { .size = 0xfffff000 };
+  check (ioctl (fd, (uint32_t) DRM_IOCTL_V3D_CREATE_BO, &huge) == -1 && errno == ENOMEM, "4 GByte at once: ENOMEM");
+
+  int killed = 0;                                     /* a process that is killed in the middle of a job, 10 times at different moments */
+  for (int i = 0; i < 10; i++) {
+    pid_t child = fork ();
+    if (child == 0) { fd = open ("/dev/dri/renderD128", O_RDWR);  struct bo l = new_bo (4096), q = new_bo (64 * 64 * 4);  for (;;) render (l, q.addr, 0x01010101, 1); }
+    int status;
+    usleep (20000 + 3000 * i);
+    kill (child, SIGKILL);
+    if (waitpid (child, &status, 0) == child && WIFSIGNALED (status)) killed++;
+  }
+  check (killed == 10 && render (list, pic.addr, 0xff00ff00, 1) == 0 && all (pic, 0xff00ff00), "programs that are killed while the GPU works for them");
+  printf ("v3dtest: %d checks, %d failed\n", checks, failed);
+  return failed != 0;
+}
+@

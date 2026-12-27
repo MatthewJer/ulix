@@ -25,6 +25,7 @@ compatible with it. Never copy Linux code (GPL-2.0-only).
 | xz (liblzma only) | <https://github.com/tukaani-project/xz> | `v5.4.7` (never 5.6.0 or 5.6.1) | 0BSD (liblzma) | Python `lzma`; libarchive (`tar -J`) |
 | GNU readline | <https://git.savannah.gnu.org/git/readline.git> | `readline-8.2` | GPL-3.0-or-later | Python `readline` |
 | LVGL | <https://github.com/lvgl/lvgl> | `v9.6.1` | MIT (`LICENCE.txt`; `src/misc/lv_math.c` also carries an MIT notice of Gaetan Renaudeau; the bundled stb_truetype of `tiny_ttf` is public domain or MIT) | `liblvgl.a` and `/musl/lvtest` (chapter "The GUI Toolkit", `lit/gui.nw`); only the core, the software renderer, a few widgets and `tiny_ttf` are compiled, never `src/libs` or `src/drivers`; not with `make GUI=0` |
+| Mesa | <https://gitlab.freedesktop.org/mesa/mesa> | `mesa-25.0.7` | MIT (parts Apache-2.0, BSL-1.0, SGI-B-2.0; `docs/license.rst`) | OpenGL (softpipe, v3d) and Vulkan (v3dv) for `/musl/gltest`, `vktest` and `cube` (chapter "3D Graphics: Mesa", `lit/mesa.nw`); not with `make MESA=0`; see `third_party/LICENCE-CHECK-mesa.md` |
 | Bootstrap Icons | <https://github.com/twbs/icons> | `v1.13.2` | MIT (`LICENSE`, `package.json`) | the icon font is rendered at build time to alpha bitmaps by `arm64/tools/mkicons.py` (the list is `arm64/libc/gui/icons.list`); the licence text goes to `/usr/share/licenses` on the disk |
 | OpenSSL | <https://github.com/openssl/openssl> | `openssl-3.0.22` | Apache-2.0 | Python `ssl` and `_hashlib` |
 

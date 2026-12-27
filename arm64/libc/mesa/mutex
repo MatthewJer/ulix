@@ -1,0 +1,13 @@
+/* <mutex> for Mesa. Our libc++ is built without threads (libcxx_config_site.h), so its <mutex> has no std::mutex; Mesa uses one in one file (the tables of the
+   ASTC texture format). This header comes first in the search path and adds the class on top of pthread_mutex_t. It goes away when libc++ gets its threads. */
+#pragma once
+#include_next <mutex>
+#include <pthread.h>
+namespace std {
+class mutex {
+  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+public:
+  void lock () { pthread_mutex_lock (&m); }
+  void unlock () { pthread_mutex_unlock (&m); }
+};
+}

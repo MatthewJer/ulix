@@ -253,6 +253,7 @@ void linux_abi_fork (int old_as, int new_as) {
 #define L_getrandom     278
 #define L_membarrier    283                              // (musl asks once when the first thread is made)
 #define L_uname         160
+#define L_sysinfo       179
 #define L_umask         166
 #define L_gettimeofday  169
 #define L_getpid        172
@@ -485,6 +486,7 @@ extern void release_page (unsigned int pageno);
 extern int  page_in (int as, int pageno);
 extern void sync_icache (void *p, u64 len);
 extern long frames_in_use;
+extern u64  arch_ram_frames (void);
 #define KVA(pa)  ((void *)(0xFFFF000000000000UL + (u64)(pa)))
 
 #define MMAP_LO  0x40000000UL
@@ -567,6 +569,9 @@ static long linux_mprotect (u64 addr, u64 len, int prot);
 extern int is_fbdev (int gfd);
 extern u64 fb_map_pa (u64 off, u64 len);                    // fb.c
 extern long ushm_open (const char *name, long size, int flags), ushm_unlink (const char *name), ushm_resize (int gfd, long size), ushm_size (int gfd);   // ushm.c
+extern int  is_v3d (int gfd), v3d_ioctl_size (int nr);                       // v3d.c: the GPU
+extern long v3d_ioctl (int gfd, int nr, void *args);
+extern u64  v3d_frame (int gfd, u64 off);
 extern int  is_ushm (int gfd), ushm_close (int gfd);
 extern unsigned ushm_pages (int gfd);
 extern u64  ushm_frame (int gfd, unsigned page);
@@ -589,7 +594,12 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     if (!(flags & MAP_SHARED_) || (prot & PROT_EXEC) || !(fbpa = fb_map_pa (off, len))) return -LE_EINVAL;
     gfd = -1;
   }
-  int shm = 0, shm_gfd = -1;
+  int shm = 0, shm_gfd = -1, v3d_gfd = -1;
+  if (gfd >= 0 && is_v3d (gfd)) {                                 // memory of the GPU: the frames of a buffer object, not cached
+    if (!(flags & MAP_SHARED_) || (prot & PROT_EXEC)) return -LE_EINVAL;
+    for (u64 o = 0; o < len; o += 4096) if (!v3d_frame (gfd, off + o)) return -LE_EINVAL;
+    v3d_gfd = gfd;  gfd = -1;
+  }
   if (gfd >= 0 && is_ushm (gfd)) {                                // named shared memory: the frames of the region (chapter "Kernel Support for a Window Server")
     if (!(flags & MAP_SHARED_) || (off >> 12) + (len >> 12) > ushm_pages (gfd)) return -LE_EINVAL;
     shm = 1;  shm_gfd = gfd;  gfd = -1;
@@ -608,6 +618,13 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     if (fbpa) {                                                   // not cached: what the program writes is on the screen
       pageflags = (pageflags & ~PTE_ATTR (7)) | PTE_ATTR (2);
       if (map_page_in (l0, va, fbpa + (va - base), pageflags) != 0) { unmap_range (base, va - base);  return -LE_ENOMEM; }
+      continue;
+    }
+    if (v3d_gfd >= 0) {
+      u64 vp = v3d_frame (v3d_gfd, off + (va - base));
+      get_frame (vp);                                             // (the mapping stays valid when the object is closed)
+      pageflags = (pageflags & ~PTE_ATTR (7)) | PTE_ATTR (2);
+      if (map_page_in (l0, va, vp, pageflags) != 0) { free_frame (vp);  unmap_range (base, va - base);  return -LE_ENOMEM; }
       continue;
     }
     if (shm) {                                                    // the same frames in every process that maps the region: one reference more for each page
@@ -1515,6 +1532,18 @@ static long linux_ioctl (int fd, unsigned long req, unsigned short *ws) {
     long r = audio_ioctl (pfd2gfd (fd), req, ws);
     return r == -25 ? -LE_ENOTTY : r;
   }
+  if (is_v3d (pfd2gfd (fd))) {                                 // the GPU: the number of the call is in the lowest byte, the arguments are copied in and out
+    int size = v3d_ioctl_size (req & 0xff);
+    u64 args[16];
+    if (((req >> 8) & 0xff) != 0x64 || !size) return -LE_ENOTTY;
+    if (((req >> 16) & 0x3fff) != (unsigned) size) return -LE_EINVAL;
+    if (!user_ok ((u64) ws, size, 1)) return -LE_EFAULT;
+    memcpy (args, ws, size);
+    long r = v3d_ioctl (pfd2gfd (fd), req & 0xff, args);
+    if (r == 0 && !user_ok ((u64) ws, size, 1)) return -LE_EFAULT;        // (another thread may have unmapped it meanwhile)
+    if (r == 0) memcpy (ws, args, size);
+    return r;
+  }
   if (req == FIONBIO && is_sock (pfd2gfd (fd))) {              // non-blocking mode of a socket: *(int *) arg
     if (!user_ok ((u64) ws, 4, 0)) return -LE_EFAULT;
     sock_set_nonblock (pfd2gfd (fd), *(int *) ws != 0);
@@ -1538,6 +1567,17 @@ static long linux_getcwd (char *buf, u64 size) {
   if (!user_ok ((u64) buf, size, 1)) return -LE_EFAULT;
   if (!u_getcwd (buf, size)) return -LE_ERANGE;
   return strlen (buf) + 1;                                    // Linux returns the length with the terminating zero
+}
+
+// how much memory there is (Mesa sizes the memory for the GPU by it, and sysconf (_SC_PHYS_PAGES) of musl asks here)
+struct linux_sysinfo { long uptime;  u64 loads[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap;  unsigned short procs, pad;  u64 totalhigh, freehigh;  unsigned mem_unit; };
+static long linux_sysinfo (struct linux_sysinfo *out) {
+  if (!user_ok ((u64) out, sizeof *out, 1)) return -LE_EFAULT;
+  struct linux_sysinfo s = { .uptime = mono_ns () / 1000000000, .totalram = arch_ram_frames () * 4096, .mem_unit = 1 };
+  s.freeram = s.totalram - frames_in_use * 4096;
+  for (int i = 0; i < MAX_THREADS; i++) s.procs += thread_table[i].used != 0;
+  *out = s;
+  return 0;
 }
 
 static long linux_uname (char *u) {
@@ -1724,7 +1764,7 @@ static long linux_fstat (int fd, struct kstat *k) {
   int gfd = pfd2gfd (fd);
   if (fd < 0 || gfd == -1) return -LE_EBADF;
   kstat_clear (k);
-  if (gfd < 0 || (gfd >> 8) == FS_DEV || (gfd >> 8) == 5) { k->st_mode = S_IFCHR | 0620; return 0; }    // the terminal (negative numbers) and the devices
+  if (gfd < 0 || (gfd >> 8) == FS_DEV || (gfd >> 8) == 5 || is_v3d (gfd)) { k->st_mode = S_IFCHR | 0620; return 0; }    // the terminal (negative numbers) and the devices
   if ((gfd >> 8) == FS_PIPE_NR)        { k->st_mode = S_IFIFO | 0600; return 0; }
   if (is_ushm (gfd))                   { k->st_mode = S_IFREG | 0600; k->st_nlink = 1; k->st_size = ushm_size (gfd); k->st_blocks = (k->st_size + 511) / 512; return 0; }
   if ((gfd >> 8) == FS_FAT) {                                  // a file of a USB stick
@@ -2791,6 +2831,7 @@ static void linux_syscall_inner (context_t *r) {
     case L_clone: ret = linux_clone (r, a0, a1, (int *) a2, a3, (int *) a4); break;
     case L_wait4: ret = linux_wait4 (r, a0, (int *) a1, a2); break;
     case L_uname: ret = linux_uname ((char *) a0); break;
+    case L_sysinfo: ret = linux_sysinfo ((struct linux_sysinfo *) a0); break;
 
     default:
       if (nr >= L_ULIX && nr < L_ULIX + 1024) {                // a call of the book that Linux does not have: see "The book's own calls"

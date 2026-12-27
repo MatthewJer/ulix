@@ -54,6 +54,14 @@ GUI_DISK_FILES = --mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/fonts --mkdi
                  /usr/share/licenses/OpenSans-OFL.txt=../third_party/opensans/OFL.txt /usr/share/licenses/lvgl-LICENCE.txt=../third_party/lvgl/LICENCE.txt \
                  $(if $(wildcard ../third_party/bootstrap-icons/LICENSE),/usr/share/licenses/bootstrap-icons-LICENSE=../third_party/bootstrap-icons/LICENSE)
 endif
+# Mesa (third_party/mesa, chapter "3D Graphics: Mesa" of lit/mesa.nw): OpenGL and Vulkan programs in /musl. MESA=1 is the default when the submodule and the programs
+# that build it are there (tools/fetch-mesa-tools.sh). A program with an OpenGL library inside is about 10 MByte: the root disk grows from 64 to 128 MByte
+MESA ?= $(if $(and $(wildcard ../third_party/mesa/meson.build),$(wildcard host-tools/venv/bin/meson),$(wildcard host-tools/bison/bin/bison)),1,0)
+ifeq ($(MESA),1)
+MUSL_NAMES += gltest vktest cube v3dtest
+ROOT_ZONES ?= 131072
+MESA_DISK_FILES = $(if $(filter 1,$(GUI)),,--mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/licenses) /usr/share/licenses/mesa-license.rst=../third_party/mesa/docs/license.rst
+endif
 MUSL_PROGS = $(foreach p,$(MUSL_NAMES),libc/build/$(p).elf) $(ARCHIVE_PROGS) $(NANO_PROGS)
 
 # Disk image: the Minix image of the x86 version plus the AArch64 user programs.
@@ -74,6 +82,7 @@ SUBMODULES_NEEDED = musl:COPYRIGHT llvm-project:libcxx/include/vector $(if $(fil
   $(if $(filter 1,$(PYTHON)),cpython:configure zlib:zlib.h libffi:configure.ac sqlite:configure ncurses:configure openssl:Configure bzip2:bzlib.h xz:configure.ac readline:readline.h) \
   $(if $(filter 1,$(NANO)),nano:configure ncurses:configure) \
   $(if $(filter 1,$(GUI)),lvgl:lvgl.h) \
+  $(if $(filter 1,$(MESA)),mesa:meson.build) \
   $(if $(filter 1,$(ARCHIVE)),libarchive:CMakeLists.txt $(if $(filter 1,$(PYTHON)),,zlib:zlib.h bzip2:bzlib.h xz:configure.ac))
 check-submodules:
 	@missing=""; for e in $(sort $(SUBMODULES_NEEDED)); do d=$${e%%:*}; f=$${e#*:}; \
@@ -88,7 +97,7 @@ check-submodules:
 all: check-submodules
 .PHONY: check-submodules
 
-OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o ramfb.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o bwfm.o fakechip.o wifi_selftest.o wifinet.o wififake.o wifisys.o ushm.o \
+OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o ramfb.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o bwfm.o fakechip.o wifi_selftest.o wifinet.o wififake.o wifisys.o ushm.o v3d.o v3dsys.o v3dmodel.o \
        bookfs_test.o thread_test.o proc_test.o kmain.o
 
 all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-shell.bin $(DISK) $(GENDIR)/disk_expected.h
@@ -113,7 +122,7 @@ disk.img: etc/rc.d/wifid $(wildcard userland/build/bin/*.elf) $(wildcard firmwar
 	python3 tools/minix_add.py $@ --mkdir=/var --mkdir=/var/run --mkdir=/var/log --chmod=/tmp:1777 --chmod=/var:1777 --chmod=/var/run:1777 --chmod=/var/log:1777 hello64=user/hello.elf cat64=user/cat.elf crash64=user/crash.elf forktest64=user/forktest.elf sigtest64=user/sigtest.elf contest64=user/contest.elf cowtest64=user/cowtest.elf thtest64=user/thtest.elf badptr64=user/badptr.elf swaptest64=user/swaptest.elf screentest64=user/screentest.elf stacktest64=user/stacktest.elf memtest64=user/memtest.elf pipetest64=user/pipetest.elf muslhello64=libc/build/hello.elf \
 		badarch64=bad-arch.elf badwx64=bad-wx.elf \
 		$(WIFI_FW_DISK_FILES) \
-		--mkdir=/musl $(foreach p,$(MUSL_NAMES),/musl/$(p)=libc/build/$(p).elf) $(PYTHON_DISK_FILES) $(PYTHON_LINKS) $(ARCHIVE_DISK_FILES) $(NANO_DISK_FILES) $(GUI_DISK_FILES) $(GUI_LINKS) /init=$(USERLAND_BIN)/init.elf /etc/rc.conf=etc/rc.conf /etc/hosts=etc/hosts /etc/resolv.conf=etc/resolv.conf /etc/services=etc/services /etc/startx.conf=etc/startx.conf $(if $(filter --v2,$(ROOT_MKFS_FLAGS)),,--hi-inode=/etc/hi-inode.txt=etc/hosts) --mkdir=/etc/rc.d /etc/rc.d/heartbeat=etc/rc.d/heartbeat /etc/rc.d/echod=etc/rc.d/echod /etc/rc.d/telnetd=etc/rc.d/telnetd /etc/rc.d/mixd=etc/rc.d/mixd /etc/rc.d/wifid=etc/rc.d/wifid \
+		--mkdir=/musl $(foreach p,$(MUSL_NAMES),/musl/$(p)=libc/build/$(p).elf) $(PYTHON_DISK_FILES) $(PYTHON_LINKS) $(ARCHIVE_DISK_FILES) $(NANO_DISK_FILES) $(GUI_DISK_FILES) $(MESA_DISK_FILES) $(GUI_LINKS) /init=$(USERLAND_BIN)/init.elf /etc/rc.conf=etc/rc.conf /etc/hosts=etc/hosts /etc/resolv.conf=etc/resolv.conf /etc/services=etc/services /etc/startx.conf=etc/startx.conf $(if $(filter --v2,$(ROOT_MKFS_FLAGS)),,--hi-inode=/etc/hi-inode.txt=etc/hosts) --mkdir=/etc/rc.d /etc/rc.d/heartbeat=etc/rc.d/heartbeat /etc/rc.d/echod=etc/rc.d/echod /etc/rc.d/telnetd=etc/rc.d/telnetd /etc/rc.d/mixd=etc/rc.d/mixd /etc/rc.d/wifid=etc/rc.d/wifid \
 		$(if $(filter 1,$(TLS)),--mkdir=/etc/ssl /etc/ssl/cacert.pem=etc/ssl/cacert.pem --mkdir=/etc/ssh /etc/ssh/ssh_host_ecdsa_key=etc/ssh/ssh_host_ecdsa_key --chmod=/etc/ssh/ssh_host_ecdsa_key:600 /etc/rc.d/sshd=etc/rc.d/sshd) \
 		$$(for f in $(USERLAND_BIN)/*.elf; do n=$$(basename $$f .elf); [ $$n != init ] && echo /bin/$$n=$$f; done)
 
@@ -151,7 +160,7 @@ user/%.elf: FORCE
 
 # the programs linked with musl (libc/Makefile builds musl first, from the unmodified submodule third_party/musl)
 libc/build/%.elf: FORCE
-	$(MAKE) -C libc PYTHON=$(PYTHON) ARCHIVE=$(ARCHIVE) NANO=$(NANO) GUI=$(GUI)
+	$(MAKE) -C libc PYTHON=$(PYTHON) ARCHIVE=$(ARCHIVE) NANO=$(NANO) GUI=$(GUI) MESA=$(MESA)
 
 # the book of the ARM64 part (lit/build/ulix-arm64.pdf)
 book:
@@ -303,6 +312,9 @@ bwfm.o fakechip.o wifi_selftest.o: wifi.h bwfmbus.h bwfmproto.h fakechip.h net.h
 wifinet.o wififake.o: net.h wifi.h wifinet.h plat.h ulix.h
 wifisys.o: wifisys.c wifi.h wifinet.h wifiabi.h $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -Dhash=wifisys_unused_hash -c -o $@ $<
+v3dsys.o: v3dsys.c $(GENFILES) $(GENDIR)/ulix-api.h
+	$(CC) $(BOOKFLAGS) -Dhash=v3dsys_unused_hash -c -o $@ $<
+v3d.o v3dmodel.o: v3d.h plat.h ulix.h cache.h delay.h
 hdmiaudio.o: audio.h hdmicalc.h plat.h gic.h cache.h delay.h fb.h ulix.h
 pipes.o linux_abi.o: audio.h
 fatvfs.o: fatvfs.c fat.h usb.h $(GENFILES) $(GENDIR)/ulix-api.h
@@ -555,6 +567,10 @@ gui-test: ulix-shell.bin $(DISK)
 	QEMU_PORT=$${QEMU_PORT:-47800} python3 tools/gui_test.py ulix-shell.bin $(DISK)
 
 # The terminal window (chapter "The Terminal Window" of lit/winterm.nw): winsrv and winterm in qemu, text read off the screen dumps
+# 3D graphics (chapters "The V3D GPU" of lit/v3d.nw and "3D Graphics: Mesa" of lit/mesa.nw): softpipe, the driver with the model of the GPU, windows; needs MESA=1
+.PHONY: gl-test
+gl-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-47920} python3 tools/gl_test.py ulix-shell.bin $(DISK)
 .PHONY: winterm-test
 winterm-test: ulix-shell.bin $(DISK)
 	QEMU_PORT=$${QEMU_PORT:-47840} python3 tools/winterm_test.py ulix-shell.bin $(DISK)
