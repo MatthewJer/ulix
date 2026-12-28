@@ -13,6 +13,9 @@ enable_uart=1
 # ... on the PL011 (by default the PL011 belongs to Bluetooth and the pins get the mini UART)
 dtoverlay=disable-bt
 
+# the Bluetooth chip gets the mini UART (bt.c), whose speed follows the clock of the GPU core: the clock stays at its upper value
+core_freq_min=500
+
 # uncomment to see the messages of the boot loader on the serial console, too
 #uart_2ndstage=1
 

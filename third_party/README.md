@@ -73,6 +73,14 @@ See `LICENCE-CHECK-musl.md`.
 | what we add | `arm64/lit/mesa.nw` (a small libdrm, the choice of the driver, the connection of Vulkan to our windows, the example `cube`, tests), `arm64/lit/v3d.nw` (the kernel driver), `arm64/libc/mesa/` (`mesa.mk`, `setup.sh`), `arm64/tools/fetch-mesa-tools.sh`; no patches |
 | what it costs | Meson, Ninja and Bison 3 on the host: `arm64/tools/fetch-mesa-tools.sh` fetches them once into `arm64/host-tools` (82 MByte); 105 MByte of objects; programs of 7 to 14 MByte; the root disk has 128 instead of 64 MByte. `make MESA=0` leaves it out (default: on when the submodule and the host programs are there) |
 
+### ffmpeg (film player)
+
+See `LICENCE-CHECK-ffmpeg.md`: FFmpeg `n8.1.4`, shallow submodule (`git submodule update --init --depth 1 third_party/ffmpeg`), unmodified. Only the parts that `arm64/libc/Makefile` names in `FFMPEG_PARTS` are built. What we add is `arm64/lit/film.nw`.
+
+### links (the release archive in `third_party/links`, not a submodule)
+
+See `LICENCE-CHECK-links.md`: Links 2.30, unmodified; the build checks the SHA-256 and unpacks it into `arm64/libc/build`.
+
 ### nano (the release tarball in `third_party/nano`, not a submodule)
 
 See `LICENCE-CHECK-nano.md`: GNU nano 8.7.1, GPL-3.0-or-later, unmodified; it needs only ncurses. `make NANO=0` leaves it out.

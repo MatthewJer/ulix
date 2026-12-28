@@ -1,0 +1,1908 @@
+\chapter{Bluetooth}
+\label{ch:bluetooth}
+
+A person sits in front of the Raspberry Pi with a wireless keyboard or mouse, types \texttt{btsetup}, sees the devices around, chooses one, types the six digits on the new keyboard, and
+the keyboard works, now and after every boot. That is the same experience as chapter~\ref{ch:wifisetup} gives for Wi-Fi, and the parts have the same names:
+
+\begin{center}
+\begin{tabular}{lll}
+Wi-Fi & Bluetooth & what it is \\ \hline
+[[wifisetup]] & [[btsetup]] & the program for the person \\
+[[wifid]] & [[btd]] & the service that connects the known devices again \\
+[[/etc/wifi.conf]] & [[/etc/bt.conf]] & the known devices and their keys (mode 0600) \\
+[[wifi_enable]] & [[bt_enable]] & the switch in [[/etc/rc.conf]] \\
+\end{tabular}
+\end{center}
+
+\section{What runs where}
+
+There is one large difference. The Wi-Fi chip does most of the work itself, so a small driver in the kernel is enough. A Bluetooth chip (the \emph{controller}) only does the radio: the
+connections, the pairing dialogue and the meaning of the bytes are the job of the computer (the \emph{host}). That is a stack of protocols, and it reads what strangers send by radio. It does not
+belong into a kernel. So the kernel has only a serial port that carries whole packets, \texttt{/dev/bt0}, and one call that says ``this key report came from a keyboard''. Everything else is the
+program [[btd]]. A mistake there costs the wireless keyboard, not the machine.
+
+\begin{verbatim}
+   btsetup ---(/var/run/btd.sock: lines of text)--- btd        user space
+                                                     |  HCI, L2CAP, ATT, SMP, HID
+   --------------------------------------------- /dev/bt0 ---------------------
+      usbhid.c <--- key and mouse reports ---  bt.c           kernel
+                                                     |  packets over a serial line ("H4")
+                                                 CYW43455     the chip
+\end{verbatim}
+
+\paragraph{Two kinds of Bluetooth.} The chip speaks two radio languages that have little in common but the name. \emph{Classic} Bluetooth finds devices with an \emph{inquiry}, and the chips pair
+among themselves. \emph{Low Energy} (LE, since 2010) finds devices by the \emph{advertisements} they send, and the host does the pairing. Older keyboards are classic, most new keyboards and mice are LE, so [[btd]] needs both.
+
+\paragraph{What is there and what is not.} Keyboards and mice work, of both kinds. Not there: sound (headsets and speakers need the profile A2DP and an encoder), game pads, the lamps of a
+wireless keyboard, LE devices that hide behind changing addresses, and the newer pairing method of LE (section~\ref{sec:bluetooth:smp}). Other devices are listed as ``not supported'', like a network with WPA3 in [[wifisetup]].
+
+\section{The serial port of the chip (\texttt{bt.c})}
+\label{src:bt.c}
+
+The Bluetooth half of the CYW43455 hangs on GPIO 30 to 33: receive, transmit and the two lines that say ``I can take more'' (RTS, CTS). Two serial ports of the BCM2711 can be connected to these pins: the PL011, which is
+our console, and the \emph{mini UART}. The console stays where it is, Bluetooth gets the mini UART. It has one weakness: its speed is derived from the clock of the GPU core, which the firmware changes with the
+load. \texttt{config.txt} therefore holds the clock at its upper value (\texttt{core\_freq\_min=500}), and the driver asks the VideoCore for the clock instead of assuming one.
+
+The line runs at 115200 bits per second, the speed with which the chip starts. Keys and mouse movements need a hundredth of that; only the firmware of the chip (64~KByte, six seconds) would like more. A second speed
+would mean one more step that can fail, so we wait the six seconds.
+
+Packets on the line begin with a byte that tells their kind (this framing is called H4): 1 a command to the chip, 2 data, 4 an event from the chip. The length is in the header, so the kernel can hand out whole packets without understanding them.
+
+<<btabi.h>>=
+#ifndef BTABI_H
+#define BTABI_H
+// /dev/bt0: what bt.c (kernel) and btd (program) agree on. Only root may open it. A write is one whole H4 packet, a read returns one, or fails with EAGAIN: poll first.
+#define BT_POWER  0x40044201u                     // int: 0 the chip is off, 1 on (it starts with an empty memory; give it some time)
+#define BT_INFO   0x401c4202u                     // struct bt_info
+#define BT_INPUT  0x400c4203u                     // struct bt_input: a report of a keyboard or a mouse, in the form of the USB boot protocol
+
+#define BT_KEYBOARD 1
+#define BT_MOUSE    2
+#define BT_PACKET_MAX 1100                        // longer packets are not used by anybody here
+
+struct bt_info {
+  unsigned clock, baud;                           // of the serial port
+  unsigned lost;                                  // bytes that did not fit or could not be understood
+  unsigned char address[6];                       // the address that the chip should get (all 0: keep its own)
+  unsigned char pad[10];
+};
+struct bt_input { int kind;  unsigned char report[8]; };      // keyboard: modifiers, 0, six keys; mouse: buttons, dx, dy, wheel
+#endif
+@
+
+The registers have the layout of an old 16550 chip, in 32-bit words. The BCM2835 manual has the two interrupt bits the wrong way round; the well-known list of corrections says: bit 0 receive, bit 1 transmit, and bits 2 and 3 have to be set, too.
+
+<<bt.c>>=
+#include "ulix.h"
+#include "plat.h"
+#include "gic.h"
+#include "btabi.h"
+
+extern int vc_tag (u32 tag, int n, const u32 *in, u32 *out), expgpio (int line, int on);      // sdio.c: ask the VideoCore; the lines that only it can switch
+extern void usb_keyboard_report (const u8 *r, int n), usb_mouse_report (const u8 *r, int n);  // usbhid.c
+
+#define PERI      0xFE000000UL
+#define GPIO(off) (*(volatile u32 *)(KERNEL_VA + PERI + 0x200000 + (off)))
+#define AUX(off)  (*(volatile u32 *)(KERNEL_VA + PERI + 0x215000 + (off)))
+#define AUX_ENABLES 0x04              // bit 0: the mini UART
+#define MU_IO       0x40
+#define MU_IER      0x44              // interrupts: bit 0 receive, bit 1 transmit
+#define MU_IIR      0x48              // write 6: empty both FIFOs
+#define MU_LCR      0x4c              // 3: eight bits
+#define MU_MCR      0x50
+#define MU_LSR      0x54              // bit 0: a byte is there, bit 1: one was lost, bit 5: there is room for one
+#define MU_CNTL     0x60              // receiver, transmitter, RTS and CTS done by the hardware
+#define MU_BAUD     0x68
+#define AUX_INTID   (32 + 93)
+#define BT_ON       128               // line 0 of the expansion GPIO: the power of the Bluetooth half of the chip
+#define BAUD        115200
+
+int bt_irq = 0;                       // for irq.c; 0: not in use
+
+#define RING 8192
+static struct ring { u8 b[RING];  unsigned head, tail; } rx, tx;       // head: next to write, tail: next to read; both only grow
+static unsigned lost, clock;
+
+static unsigned count (const struct ring *r) { return r->head - r->tail; }
+static void put (struct ring *r, u8 c) { if (count (r) < RING) r->b[r->head++ % RING] = c;  else lost++; }
+static u8 peek (const struct ring *r, unsigned i) { return r->b[(r->tail + i) % RING]; }
+
+static int present (void) { return plat.mbox == PERI + 0x00b880; }     // the mailbox of a BCM2711: only there the addresses above are right
+
+<<bt.c: interrupt>>
+<<bt.c: packets>>
+<<bt.c: power>>
+<<bt.c: ioctl>>
+@
+
+The hardware buffers eight bytes in each direction. The interrupt handler moves them from and to two rings of 8~KByte. The transmit interrupt is on only while something waits to be sent. When the receive buffer is nearly full the hardware
+raises RTS and the chip waits, so a late interrupt loses nothing.
+
+<<bt.c: interrupt>>=
+static void transmit (void) {
+  while (count (&tx) && (AUX (MU_LSR) & 0x20)) AUX (MU_IO) = tx.b[tx.tail++ % RING];
+  AUX (MU_IER) = count (&tx) ? 0x0f : 0x0d;
+}
+
+void bt_interrupt (void) {
+  u32 st;
+  while ((st = AUX (MU_LSR)) & 3) {
+    if (st & 2) lost++;
+    if (st & 1) put (&rx, AUX (MU_IO));
+  }
+  transmit ();
+}
+@
+
+A packet is complete when its header and as many bytes as the header says have arrived. If the first byte is no packet kind, the two sides have lost each other; the driver drops bytes until one fits.
+
+<<bt.c: packets>>=
+static int packet_length (void) {                                       // of the packet at the start of rx, 0: not complete yet
+  for (;;) {
+    unsigned n = count (&rx), len;
+    if (!n) return 0;
+    u8 kind = peek (&rx, 0);
+    if (kind == 4) { if (n < 3) return 0;  len = 3 + peek (&rx, 2); }                                      // event: number, length
+    else if (kind == 2) { if (n < 5) return 0;  len = 5 + peek (&rx, 3) + 256 * peek (&rx, 4); }           // data: connection (2 bytes), length (2 bytes)
+    else if (kind == 3) { if (n < 4) return 0;  len = 4 + peek (&rx, 3); }                                 // speech: connection, length
+    else len = 0;
+    if (len == 0 || len > BT_PACKET_MAX) { rx.tail++;  lost++;  continue; }
+    return n >= len ? (int) len : 0;
+  }
+}
+
+int bt_ready (void) { return packet_length () > 0; }
+
+int bt_read (void *buf, int n) {
+  int len = packet_length ();
+  if (!len) return -11;                                                 // EAGAIN
+  if (n < len) return -22;                                              // EINVAL
+  for (int i = 0; i < len; i++) ((u8 *) buf)[i] = peek (&rx, i);        // (the copy may fault and start again: the packet is taken only when it is done)
+  rx.tail += len;
+  return len;
+}
+
+int bt_write (const void *buf, int n) {
+  if (!bt_irq) return -5;                                               // EIO: the chip is off
+  if (n <= 0 || n > BT_PACKET_MAX) return -22;
+  if (count (&tx) + n > RING) return -11;
+  for (int i = 0; i < n; i++) put (&tx, ((const u8 *) buf)[i]);
+  transmit ();
+  return n;
+}
+@
+
+Switching on: the pins, the serial port, and then the power line of the chip, so that the chip finds a computer that is ready. The program does the waiting (a tenth of a second between off and on), because a wait in the kernel stops everybody.
+
+<<bt.c: power>>=
+static void pins (void) {
+  u32 f = GPIO (0x0c);                                                  // GPFSEL3: pins 30 to 39, three bits each
+  f = (f & ~0xfffu) | 02222;                                            // 30 CTS, 31 RTS, 32 TXD, 33 RXD: ALT5 (2) is the mini UART
+  GPIO (0x0c) = f;
+  GPIO (0xe8) = (GPIO (0xe8) & 0x0fffffffu) | (1u @<< 28);               // pull registers, two bits each: CTS up, RTS none
+  GPIO (0xec) = (GPIO (0xec) & ~0xfu) | (1u @<< 2);                      // TXD none, RXD up
+}
+
+static u32 core_clock (void) {
+  u32 in[2] = { 4, 0 }, out[2];                                         // clock 4: the GPU core
+  return vc_tag (0x00030002, 2, in, out) == 0 && out[1] ? out[1] : 500000000;
+}
+
+static void power (int on) {
+  if (bt_irq) { AUX (MU_IER) = 0;  AUX (MU_CNTL) = 0; }
+  expgpio (BT_ON, 0);
+  bt_irq = 0;
+  rx.head = rx.tail = tx.head = tx.tail = 0;
+  if (!on) return;
+  pins ();
+  clock = core_clock ();
+  AUX (AUX_ENABLES) |= 1;
+  AUX (MU_CNTL) = 0;  AUX (MU_IER) = 0;
+  AUX (MU_LCR) = 3;   AUX (MU_MCR) = 2;  AUX (MU_IIR) = 6;
+  AUX (MU_BAUD) = (clock + 4 * BAUD) / (8 * BAUD) - 1;
+  AUX (MU_CNTL) = 0x3f;                                                 // both directions, automatic RTS (at four free places) and CTS
+  AUX (MU_IER) = 0x0d;
+  bt_irq = AUX_INTID;
+  gic_enable (bt_irq);
+  int answer = expgpio (BT_ON, 1);
+  printf ("bt: chip on (mailbox answer %d), mini UART at %d baud, core clock %d Hz\n", answer, BAUD, clock);
+}
+
+int bt_open (void) { return present () ? 0 : -19; }                     // ENODEV
+@
+
+The reports go to the functions that the USB driver calls, so the wireless keyboard types into the terminal, repeats keys, switches terminals and gives events to the window server without a line of new code.
+
+<<bt.c: ioctl>>=
+long bt_ioctl (unsigned long req, void *arg) {
+  if (req == BT_POWER) { power (*(int *) arg);  return 0; }
+  if (req == BT_INFO) {
+    struct bt_info i = { clock, BAUD, lost, { 0 }, { 0 } };
+    if (plat.genet_has_mac) {                                           // the network card's address plus 2: the numbers the makers of the board reserved for it
+      for (int k = 0; k < 6; k++) i.address[k] = plat.genet_mac[k];
+      i.address[5] += 2;
+    }
+    *(struct bt_info *) arg = i;
+    return 0;
+  }
+  if (req == BT_INPUT) {
+    struct bt_input in = *(struct bt_input *) arg;
+    if (in.kind == BT_KEYBOARD) usb_keyboard_report (in.report, 8);
+    else if (in.kind == BT_MOUSE) usb_mouse_report (in.report, 4);
+    else return -22;
+    return 0;
+  }
+  return -25;                                                           // ENOTTY
+}
+@
+
+\section{The file \texttt{/etc/bt.conf}}
+\label{sec:bluetooth:conf}
+
+One line for each known device, in the style of [[wifi.conf]]:
+
+\begin{quote}\begin{verbatim}
+    # /etc/bt.conf: the devices that btd connects (written by btd when btsetup has paired one)
+    device addr=DC:2C:26:11:22:33 type=classic kind=keyboard name="Ulix Keyboard" key=00112233445566778899aabbccddeeff
+    device addr=C4:11:22:33:44:55 type=random kind=mouse name="Travel Mouse" key=... ediv=1a2b rand=0102030405060708
+\end{verbatim}\end{quote}
+
+[[type]] is [[classic]], or for LE the kind of the address: [[public]] or [[random]]. The key was made during the pairing. Whoever has it can pretend to be the keyboard or read what is typed, so the file belongs to root and has mode 0600.
+[[ediv]] and [[rand]] are two numbers by which an LE device finds its copy of the key. Lines that do not parse are kept, as in [[wifi.conf]], and the functions for quoted strings and for reading the file are the ones of [[wificonf.h]].
+
+<<libc/btconf.h>>=
+#ifndef BTCONF_H
+#define BTCONF_H
+#include "wificonf.h"
+
+#define BT_CONF_PATH "/etc/bt.conf"
+enum { BT_CLASSIC, BT_PUBLIC, BT_RANDOM };            // the kind of a device's address
+#define KIND_KEYBOARD 1                               // bits: a device may be both
+#define KIND_MOUSE    2
+
+struct bt_device {
+  unsigned char addr[6];                              // in the order in which it is written: DC:2C:...
+  int  type, kind;
+  char name[64];
+  unsigned char key[16];                              // classic: the link key, LE: the long term key
+  unsigned ediv;                                      // LE: how the device finds the key
+  unsigned char rand[8];
+};
+
+static const char *const bt_types[] = { "classic", "public", "random" };
+static const char *const bt_kinds[] = { "other", "keyboard", "mouse", "keyboard+mouse" };
+
+static inline int bc_hex (const char **p, unsigned char *out, int n, int colon) {    // n bytes of two digits at *p (colon: with ':' between them): 1 and *p behind them, or 0
+  const char *s = *p;
+  for (int i = 0; i < n; i++) {
+    if (colon && i > 0 && *s++ != ':') return 0;
+    int hi = wc_hex (s[0]), lo = hi < 0 ? -1 : wc_hex (s[1]);
+    if (lo < 0) return 0;
+    out[i] = hi * 16 + lo;  s += 2;
+  }
+  *p = s;
+  return 1;
+}
+
+static inline int bc_choice (const char **p, const char *const *words, int n) {      // which of the words is at *p, -1: none
+  for (int i = 0; i < n; i++) if (wc_word (p, words[i])) return i;
+  return -1;
+}
+
+static inline int bc_parse (const char *p, struct bt_device *d) {      // 1: a device line, now in *d
+  int have = 0;
+  unsigned char e[2];
+  memset (d, 0, sizeof *d);
+  while (*p == ' ' || *p == '\t') p++;
+  if (!wc_word (&p, "device")) return 0;
+  for (;;) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == 0 || *p == '\n' || *p == '\r') break;
+    if (!strncmp (p, "addr=", 5))      { p += 5;  if (!bc_hex (&p, d->addr, 6, 1)) return 0;  have |= 1; }
+    else if (!strncmp (p, "type=", 5)) { p += 5;  if ((d->type = bc_choice (&p, bt_types, 3)) < 0) return 0;  have |= 2; }
+    else if (!strncmp (p, "kind=", 5)) { p += 5;  if ((d->kind = bc_choice (&p, bt_kinds, 4)) < 1) return 0;  have |= 4; }
+    else if (!strncmp (p, "name=", 5)) { p += 5;  if (!wc_quoted (&p, d->name, sizeof d->name)) return 0; }
+    else if (!strncmp (p, "key=", 4))  { p += 4;  if (!bc_hex (&p, d->key, 16, 0)) return 0;  have |= 8; }
+    else if (!strncmp (p, "ediv=", 5)) { p += 5;  if (!bc_hex (&p, e, 2, 0)) return 0;  d->ediv = e[0] * 256 + e[1]; }
+    else if (!strncmp (p, "rand=", 5)) { p += 5;  if (!bc_hex (&p, d->rand, 8, 0)) return 0; }
+    else return 0;
+    if (*p > ' ') return 0;                                            // (something sticks to the value)
+  }
+  return have == 15;
+}
+
+static inline char *bc_addr (const unsigned char *a) {                  // the address as text (a static buffer)
+  static char text[18];
+  snprintf (text, sizeof text, "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4], a[5]);
+  return text;
+}
+
+static inline int bc_format (const struct bt_device *d, char *out, int max) {    // the line with its newline: the length, -1: no room
+  char name[4 * sizeof d->name + 3], hex[33], rnd[17];
+  int n = wc_put_quoted (name, sizeof name, 0, d->name);
+  if (n < 0) return -1;
+  name[n] = 0;
+  for (int i = 0; i < 16; i++) snprintf (hex + 2 * i, 3, "%02x", d->key[i]);
+  for (int i = 0; i < 8; i++) snprintf (rnd + 2 * i, 3, "%02x", d->rand[i]);
+  n = snprintf (out, max, "device addr=%s type=%s kind=%s name=%s key=%s", bc_addr (d->addr), bt_types[d->type], bt_kinds[d->kind & 3], name, hex);
+  if (n < max && d->type != BT_CLASSIC) n += snprintf (out + n, max - n, " ediv=%04x rand=%s", d->ediv, rnd);
+  if (n + 1 >= max) return -1;
+  out[n++] = '\n';  out[n] = 0;
+  return n;
+}
+
+static inline int bc_load (const char *path, struct bt_device *list, int max) {
+  static char text[WC_FILE_MAX];
+  int count = 0;
+  wc_read_file (path, text, sizeof text);
+  for (char *line = strtok (text, "\n"); line && count < max; line = strtok (0, "\n")) if (bc_parse (line, &list[count])) count++;
+  return count;
+}
+
+// write the file again: without the device with this address, and with the line of "add" at the end (0: only remove). 0 = written. The new file replaces the old one in one step.
+static inline int bc_store (const char *path, const unsigned char *addr, const struct bt_device *add) {
+  static char old[WC_FILE_MAX], text[WC_FILE_MAX + 1024];
+  char tmp[96];
+  int used = 0;
+  wc_read_file (path, old, sizeof old);
+  for (char *p = old; *p; ) {
+    char *end = strchr (p, '\n');
+    int len = end ? end - p : (int) strlen (p);
+    struct bt_device other;
+    if (end) *end = 0;
+    if (!bc_parse (p, &other) || memcmp (other.addr, addr, 6) != 0) { memcpy (text + used, p, len);  used += len;  text[used++] = '\n'; }
+    p += len + (end != 0);
+  }
+  if (add) { int n = bc_format (add, text + used, sizeof text - used);  if (n < 0) return -1;  used += n; }
+  if (snprintf (tmp, sizeof tmp, "%s.new", path) >= (int) sizeof tmp) return -1;
+  unlink (tmp);
+  int fd = open (tmp, O_WRONLY | O_CREAT, 0600);
+  if (fd < 0) return -1;
+  int ok = write (fd, text, used) == used;
+  close (fd);
+  WC_CHMOD (tmp, 0600);
+  if (ok && rename (tmp, path) != 0) { unlink (path);  ok = rename (tmp, path) == 0; }
+  if (!ok) unlink (tmp);
+  return ok ? 0 : -1;
+}
+#endif
+@
+
+\section{What a report means (\texttt{hidmap.h})}
+\label{sec:bluetooth:hidmap}
+
+A keyboard or mouse sends short \emph{reports}. For the kernel a report has the form of the USB boot protocol. Classic devices can be told to send exactly that. LE devices need not know it; they have a \emph{report map} instead, a little program in a byte
+code (it comes from USB) that describes their reports bit by bit: ``report 2 begins with five buttons of one bit, three bits of nothing, then X and Y with twelve bits each''. We read the map once and
+keep a list of the fields that are interesting: keys, buttons, movement.
+
+The byte code has \emph{global} items (page, sizes, numbers: they stay until changed), \emph{local} items (the usages: they are used up by the next main item) and \emph{main} items ([[Input]] makes fields). The low two bits of an item say how many bytes of value follow.
+
+<<libc/hidmap.h>>=
+#ifndef HIDMAP_H
+#define HIDMAP_H
+#include <string.h>
+
+#define PAGE_DESKTOP 1                                 // usages 0x30 X, 0x31 Y, 0x38 wheel
+#define PAGE_KEYS    7                                 // the key numbers that USB uses
+#define PAGE_BUTTONS 9
+#define HID_FIELDS   96
+
+struct hid_field { unsigned char id, page, size, array;  unsigned short bit, usage;  int min; };     // array: the value is a usage; else it belongs to "usage"
+struct hid_map { int n;  struct hid_field f[HID_FIELDS]; };
+
+static inline void hid_parse (const unsigned char *p, int len, struct hid_map *m) {
+  struct { unsigned page, size, count, id;  int min; } g = { 0, 0, 0, 0, 0 }, saved = g;
+  unsigned usage[32], nu = 0, umin = 0, umax = 0, bits[256];
+  memset (m, 0, sizeof *m);
+  memset (bits, 0, sizeof bits);
+  for (int i = 0; i < len; ) {
+    int item = p[i++], n = item & 3;
+    if (item == 0xfe) { if (i < len) i += 2 + p[i];  continue; }                   // a long item: nobody uses them
+    if (n == 3) n = 4;
+    if (i + n > len) break;
+    unsigned v = 0;
+    for (int k = 0; k < n; k++) v |= (unsigned) p[i + k] @<< (8 * k);
+    int sv = n == 1 ? (signed char) v : n == 2 ? (short) v : (int) v;
+    i += n;
+    switch (item & 0xfc) {
+      case 0x04: g.page = v;  break;
+      case 0x14: g.min = sv;  break;
+      case 0x74: g.size = v;  break;
+      case 0x84: g.id = v & 255;  break;
+      case 0x94: g.count = v;  break;
+      case 0xa4: saved = g;  break;                                                // push, pop
+      case 0xb4: g = saved;  break;
+      case 0x08: if (nu < 32) usage[nu++] = v;  break;
+      case 0x18: umin = v;  break;
+      case 0x28: umax = v;  break;
+      case 0x80:                                                                   // Input: v bit 0 constant (filling), bit 1 variable (else an array)
+        for (unsigned k = 0; k < g.count && k < 1024; k++) {
+          unsigned u = nu ? usage[k < nu ? k : nu - 1] : umin + k;
+          int wanted = !(v & 1) && g.size >= 1 && g.size <= 32 && bits[g.id] < 1024 &&
+                       (g.page == PAGE_KEYS || (g.page == PAGE_BUTTONS && u >= 1 && u <= 3) || (g.page == PAGE_DESKTOP && (u == 0x30 || u == 0x31 || u == 0x38)));
+          if ((v & 2) && g.page == PAGE_KEYS && !nu && u > umax) wanted = 0;
+          if (wanted && m->n < HID_FIELDS && ((v & 2) || g.page == PAGE_KEYS)) {
+            struct hid_field *f = &m->f[m->n];
+            f->id = g.id;  f->page = g.page;  f->size = g.size;  f->array = !(v & 2);  f->bit = bits[g.id];
+            f->usage = (v & 2) ? u : umin;  f->min = g.min;
+            m->n++;
+          }
+          if (bits[g.id] < 100000) bits[g.id] += g.size;
+        }
+        /* fall through */
+      case 0x90: case 0xb0: case 0xa0: case 0xc0: nu = 0;  umin = umax = 0;  break;         // Output, Feature, Collection, End: the local items are used up
+    }
+  }
+}
+
+static inline int hid_value (const struct hid_field *f, const unsigned char *r, int len) {   // the bits of the field; with a sign if its range has negative numbers
+  unsigned v = 0;
+  for (int k = 0; k < f->size; k++) {
+    int b = f->bit + k;
+    if (b / 8 < len && (r[b / 8] >> (b % 8)) & 1) v |= 1u @<< k;
+  }
+  if (f->min < 0 && f->size < 32 && (v >> (f->size - 1)) & 1) v |= ~0u @<< f->size;
+  return (int) v;
+}
+
+static inline int hid_kinds (const struct hid_map *m, int id) {         // which kinds of device have fields in report id (-1: in any)
+  int kinds = 0;
+  for (int i = 0; i < m->n; i++) if (id < 0 || m->f[i].id == id) kinds |= m->f[i].page == PAGE_KEYS ? 1 : 2;
+  return kinds;
+}
+
+struct hid_state { unsigned char keys[8];  int buttons, dx, dy, wheel; };          // keys: as in the boot protocol
+
+static inline void hid_decode (const struct hid_map *m, int id, const unsigned char *r, int len, struct hid_state *s) {
+  int nkeys = 0;
+  s->dx = s->dy = s->wheel = 0;
+  if (hid_kinds (m, id) & 1) memset (s->keys, 0, 8);
+  if (hid_kinds (m, id) & 2) s->buttons = 0;
+  for (int i = 0; i < m->n; i++) {
+    const struct hid_field *f = &m->f[i];
+    if (f->id != id) continue;
+    int v = hid_value (f, r, len);
+    if (f->page == PAGE_BUTTONS) s->buttons |= (v & 1) @<< (f->usage - 1);
+    else if (f->page == PAGE_DESKTOP) { if (f->usage == 0x30) s->dx = v;  else if (f->usage == 0x31) s->dy = v;  else s->wheel = v; }
+    else {
+      int key = f->array ? (v ? f->usage + v - f->min : 0) : v ? f->usage : 0;
+      if (key >= 0xe0 && key <= 0xe7) s->keys[0] |= 1 @<< (key - 0xe0);
+      else if (key >= 4 && key < 0xe0 && nkeys < 6) s->keys[2 + nkeys++] = key;
+    }
+  }
+}
+#endif
+@
+
+160 fields are enough even for a keyboard that has a bit for each of its keys.
+
+\section{The arithmetic of LE pairing (\texttt{btcrypto.h})}
+\label{sec:bluetooth:smp}
+
+With classic Bluetooth the two chips agree on a key among themselves. With LE the hosts do it, by a dialogue called SMP. In the older form of it (``LE legacy pairing'', which every LE device must accept unless its maker forbids it) the two sides share a small
+secret, the \emph{temporary key}: the six digits that the person types on the new keyboard, or simply 0 for a mouse, which has no digits. Then
+
+\begin{enumerate}
+\item each side takes a random number and sends a \emph{confirmation} [[c1]], computed from it, the temporary key and both addresses;
+\item each side sends the random number itself; the other one computes the confirmation again and compares. Who did not know the digits is found out here;
+\item both compute the \emph{short term key} [[s1]] from the two random numbers and switch the encryption on;
+\item protected by it, the keyboard sends the \emph{long term key}, which is stored for all later connections.
+\end{enumerate}
+
+How safe is that? Afterwards the connection is encrypted with AES. But who records the pairing itself can try the million values of six digits in less than a second (for a mouse there is nothing to try) and then has the long term key. Pair at home, not in a caf\'e.
+The newer method (``LE Secure Connections'') prevents this with an exchange of public keys on an elliptic curve; it is the first thing to add here.
+
+Only AES with a key of 128 bits is needed, and only in the direction of encryption. This is the plain form of the standard, byte by byte, with the S-box computed at the start. (It is not protected against an attacker who measures its running time on this machine; that one
+has better ways.) The Bluetooth standard writes the most significant byte first here and last on the air, so everything is turned around on the way in and out.
+
+<<libc/btcrypto.h>>=
+#ifndef BTCRYPTO_H
+#define BTCRYPTO_H
+#include <string.h>
+
+static unsigned char aes_sbox[256];
+
+static inline unsigned char aes_x2 (unsigned char a) { return (a @<< 1) ^ (a & 0x80 ? 0x1b : 0); }           // times x in the field of AES
+
+static inline void aes_init (void) {                                    // p runs through all numbers but 0 (powers of 3), q through their inverses
+  unsigned char p = 1, q = 1;
+  do {
+    p = p ^ aes_x2 (p);
+    q ^= q @<< 1;  q ^= q @<< 2;  q ^= q @<< 4;  if (q & 0x80) q ^= 0x09;
+    unsigned char r = q ^ (q @<< 1 | q >> 7) ^ (q @<< 2 | q >> 6) ^ (q @<< 3 | q >> 5) ^ (q @<< 4 | q >> 4);
+    aes_sbox[p] = r ^ 0x63;
+  } while (p != 1);
+  aes_sbox[0] = 0x63;
+}
+
+static inline void aes128 (const unsigned char key[16], const unsigned char in[16], unsigned char out[16]) {
+  unsigned char k[16], s[16], t[16], rcon = 1;
+  if (!aes_sbox[0]) aes_init ();
+  memcpy (k, key, 16);
+  for (int i = 0; i < 16; i++) s[i] = in[i] ^ k[i];
+  for (int round = 1; round <= 10; round++) {
+    for (int i = 0; i < 16; i++) t[i] = aes_sbox[s[(i + 4 * (i % 4)) % 16]];                               // SubBytes and ShiftRows
+    for (int c = 0; c < 16; c += 4) {                                                                    // MixColumns, not in the last round
+      unsigned char all = t[c] ^ t[c + 1] ^ t[c + 2] ^ t[c + 3];
+      for (int i = 0; i < 4; i++) s[c + i] = round == 10 ? t[c + i] : t[c + i] ^ all ^ aes_x2 (t[c + i] ^ t[c + (i + 1) % 4]);
+    }
+    unsigned char w[4] = { aes_sbox[k[13]] ^ rcon, aes_sbox[k[14]], aes_sbox[k[15]], aes_sbox[k[12]] };      // the key of this round
+    for (int i = 0; i < 16; i++) k[i] ^= i < 4 ? w[i] : k[i - 4];
+    rcon = aes_x2 (rcon);
+    for (int i = 0; i < 16; i++) s[i] ^= k[i];
+  }
+  memcpy (out, s, 16);
+}
+
+static inline void smp_e (const unsigned char k[16], const unsigned char in[16], unsigned char out[16]) {    // AES with everything in the order of the air
+  unsigned char kr[16], ir[16], or[16];
+  for (int i = 0; i < 16; i++) { kr[i] = k[15 - i];  ir[i] = in[15 - i]; }
+  aes128 (kr, ir, or);
+  for (int i = 0; i < 16; i++) out[i] = or[15 - i];
+}
+
+// the confirmation: k temporary key, r random number, the pairing request and answer (7 bytes), type (0 public, 1 random) and address of the side that connects (i) and the other (r)
+static inline void smp_c1 (const unsigned char k[16], const unsigned char r[16], const unsigned char preq[7], const unsigned char pres[7],
+                           int iat, const unsigned char ia[6], int rat, const unsigned char ra[6], unsigned char out[16]) {
+  unsigned char p1[16], p2[16];
+  p1[0] = iat;  p1[1] = rat;  memcpy (p1 + 2, preq, 7);  memcpy (p1 + 9, pres, 7);
+  memcpy (p2, ra, 6);  memcpy (p2 + 6, ia, 6);  memset (p2 + 12, 0, 4);
+  for (int i = 0; i < 16; i++) p1[i] ^= r[i];
+  smp_e (k, p1, out);
+  for (int i = 0; i < 16; i++) out[i] ^= p2[i];
+  smp_e (k, out, out);
+}
+
+static inline void smp_s1 (const unsigned char k[16], const unsigned char r1[16], const unsigned char r2[16], unsigned char out[16]) {   // the short term key; r1: of the device, r2: ours
+  unsigned char r[16];
+  memcpy (r, r2, 8);  memcpy (r + 8, r1, 8);
+  smp_e (k, r, out);
+}
+#endif
+@
+
+\section{The language between \texttt{btsetup} and \texttt{btd}}
+\label{sec:bluetooth:control}
+
+Only one program can own the chip, and that is [[btd]]. So [[btsetup]] asks it, over the socket \texttt{/var/run/btd.sock}. A question is one line, the answer some lines and at the end \texttt{ok} or \texttt{error} with a text for the person:
+
+\begin{center}
+\begin{tabular}{lll}
+question & lines of the answer & who \\ \hline
+\texttt{status} & \texttt{chip ...}, \texttt{device ...} for each known device, \texttt{note ...} with a problem & everybody \\
+\texttt{scan} & \texttt{device ...} for each device, known or in range & root \\
+\texttt{pair ADDR} & \texttt{type DIGITS}: the person has to type them on the keyboard & root \\
+\texttt{drop ADDR} & end the connection & root \\
+\texttt{forget ADDR} & end it, and delete the key & root \\
+\end{tabular}
+\end{center}
+
+\noindent A device is described as \texttt{device ADDR TYPE KIND SIGNAL STATE NAME}, where the state is \texttt{new}, \texttt{known} or \texttt{connected} and a signal of 0 means ``not heard''. [[pair]] works for devices of the last scan. If [[btsetup]] goes away in the middle of a pairing, the pairing ends.
+@
+
+\section{The service \texttt{btd}}
+\label{sec:bluetooth:btd}
+
+[[btd]] owns the chip. The code goes from the bottom to the top: packets and commands (HCI), pairing, the two ways to a keyboard (classic: L2CAP and HID; LE: ATT), and at the end the loop that waits for devices and questions.
+
+\paragraph{Straight on, although everything happens at once.} The chip reports events whenever it likes. A program made of event handlers alone is hard to read: the steps of a pairing would be spread over ten functions. So the handlers here only
+note what happened (``encrypted: yes''), and the steps are written one below the other, with [[WAIT]] between them. [[WAIT (condition, ms)]] handles packets until the condition is true or the time is up. Keys of a keyboard
+that is already connected are packets, too, and so they go on working while another device is being paired.
+
+<<libc/btd.c>>=
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <time.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include "ulixwifi.h"                                  // (for the chmod of the book)
+#include "btconf.h"
+#include "hidmap.h"
+#include "btcrypto.h"
+#include "../btabi.h"
+
+#define BT_SOCKET   "/var/run/btd.sock"
+#define FIRMWARE    "/lib/firmware/brcm"
+#define MAX_KNOWN   16
+#define MAX_CONN    4
+#define MAX_REPORTS 12
+#define MAX_SEEN    48
+typedef unsigned char u8;
+
+struct known {                                         // a device of /etc/bt.conf, and what we have learned about it since the start
+  int used;
+  struct bt_device d;
+  int have_map, nrep;                                  // LE: its report map, and which attribute carries which report
+  struct hid_map map;
+  int handle[MAX_REPORTS], id[MAX_REPORTS];
+  int tried;                                           // classic: called once after the start
+  char note[200];                                      // why it could not be connected the last time
+  long retry;                                          // not before this time
+};
+
+struct chan { int psm, local, remote, ident, asked, ours, theirs; };      // a classic L2CAP channel; ident: an unanswered request; ours, theirs: the settings that have been accepted
+
+enum { FREE, CONNECTING, OPEN, CLOSED };
+struct conn {
+  int state, status, handle, waiting;                  // waiting: the device called us, set it up
+  struct known *k;
+  int pairing;                                         // a person has asked for this pairing: only then a new key is accepted
+  int auth, encrypted;                                 // -1: no answer yet, else the status (auth), 1 or minus the status (encrypted)
+  int new_key;
+  u8  in[BT_PACKET_MAX];  int have, want;               // the L2CAP packet that is arriving in pieces
+  struct chan ctl, intr;                               // HID: commands, reports
+  int answer;                                          // the result of a HID command
+  unsigned smp_have;  u8 smp[16][20];                   // SMP: the last message of each kind
+  u8  att[BT_PACKET_MAX];  int att_len;                 // ATT: the answer
+  int ready;
+  struct hid_state hid;
+};
+
+static struct known known[MAX_KNOWN], fresh;           // fresh: the device that is being paired
+static struct conn conns[MAX_CONN];
+static int hci = -1, listener = -1, client = -1, client_gone, knock, quit, initiating;
+static char trouble[200];                              // why the last step failed, for the person
+
+static long now (void) { struct timespec t;  clock_gettime (CLOCK_MONOTONIC, &t);  return t.tv_sec * 1000L + t.tv_nsec / 1000000; }
+
+static int fail (const char *fmt, ...) {
+  va_list ap;
+  va_start (ap, fmt);  vsnprintf (trouble, sizeof trouble, fmt, ap);  va_end (ap);
+  return -1;
+}
+
+static void tell (const char *fmt, ...) {              // a line for btsetup
+  char text[256];
+  va_list ap;
+  va_start (ap, fmt);  int n = vsnprintf (text, sizeof text, fmt, ap);  va_end (ap);
+  if (client >= 0 && !client_gone && write (client, text, n < (int) sizeof text ? n : (int) sizeof text - 1) < 0) client_gone = 1;
+}
+
+static void turn (u8 *to, const u8 *from) { for (int i = 0; i < 6; i++) to[i] = from[5 - i]; }      // addresses travel with the last byte first
+#define W(v) (u8) (v), (u8) ((v) >> 8)                 // a 16-bit number as two bytes
+static int w (const u8 *p) { return p[0] | p[1] @<< 8; }
+
+<<libc/btd.c: commands>>
+<<libc/btd.c: scan results>>
+<<libc/btd.c: L2CAP>>
+<<libc/btd.c: classic channels>>
+<<libc/btd.c: input>>
+<<libc/btd.c: LE messages>>
+<<libc/btd.c: events>>
+<<libc/btd.c: starting the chip>>
+<<libc/btd.c: security of classic>>
+<<libc/btd.c: classic HID>>
+<<libc/btd.c: security of LE>>
+<<libc/btd.c: LE HID>>
+<<libc/btd.c: connecting>>
+<<libc/btd.c: scan>>
+<<libc/btd.c: questions>>
+<<libc/btd.c: main>>
+@
+
+\subsection{Commands and events}
+
+A command has a number and parameters; the chip answers each with an event, ``complete'' (with a result) or ``status'' (``I have begun, another event will follow''). [[hci_cmd]] sends one and waits for its answer. What arrives in between goes into a queue and is handled later, in order.
+
+<<libc/btd.c: commands>>=
+struct packet { struct packet *next;  int len;  u8 b[]; };
+static struct packet *first, **last = &first;
+
+static void handle_packet (u8 *p, int len);
+
+static int read_packet (u8 *p, int ms) {               // one packet from the chip, 0: none in this time. Watches the socket as well.
+  struct pollfd f[2] = { { hci, POLLIN, 0 }, { client >= 0 ? client : listener, POLLIN, 0 } };
+  int n = client_gone || knock || f[1].fd < 0 ? 1 : 2;
+  if (poll (f, n, ms) <= 0) return 0;
+  if (n == 2 && f[1].revents) {
+    char c;
+    if (client < 0) knock = 1;                         // somebody has a question: the main loop looks after it
+    else if (read (client, &c, 1) <= 0) client_gone = 1;
+  }
+  if (!(f[0].revents & POLLIN)) return 0;
+  int len = read (hci, p, BT_PACKET_MAX);
+  return len > 0 ? len : 0;
+}
+
+static void hci_step (int ms) {                        // handle one packet, wait for it at most this long
+  u8 b[BT_PACKET_MAX];
+  struct packet *q = first;
+  if (q) {
+    if (!(first = q->next)) last = &first;
+    memcpy (b, q->b, q->len);
+    int len = q->len;
+    free (q);
+    handle_packet (b, len);
+    return;
+  }
+  int len = read_packet (b, ms);
+  if (len) handle_packet (b, len);
+}
+
+#define WAIT(condition, ms) ({ long end_ = now () + (ms);  while (!(condition) && !client_gone && !quit && now () < end_) hci_step (50);  (condition); })
+
+static int hci_cmd (int op, const void *par, int len, void *result, int max) {      // the status (0 = good), -1: no answer
+  u8 b[BT_PACKET_MAX] = { 1, W (op), len };
+  if (len) memcpy (b + 4, par, len);
+  if (write (hci, b, 4 + len) != 4 + len) return -1;
+  for (long end = now () + 3000; now () < end; ) {
+    int n = read_packet (b, 100);
+    if (!n) continue;
+    if (b[0] == 4 && b[1] == 0x0e && n >= 7 && w (b + 4) == op) {
+      if (result) { memset (result, 0, max);  memcpy (result, b + 7, n - 7 < max ? n - 7 : max); }
+      return b[6];
+    }
+    if (b[0] == 4 && b[1] == 0x0f && n >= 7 && w (b + 5) == op) return b[3];
+    struct packet *q = malloc (sizeof *q + n);
+    if (!q) continue;
+    q->next = 0;  q->len = n;  memcpy (q->b, b, n);
+    *last = q;  last = &q->next;
+  }
+  printf ("btd: the chip does not answer command %04x\n", op);
+  return -1;
+}
+#define CMD(op, ...) ({ u8 par_[] = { __VA_ARGS__ };  hci_cmd (op, par_, sizeof par_, 0, 0); })
+
+static int random_bytes (u8 *p, int n) {                // from the generator of the chip, eight at a time (it encrypts everything later, so it is trusted anyway)
+  for (; n > 0; p += 8, n -= 8) {
+    u8 r[8];
+    if (hci_cmd (0x2018, 0, 0, r, 8) != 0) return fail ("the chip gave no random numbers: no safe pairing");
+    memcpy (p, r, n < 8 ? n : 8);
+  }
+  return 0;
+}
+
+static struct conn *by_handle (int h) { for (int i = 0; i < MAX_CONN; i++) if (conns[i].state == OPEN && conns[i].handle == h) return &conns[i];  return 0; }
+static struct conn *by_addr (const u8 *air) {           // the address as it came from the chip
+  u8 a[6];
+  turn (a, air);
+  for (int i = 0; i < MAX_CONN; i++) if (conns[i].state != FREE && conns[i].k && !memcmp (conns[i].k->d.addr, a, 6)) return &conns[i];
+  return 0;
+}
+static struct conn *conn_of (const struct known *k) { for (int i = 0; i < MAX_CONN; i++) if (conns[i].state != FREE && conns[i].k == k) return &conns[i];  return 0; }
+static struct known *known_addr (const u8 *a) { for (int i = 0; i < MAX_KNOWN; i++) if (known[i].used && !memcmp (known[i].d.addr, a, 6)) return &known[i];  return 0; }
+
+static struct conn *new_conn (struct known *k, int state) {
+  for (int i = 0; i < MAX_CONN; i++) {
+    struct conn *c = &conns[i];
+    if (c->state != FREE) continue;
+    memset (c, 0, sizeof *c);
+    c->state = state;  c->k = k;  c->auth = -1;  c->answer = -1;
+    c->ctl.psm = 0x11;  c->ctl.local = 0x40 + 2 * i;  c->intr.psm = 0x13;  c->intr.local = 0x41 + 2 * i;
+    return c;
+  }
+  return 0;
+}
+@
+
+\subsection{Who is there}
+
+Classic devices answer an inquiry with their \emph{class}, a number that says ``keyboard'' or ``mouse'', LE devices send advertisements. Both may contain a list of small records: the name, what the device looks like, the services it offers (0x1812 is ``keyboard, mouse and the like'').
+
+<<libc/btd.c: scan results>>=
+static struct seen { struct bt_device d;  int rssi, repeat, clock; } seen[MAX_SEEN];
+static int nseen, inquiry_done, name_done;
+
+static struct seen *see (const u8 *air, int type, int rssi) {
+  u8 a[6];
+  turn (a, air);
+  struct seen *s = 0;
+  for (int i = 0; i < nseen; i++) if (seen[i].d.type == type && !memcmp (seen[i].d.addr, a, 6)) s = &seen[i];
+  if (!s) {
+    if (nseen == MAX_SEEN) return 0;
+    s = &seen[nseen++];
+    memset (s, 0, sizeof *s);
+    memcpy (s->d.addr, a, 6);  s->d.type = type;
+  }
+  s->rssi = rssi ? rssi : -99;
+  return s;
+}
+
+static void set_name (struct bt_device *d, const u8 *p, int n) {        // a name comes from a stranger: only what a terminal can show
+  int k = 0;
+  for (int i = 0; i < n && p[i] && k < (int) sizeof d->name - 1; i++) d->name[k++] = p[i] < 32 || p[i] > 126 ? '?' : p[i];
+  while (k && d->name[k - 1] == ' ') k--;
+  d->name[k] = 0;
+}
+
+static void see_records (struct seen *s, const u8 *p, int n) {          // records: length, kind, data
+  for (int i = 0; i + 1 < n && p[i] && i + 1 + p[i] <= n; i += 1 + p[i]) {
+    const u8 *d = p + i + 2;
+    int len = p[i] - 1, kind = p[i + 1];
+    if (kind == 9 || (kind == 8 && !s->d.name[0])) set_name (&s->d, d, len);
+    if (kind == 0x19 && len == 2 && w (d) == 0x3c1) s->d.kind = KIND_KEYBOARD;
+    if (kind == 0x19 && len == 2 && w (d) == 0x3c2) s->d.kind = KIND_MOUSE;
+    if (kind == 2 || kind == 3) for (int k = 0; k + 1 < len; k += 2) if (w (d + k) == 0x1812 && !s->d.kind) s->d.kind = 3;     // one of the two: the report map will tell
+  }
+}
+
+static void see_class (struct seen *s, const u8 *c) {                   // three bytes; major class 5: "peripheral", then a bit each for keyboard and mouse
+  if ((c[1] & 0x1f) == 5) s->d.kind = (c[0] >> 6) & 3;
+}
+@
+
+\subsection{Data: L2CAP}
+
+Between two connected devices L2CAP makes numbered channels out of one stream of packets. A packet may arrive in pieces, so they are put together first. With LE the channels have fixed numbers: 4 for the attributes (ATT), 5 for requests about the connection, 6 for the pairing (SMP). With classic Bluetooth channels are
+opened by a dialogue on channel 1: connect, then each side proposes settings and the other one accepts.
+
+<<libc/btd.c: L2CAP>>=
+static void send_data (struct conn *c, int cid, const u8 *d, int n) {     // (the chip has room for some packets; we never have more than two or three on the way, so nobody counts)
+  u8 b[BT_PACKET_MAX] = { 2, W (c->handle), W (n + 4), W (n), W (cid) };
+  memcpy (b + 9, d, n);
+  if (c->state == OPEN && write (hci, b, 9 + n) != 9 + n) printf ("btd: could not send\n");
+}
+#define SEND(c, cid, ...) do { u8 d_[] = { __VA_ARGS__ };  send_data (c, cid, d_, sizeof d_); } while (0)
+
+static void le_attribute (struct conn *c, u8 *p, int n);
+static void le_pairing (struct conn *c, u8 *p, int n);
+static void classic_signal (struct conn *c, u8 *p, int n);
+static void classic_report (struct conn *c, u8 *p, int n);
+
+static void le_signal (struct conn *c, u8 *p, int n) {                  // the device asks for another rhythm (it wants to save its battery): granted
+  if (n < 12 || p[0] != 0x12) return;
+  int lo = w (p + 4), hi = w (p + 6), latency = w (p + 8), timeout = w (p + 10);
+  int good = lo >= 6 && lo <= hi && hi <= 3200 && latency < 500 && timeout >= 10 && timeout <= 3200 && timeout * 4 > (1 + latency) * hi;
+  SEND (c, 5, 0x13, p[1], W (2), W (!good));
+  if (good) CMD (0x2013, W (c->handle), W (lo), W (hi), W (latency), W (timeout), W (0), W (0));
+}
+
+static void handle_data (u8 *p, int n) {                                // p: connection and piece mark, length, data
+  struct conn *c = n >= 4 ? by_handle (w (p) & 0xfff) : 0;
+  if (!c) return;
+  int piece = (p[1] >> 4) & 3;
+  p += 4;  n -= 4;
+  if (piece != 1) c->have = 0;                                          // 1: goes on
+  if (c->have + n > (int) sizeof c->in) { c->have = 0;  return; }
+  memcpy (c->in + c->have, p, n);  c->have += n;
+  if (c->have < 4 || c->have < 4 + w (c->in)) return;
+  int len = w (c->in), cid = w (c->in + 2);
+  u8 *d = c->in + 4;
+  c->have = 0;
+  if (len == 0) return;
+  if (c->k->d.type != BT_CLASSIC) {
+    if (cid == 4) le_attribute (c, d, len);
+    if (cid == 5) le_signal (c, d, len);
+    if (cid == 6) le_pairing (c, d, len);
+  } else {
+    if (cid == 1) classic_signal (c, d, len);
+    if (cid == c->ctl.local && (d[0] & 0xf0) == 0) c->answer = d[0] & 15;                  // HANDSHAKE: the result of our command
+    if (cid == c->intr.local) classic_report (c, d, len);
+  }
+}
+@
+
+The classic dialogue. A keyboard that wakes up calls the computer and opens both channels itself. \textbf{No channel is opened before the connection is encrypted} with the stored key: a stranger who pretends to have the address of the
+keyboard could otherwise type commands (that is not a theory; several systems had this hole in 2023, CVE-2023-45866). Until then the answer is ``pending''.
+
+<<libc/btd.c: classic channels>>=
+static struct chan *chan_psm (struct conn *c, int psm)  { return psm == 0x11 ? &c->ctl : psm == 0x13 ? &c->intr : 0; }
+static struct chan *chan_local (struct conn *c, int id) { return id == c->ctl.local ? &c->ctl : id == c->intr.local ? &c->intr : 0; }
+static int chan_open (const struct chan *h) { return h->remote && h->ours && h->theirs; }
+
+static int next_ident (void) { static u8 id;  return ++id ? id : ++id; }      // requests are numbered, 0 is not allowed
+static void propose (struct conn *c, struct chan *h) { SEND (c, 1, 4, next_ident (), W (4), W (h->remote), W (0)); }      // our settings: the usual ones (nothing to say)
+
+static void admit (struct conn *c, struct chan *h) {                    // answer a waiting request of the device with yes
+  if (!h->asked) return;
+  h->asked = 0;
+  SEND (c, 1, 3, h->ident, W (8), W (h->local), W (h->remote), W (0), W (0));
+  propose (c, h);
+}
+
+static void classic_signal (struct conn *c, u8 *p, int n) {             // one or more messages: code, ident, length, data
+  while (n >= 4 && n >= 4 + w (p + 2)) {
+    int code = p[0], id = p[1], len = w (p + 2);
+    u8 *d = p + 4;
+    struct chan *h;
+    if (code == 2 && len >= 4) {                                        // the device opens a channel
+      int remote = w (d + 2);
+      h = chan_psm (c, w (d));
+      if (!h) SEND (c, 1, 3, id, W (8), W (0), W (remote), W (2), W (0));                   // we do not have this service
+      else {
+        h->remote = remote;  h->ident = id;  h->asked = 1;  h->ours = h->theirs = 0;
+        if (c->encrypted == 1) admit (c, h);
+        else SEND (c, 1, 3, id, W (8), W (h->local), W (remote), W (1), W (1));              // pending: first the encryption
+      }
+    } else if (code == 3 && len >= 8) {                                 // the answer to our request: remote, local, result (0 yes, 1 pending)
+      if ((h = chan_local (c, w (d + 2))) && w (d + 4) == 0) { h->remote = w (d);  propose (c, h); }
+      else if (h && w (d + 4) != 1) h->remote = -1;
+    } else if (code == 4 && len >= 4) {                                 // its settings: accepted as they are
+      if ((h = chan_local (c, w (d))) && h->remote > 0) { SEND (c, 1, 5, id, W (6), W (h->remote), W (0), W (0));  h->theirs = 1; }
+    } else if (code == 5 && len >= 6) {
+      if ((h = chan_local (c, w (d))) && w (d + 4) == 0) h->ours = 1;
+    } else if (code == 6 && len >= 4) {                                 // it closes a channel
+      SEND (c, 1, 7, id, W (4), d[0], d[1], d[2], d[3]);
+      if ((h = chan_local (c, w (d)))) { h->remote = h->ours = h->theirs = 0;  c->ready = 0; }
+    } else if (code == 8) SEND (c, 1, 9, id, W (0));                    // echo
+    else if (code == 10 && len >= 2) {                                  // "what can you do?": 2 features: none, 3 fixed channels: only this one
+      if (w (d) == 2) SEND (c, 1, 11, id, W (8), W (2), W (0), 0, 0, 0, 0);
+      else if (w (d) == 3) SEND (c, 1, 11, id, W (12), W (3), W (0), 2, 0, 0, 0, 0, 0, 0, 0);
+      else SEND (c, 1, 11, id, W (4), d[0], d[1], W (1));
+    }
+    p += 4 + len;  n -= 4 + len;
+  }
+}
+@
+
+\subsection{Keys and movement}
+
+Both kinds end here. The kernel wants movements that fit into a signed byte, a fast LE mouse sends larger ones: they are cut into steps. When a connection ends, all keys are released; otherwise the last one would repeat for ever.
+
+<<libc/btd.c: input>>=
+static void to_kernel (int kind, const u8 *r, int n) {
+  struct bt_input in;
+  memset (&in, 0, sizeof in);
+  in.kind = kind;  memcpy (in.report, r, n < 8 ? n : 8);
+  ioctl (hci, BT_INPUT, &in);
+}
+
+static int step (int *rest) { int v = *rest > 127 ? 127 : *rest < -127 ? -127 : *rest;  *rest -= v;  return v; }
+
+static void mouse (int buttons, int dx, int dy, int wheel) {
+  do {
+    u8 r[4];
+    r[0] = buttons & 7;  r[1] = step (&dx);  r[2] = step (&dy);  r[3] = step (&wheel);
+    to_kernel (BT_MOUSE, r, 4);
+  } while (dx || dy || wheel);
+}
+
+static void release_all (struct conn *c) {
+  static const u8 nothing[8];
+  if (!c->ready) return;
+  if (c->k->d.kind & KIND_KEYBOARD) to_kernel (BT_KEYBOARD, nothing, 8);
+  if (c->k->d.kind & KIND_MOUSE) to_kernel (BT_MOUSE, nothing, 4);
+}
+
+static void classic_report (struct conn *c, u8 *p, int n) {             // 0xa1 ("input"), report number (1 keyboard, 2 mouse), the report of the boot protocol
+  if (!c->ready || c->encrypted != 1 || n < 2 || p[0] != 0xa1) return;
+  if (p[1] == 1 && n >= 10 && (c->k->d.kind & KIND_KEYBOARD)) to_kernel (BT_KEYBOARD, p + 2, 8);
+  if (p[1] == 2 && n >= 5 && (c->k->d.kind & KIND_MOUSE)) mouse (p[2], (signed char) p[3], (signed char) p[4], n >= 6 ? (signed char) p[5] : 0);
+}
+
+static void le_report (struct conn *c, int handle, u8 *p, int n) {
+  if (!c->ready || c->encrypted != 1) return;
+  for (int i = 0; i < c->k->nrep; i++) {
+    if (c->k->handle[i] != handle) continue;
+    int kinds = hid_kinds (&c->k->map, c->k->id[i]);
+    hid_decode (&c->k->map, c->k->id[i], p, n, &c->hid);
+    if (kinds & KIND_KEYBOARD) to_kernel (BT_KEYBOARD, c->hid.keys, 8);
+    if (kinds & KIND_MOUSE) mouse (c->hid.buttons, c->hid.dx, c->hid.dy, c->hid.wheel);
+  }
+}
+@
+
+\subsection{What an LE device says}
+
+Everything an LE device has is a table of \emph{attributes}: number, type, value. We ask, it answers (one question at a time), and it sends its reports unasked, as \emph{notifications}. A device may also ask us; we have no attributes, and say so.
+
+<<libc/btd.c: LE messages>>=
+static void le_attribute (struct conn *c, u8 *p, int n) {
+  int op = p[0];
+  if (op == 0x1b || op == 0x1d) {                                       // notification; indication (it wants a receipt)
+    if (op == 0x1d) SEND (c, 4, 0x1e);
+    if (n >= 3) le_report (c, w (p + 1), p + 3, n - 3);
+  } else if (op & 1) { memcpy (c->att, p, n);  c->att_len = n; }          // odd: an answer
+  else if (op == 2) SEND (c, 4, 3, W (23));                             // "how long may a message be?": the shortest that is allowed, 23 bytes
+  else if (op < 0x40) SEND (c, 4, 1, op, n >= 3 ? p[1] : 0, n >= 3 ? p[2] : 0, 0x0a);         // not found
+}
+
+static void le_pairing (struct conn *c, u8 *p, int n) {
+  if (p[0] < 16 && n <= 20) { memset (c->smp[p[0]], 0, 20);  memcpy (c->smp[p[0]], p, n);  c->smp_have |= 1u @<< p[0]; }
+}
+@
+
+\subsection{Events}
+
+<<libc/btd.c: events>>=
+static void ended (struct conn *c) { release_all (c);  c->ready = 0;  c->state = CLOSED; }
+
+static void handle_event (int code, u8 *p, int n) {
+  struct conn *c;
+  struct seen *s;
+  if (n < 255) memset (p + n, 0, 255 - n);                              // (a packet that is too short reads as zeros, not as old bytes)
+  switch (code) {
+    case 0x01: inquiry_done = 1;  break;
+    case 0x02: for (int i = 0; i < p[0] && 1 + 14 * (i + 1) <= n; i++)                      // inquiry result: the fields of all devices, one kind after the other
+                 if ((s = see (p + 1 + 6 * i, BT_CLASSIC, -70))) { s->repeat = p[1 + 6 * p[0] + i];  see_class (s, p + 1 + 9 * p[0] + 3 * i);  s->clock = w (p + 1 + 12 * p[0] + 2 * i); }
+               break;
+    case 0x22: for (int i = 0; i < p[0] && 1 + 14 * (i + 1) <= n; i++)                      // the same with the signal strength
+                 if ((s = see (p + 1 + 6 * i, BT_CLASSIC, (signed char) p[1 + 13 * p[0] + i]))) { s->repeat = p[1 + 6 * p[0] + i];  see_class (s, p + 1 + 8 * p[0] + 3 * i);  s->clock = w (p + 1 + 11 * p[0] + 2 * i); }
+               break;
+    case 0x2f: if ((s = see (p + 1, BT_CLASSIC, (signed char) p[14]))) { s->repeat = p[7];  see_records (s, p + 15, n - 15);  see_class (s, p + 9);  s->clock = w (p + 12); }     // the same with records, one device
+               break;
+    case 0x07: name_done = 1;                                           // the name that we asked for
+               for (int i = 0; i < nseen; i++) { u8 a[6];  turn (a, p + 1);  if (p[0] == 0 && !memcmp (seen[i].d.addr, a, 6)) set_name (&seen[i].d, p + 7, n - 7); }
+               break;
+    case 0x03: if ((c = by_addr (p + 3)) && c->state == CONNECTING) { c->status = p[0];  c->handle = w (p + 1) & 0xfff;  c->state = p[0] ? CLOSED : OPEN; }      // classic: connected
+               break;
+    case 0x04: {                                                        // a classic device calls: only devices we know get an answer
+      u8 a[6];
+      turn (a, p);
+      struct known *k = known_addr (a);
+      u8 yes[7], no[7];
+      memcpy (yes, p, 6);  yes[6] = 0;  memcpy (no, p, 6);  no[6] = 0x0f;
+      if (k && k->d.type == BT_CLASSIC && p[9] == 1 && !by_addr (p) && (c = new_conn (k, CONNECTING))) { c->waiting = 1;  k->tried = 1;  hci_cmd (0x0409, yes, 7, 0, 0); }
+      else hci_cmd (0x040a, no, 7, 0, 0);
+      break;
+    }
+    case 0x05: if ((c = by_handle (w (p + 1) & 0xfff))) { c->status = p[3];  ended (c); }     // disconnected
+               break;
+    case 0x06: if ((c = by_handle (w (p + 1) & 0xfff))) c->auth = p[0];                       // the two know each other (0), or not
+               break;
+    case 0x08: if ((c = by_handle (w (p + 1) & 0xfff))) c->encrypted = p[0] ? -p[0] : p[3] != 0;
+               break;
+    <<libc/btd.c: events of a classic pairing>>
+    case 0x3e:                                                          // LE; the first byte says what
+      if (p[0] == 1) {                                                  // connected
+        initiating = 0;
+        c = by_addr (p + 6);
+        if (p[1]) { for (int i = 0; i < MAX_CONN; i++) if (conns[i].state == CONNECTING && conns[i].k->d.type != BT_CLASSIC) { conns[i].status = p[1];  conns[i].state = CLOSED; } }
+        else {
+          u8 a[6];
+          turn (a, p + 6);
+          struct known *k = known_addr (a);
+          if (!c && k && (c = new_conn (k, CONNECTING))) c->waiting = 1;
+          if (c && c->state == CONNECTING) { c->status = 0;  c->handle = w (p + 2) & 0xfff;  c->state = OPEN; }
+          else CMD (0x0406, p[2], p[3], 0x13);                          // nobody we know, or no room
+        }
+      }
+      if (p[0] == 2)                                                    // advertisements: number, and for each: kind, address type, address, length, records, signal
+        for (int i = 0, at = 2; i < p[1] && at + 9 <= n && at + 9 + p[at + 8] < n; i++) {
+          if (p[at + 1] < 2 && (s = see (p + at + 2, p[at + 1] ? BT_RANDOM : BT_PUBLIC, (signed char) p[at + 9 + p[at + 8]]))) see_records (s, p + at + 9, p[at + 8]);
+          at += 10 + p[at + 8];
+        }
+      break;
+  }
+}
+
+static void handle_packet (u8 *p, int len) {
+  u8 b[512];
+  if (p[0] == 4 && len >= 3 && len <= 258) { memcpy (b, p + 3, len - 3);  handle_event (p[1], b, len - 3); }
+  if (p[0] == 2) handle_data (p + 1, len - 1);
+}
+@
+
+The questions that the chip asks during a classic pairing. A key that we know is given; a new one is only accepted while a person is pairing exactly this device.
+
+<<libc/btd.c: events of a classic pairing>>=
+    case 0x17: {                                                        // "do you have a key for this device?"
+      u8 r[22];
+      memcpy (r, p, 6);
+      if ((c = by_addr (p)) && !c->pairing) { memcpy (r + 6, c->k->d.key, 16);  hci_cmd (0x040b, r, 22, 0, 0); }
+      else hci_cmd (0x040c, r, 6, 0, 0);
+      break;
+    }
+    case 0x31: {                                                        // "what can you show, and must it be safe?": a display (1). A keyboard has to prove itself (3), a mouse cannot (2)
+      u8 r[9] = { [6] = 1, [8] = 2 };
+      memcpy (r, p, 6);
+      if ((c = by_addr (p)) && c->pairing) { if (c->k->d.kind & KIND_KEYBOARD) r[8] = 3;  hci_cmd (0x042b, r, 9, 0, 0); }
+      else { r[6] = 0x18;  hci_cmd (0x0434, r, 7, 0, 0); }                // pairing is not allowed
+      break;
+    }
+    case 0x33: hci_cmd ((c = by_addr (p)) && c->pairing ? 0x042c : 0x042d, p, 6, 0, 0);       // "are these numbers equal?": the device cannot show one, the person has chosen it: yes
+               break;
+    case 0x34: hci_cmd (0x042f, p, 6, 0, 0);                            // "type the number that the device shows": it is the other way round here
+               break;
+    case 0x3b: if ((c = by_addr (p)) && c->pairing) tell ("type %06u\n", p[6] | p[7] @<< 8 | p[8] @<< 16 | (unsigned) p[9] @<< 24);
+               break;
+    case 0x16: {                                                        // an old device (before 2007): digits for a keyboard, a mouse has 0000 built in
+      u8 r[23] = { [6] = 4, '0', '0', '0', '0' };
+      memcpy (r, p, 6);
+      if (!(c = by_addr (p)) || !c->pairing) { hci_cmd (0x040e, p, 6, 0, 0);  break; }
+      if (c->k->d.kind & KIND_KEYBOARD) {
+        unsigned digits = 0;
+        if (random_bytes ((u8 *) &digits, 4) < 0) { hci_cmd (0x040e, p, 6, 0, 0);  break; }
+        r[6] = 6;
+        sprintf ((char *) r + 7, "%06u", digits % 1000000);
+        tell ("type %s\n", r + 7);
+      }
+      hci_cmd (0x040d, r, 23, 0, 0);
+      break;
+    }
+    case 0x18: if ((c = by_addr (p))) {                                 // the key that the chips have made
+                 if (!c->pairing && c->encrypted != 1) break;
+                 memcpy (c->k->d.key, p + 6, 16);  c->new_key = 1;
+                 if (!c->pairing) bc_store (BT_CONF_PATH, c->k->d.addr, &c->k->d);
+               }
+               break;
+@
+
+\subsection{Starting the chip}
+
+The chip wakes up with a simple program in its ROM, which knows only the basic commands. Its real program is the file \texttt{BCM4345C0.hcd}, a list of commands: ``write these bytes to that address'', 322 times, then ``start''.
+(The file is not part of Ulix: its licence is the one of the Wi-Fi firmware. \texttt{make bt-firmware} fetches it.) The name of the file is the name that the chip gives itself. Without the file we go on: the ROM program may be enough for a classic keyboard.
+
+<<libc/btd.c: starting the chip>>=
+static void rest (int ms) { usleep (ms * 1000); }
+
+static int load_firmware (void) {                                       // 0: done, 1: no file, -1: the chip refused
+  char name[249] = "", path[320];
+  static u8 b[262144];
+  hci_cmd (0x0c14, 0, 0, name, 248);
+  for (char *c = name; *c; c++) if (!((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z'))) { *c = 0;  break; }
+  snprintf (path, sizeof path, "%s/%s.hcd", FIRMWARE, name[0] ? name : "BCM4345C0");
+  FILE *f = fopen (path, "r");
+  if (!f) { printf ("btd: no firmware %s (make bt-firmware fetches it): going on with the program in the chip's ROM\n", path);  return 1; }
+  int n = fread (b, 1, sizeof b, f), records = 0;
+  fclose (f);
+  if (hci_cmd (0xfc2e, 0, 0, 0, 0) != 0) return -1;                     // "a program will follow"
+  rest (50);
+  for (int i = 0; i + 3 <= n && i + 3 + b[i + 2] <= n; i += 3 + b[i + 2], records++)
+    if (hci_cmd (w (b + i), b + i + 3, b[i + 2], 0, 0) != 0) { printf ("btd: the chip refused record %d of %s\n", records, path);  return -1; }
+  rest (250);
+  printf ("btd: firmware %s: %d records\n", path, records);
+  return 0;
+}
+
+static void answer_calls (void) {                                       // classic devices may call us only if we know one
+  int any = 0;
+  for (int i = 0; i < MAX_KNOWN; i++) if (known[i].used && known[i].d.type == BT_CLASSIC) any = 1;
+  CMD (0x0c1a, any ? 2 : 0);
+}
+
+static int start_chip (void) {
+  int off = 0, on = 1;
+  u8 v[8], a[6];
+  struct bt_info info;
+  ioctl (hci, BT_POWER, &off);  rest (100);
+  ioctl (hci, BT_POWER, &on);   rest (300);
+  if (hci_cmd (0x0c03, 0, 0, 0, 0) != 0 && hci_cmd (0x0c03, 0, 0, 0, 0) != 0) return -1;    // reset (the first bytes on the line may get lost: twice)
+  if (hci_cmd (0x1001, 0, 0, v, 8) == 0 && w (v + 4) == 15) {           // the maker: 15 is Broadcom
+    if (load_firmware () < 0) return -1;
+    if (hci_cmd (0x0c03, 0, 0, 0, 0) != 0) return -1;
+    ioctl (hci, BT_INFO, &info);
+    if (info.address[0] | info.address[1] | info.address[2]) { turn (a, info.address);  hci_cmd (0xfc01, a, 6, 0, 0); }       // its address
+  }
+  CMD (0x0c01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3d);         // tell us everything
+  CMD (0x2001, 0x1f, 0, 0, 0, 0, 0, 0, 0);
+  u8 name[248] = "Ulix";
+  hci_cmd (0x0c13, name, 248, 0, 0);
+  CMD (0x0c24, 0x04, 0x01, 0);                                          // what we are: a desktop computer
+  CMD (0x0c56, 1);                                                      // pairing with six digits (not the old PIN)
+  CMD (0x0c45, 2);                                                      // inquiry results with signal and records
+  CMD (0x0c6d, 1, 0);                                                   // LE, too
+  CMD (0x080f, 5, 0);                                                   // devices may sleep between two reports
+  answer_calls ();
+  return 0;
+}
+@
+
+\subsection{Classic: the key}
+
+[[secure_classic]] asks the chip to check the other side, which leads to the questions above, and then switches the encryption on.
+
+<<libc/btd.c: security of classic>>=
+static int gone (struct conn *c) { return c->state != OPEN; }
+
+static int refused (struct conn *c, int status) {                       // the text for a failed pairing or login
+  if (client_gone) return fail ("cancelled");
+  if (!c->pairing && (status == 5 || status == 6)) return fail ("%s has forgotten this computer: pair it again", c->k->d.name);
+  if (status == 5) return fail ("the digits were wrong");
+  if (gone (c)) return fail ("the device has ended the connection");
+  if (status < 0) return fail ("no answer from the device");
+  return fail ("the device refused (error 0x%02x)", status);
+}
+
+static int secure_classic (struct conn *c) {
+  if (c->encrypted != 1) {
+    CMD (0x0411, W (c->handle));
+    WAIT (c->auth >= 0 || gone (c), c->pairing ? 60000 : 10000);
+    if (c->auth != 0) return refused (c, c->auth >= 0 ? c->auth : gone (c) ? c->status : -1);
+    if (c->encrypted != 1) CMD (0x0413, W (c->handle), 1);
+    WAIT (c->encrypted || gone (c), 5000);
+    if (c->encrypted != 1) return refused (c, c->encrypted ? -c->encrypted : -1);
+  }
+  if (c->pairing && !c->new_key) return fail ("the device gave no key");
+  return 0;
+}
+@
+
+Then the two channels, and the command ``use the boot protocol'' ([[0x70]]), which every classic keyboard and mouse has to know.
+
+<<libc/btd.c: classic HID>>=
+static int open_channel (struct conn *c, struct chan *h) {
+  if (h->remote <= 0) { h->remote = h->ours = h->theirs = 0;  SEND (c, 1, 2, next_ident (), W (4), W (h->psm), W (h->local)); }
+  if (!WAIT (chan_open (h) || h->remote < 0 || gone (c), 8000) || h->remote < 0 || gone (c)) return fail ("the device did not open its keyboard or mouse channel");
+  return 0;
+}
+
+static int hid_classic (struct conn *c, int called) {                   // called: the device has called us, it opens the channels
+  if (called) {
+    admit (c, &c->ctl);  admit (c, &c->intr);
+    WAIT ((chan_open (&c->ctl) && chan_open (&c->intr)) || gone (c), 3000);
+  }
+  if (open_channel (c, &c->ctl) < 0 || open_channel (c, &c->intr) < 0) return -1;
+  c->answer = -1;
+  SEND (c, c->ctl.remote, 0x70);
+  WAIT (c->answer >= 0 || gone (c), 3000);
+  if (c->answer != 0) return fail ("the device does not know the boot protocol (answer %d)", c->answer);
+  return 0;
+}
+@
+
+\subsection{LE: the key}
+
+The steps of section~\ref{sec:bluetooth:smp}. The device that has keys asks for nothing but the digits; all the arithmetic is ours.
+
+<<libc/btd.c: security of LE>>=
+static int le_encrypt (struct conn *c, const u8 *rand, int ediv, const u8 *key) {
+  u8 r[28] = { W (c->handle) };
+  memcpy (r + 2, rand, 8);  r[10] = ediv;  r[11] = ediv >> 8;  memcpy (r + 12, key, 16);
+  c->encrypted = 0;
+  int e = hci_cmd (0x2019, r, 28, 0, 0);
+  if (e) return refused (c, e);
+  WAIT (c->encrypted || gone (c), 10000);
+  return c->encrypted == 1 ? 0 : refused (c, c->encrypted ? -c->encrypted : gone (c) ? c->status : -1);
+}
+
+static int smp_wait (struct conn *c, int code, int ms) {
+  WAIT ((c->smp_have & (1u @<< code | 1u @<< 5)) || gone (c), ms);
+  if (c->smp_have & 1u @<< 5) return c->smp[5][1] == 4 ? fail ("the digits were wrong") : fail ("the device refused the pairing (reason %d)", c->smp[5][1]);
+  if (!(c->smp_have & 1u @<< code)) return refused (c, -1);
+  c->smp_have &= ~(1u @<< code);
+  return 0;
+}
+
+static int pair_le (struct conn *c) {
+  struct bt_device *d = &c->k->d;
+  u8 tk[16] = { 0 }, mine[17], check[17], stk[16], ours[6], theirs[6];
+  static const u8 zero[8];
+  u8 req[7] = { 1, 0, 0, d->kind & KIND_KEYBOARD ? 5 : 1, 16, 0, 1 };   // we have a display; keep the key (1) and, for a keyboard, prove yourself (4); key of 16 bytes; it shall send its key
+  if (hci_cmd (0x1009, 0, 0, ours, 6) != 0) return fail ("the chip has no address");
+  turn (theirs, d->addr);
+  c->smp_have = 0;
+  send_data (c, 6, req, 7);
+  if (smp_wait (c, 2, 20000) < 0) return -1;
+  u8 *res = c->smp[2];
+  if (res[4] < 16) return fail ("the device wants a key that is too short");
+  if (!(res[6] & 1)) return fail ("the device does not keep a key");
+  if (((req[3] | res[3]) & 4) && (res[1] == 2 || res[1] == 4)) {        // it has keys: show six digits (for the arithmetic they are a number of 16 bytes)
+    unsigned digits;
+    if (random_bytes ((u8 *) &digits, 4) < 0) return -1;
+    digits %= 1000000;
+    for (int i = 0; i < 4; i++) tk[i] = digits >> (8 * i);
+    tell ("type %06u\n", digits);
+  }
+  if (random_bytes (mine + 1, 16) < 0) return -1;
+  smp_c1 (tk, mine + 1, req, res, 0, ours, d->type == BT_RANDOM, theirs, check + 1);
+  check[0] = 3;  send_data (c, 6, check, 17);                           // our confirmation, and theirs (it comes when the digits have been typed)
+  if (smp_wait (c, 3, 60000) < 0) return -1;
+  mine[0] = 4;  send_data (c, 6, mine, 17);                             // our random number, and theirs
+  if (smp_wait (c, 4, 10000) < 0) return -1;
+  smp_c1 (tk, c->smp[4] + 1, req, res, 0, ours, d->type == BT_RANDOM, theirs, check + 1);
+  if (memcmp (check + 1, c->smp[3] + 1, 16) != 0) { SEND (c, 6, 5, 4);  return fail ("the digits were wrong"); }
+  smp_s1 (tk, c->smp[4] + 1, mine + 1, stk);
+  if (le_encrypt (c, zero, 0, stk) < 0) return -1;
+  if (smp_wait (c, 6, 5000) < 0 || smp_wait (c, 7, 5000) < 0) return -1;     // the long term key, and how it finds it again
+  memcpy (d->key, c->smp[6] + 1, 16);
+  d->ediv = w (c->smp[7] + 1);
+  memcpy (d->rand, c->smp[7] + 3, 8);
+  return 0;
+}
+@
+
+\subsection{LE: the reports}
+
+We look for the service 0x1812 in the table of the device, go through its entries, and read the report map. Every entry of type 0x2a4d that can notify is a report; behind it are its number (0x2908) and a switch (0x2902) that has to be set to 1. What was found is remembered while [[btd]] runs, so
+after a pause the first key works at once.
+
+<<libc/btd.c: LE HID>>=
+static int ask (struct conn *c, const u8 *q, int n, int expect) {       // a question; the length of the answer, 0: an error answer or none
+  c->att_len = 0;
+  send_data (c, 4, q, n);
+  WAIT (c->att_len || gone (c), 5000);
+  return c->att_len && c->att[0] == expect ? c->att_len : 0;
+}
+#define ASK(c, expect, ...) ({ u8 q_[] = { __VA_ARGS__ };  ask (c, q_, sizeof q_, expect); })
+
+static int hid_le (struct conn *c) {
+  struct known *k = c->k;
+  struct { int decl, value, props, type; } e[40];
+  int n, ne = 0, start, end, map_handle = 0, len = 0;
+  static u8 map[2048];
+  if (k->have_map) return 0;
+  if (ASK (c, 7, 6, W (1), W (0xffff), W (0x2800), W (0x1812)) < 5) return fail ("the device has no keyboard or mouse service");
+  start = w (c->att + 1);  end = w (c->att + 3);
+  for (int at = start; at <= end && (n = ASK (c, 9, 8, W (at), W (end), W (0x2803))) >= 4; ) {         // the entries (0x2803: declaration of an entry)
+    int size = c->att[1], last = 0;
+    if (size < 7) break;
+    for (int i = 2; i + size <= n; i += size) {
+      u8 *p = c->att + i;
+      last = w (p);
+      if (ne < 40) { e[ne].decl = last;  e[ne].props = p[2];  e[ne].value = w (p + 3);  e[ne].type = size == 7 ? w (p + 5) : 0;  ne++; }
+    }
+    if (last < at) break;
+    at = last + 1;
+  }
+  k->nrep = 0;
+  for (int i = 0; i < ne; i++) {
+    int stop = i + 1 < ne ? e[i + 1].decl - 1 : end, control = 0, ref = 0;
+    if (e[i].type == 0x2a4b) map_handle = e[i].value;
+    if (e[i].type != 0x2a4d || !(e[i].props & 0x10) || k->nrep == MAX_REPORTS) continue;
+    for (int at = e[i].value + 1; at <= stop && (n = ASK (c, 5, 4, W (at), W (stop))) >= 6 && c->att[1] == 1; ) {      // what is behind it
+      int last = 0;
+      for (int j = 2; j + 4 <= n; j += 4) {
+        last = w (c->att + j);
+        if (w (c->att + j + 2) == 0x2902) control = last;
+        if (w (c->att + j + 2) == 0x2908) ref = last;
+      }
+      if (last < at) break;
+      at = last + 1;
+    }
+    k->handle[k->nrep] = e[i].value;
+    k->id[k->nrep] = ref && ASK (c, 11, 10, W (ref)) >= 3 ? c->att[1] : 0;
+    k->nrep++;
+    if (control && ASK (c, 19, 18, W (control), W (1)) != 1) return fail ("the device does not send its reports");
+  }
+  if (!map_handle) return fail ("the device does not describe its reports");
+  for (n = ASK (c, 11, 10, W (map_handle)); n > 1; n = ASK (c, 13, 12, W (map_handle), W (len))) {        // the map, 22 bytes at a time
+    if (len + n - 1 > (int) sizeof map) break;
+    memcpy (map + len, c->att + 1, n - 1);
+    len += n - 1;
+    if (n < 23) break;
+  }
+  hid_parse (map, len, &k->map);
+  if (gone (c)) return fail ("the device has ended the connection");
+  if (!hid_kinds (&k->map, -1) || !k->nrep) return fail ("the device is neither a keyboard nor a mouse");
+  k->d.kind = hid_kinds (&k->map, -1);
+  k->have_map = 1;
+  return 0;
+}
+@
+
+\subsection{Connecting}
+
+There are three ways to a connection. A person pairs a device ([[pair]]). A classic device wakes up and calls ([[waiting]]); after the start [[btd]] also calls each of them once. For LE it is always the computer that connects, but it can say ``connect as soon as one of these advertises'' and go on with other things ([[wait_for_le]]).
+
+<<libc/btd.c: connecting>>=
+static void drop (struct conn *c) {                                     // end the connection and free the place
+  if (c->state == CONNECTING) {
+    if (c->k->d.type == BT_CLASSIC) { u8 a[6];  turn (a, c->k->d.addr);  hci_cmd (0x0408, a, 6, 0, 0); }
+    else CMD (0x200e);
+    for (long end = now () + 2000; c->state == CONNECTING && now () < end; ) hci_step (50);
+  }
+  if (c->state == OPEN) {
+    CMD (0x0406, W (c->handle), 0x13);
+    for (long end = now () + 2000; c->state == OPEN && now () < end; ) hci_step (50);
+  }
+  if (c->ready) ended (c);
+  c->state = FREE;
+}
+
+static int le_connect (const struct bt_device *d) {                     // d = 0: any device of the list in the chip
+  u8 r[25] = { W (0x60), W (0x30), d == 0, d ? d->type == BT_RANDOM : 0, 0, 0, 0, 0, 0, 0, 0, W (9), W (12), W (0), W (300), W (0), W (0) };     // listen half of the time; a report every 11 to 15 ms, lost after 3 s
+  if (d) turn (r + 6, d->addr);
+  int e = hci_cmd (0x200d, r, 25, 0, 0);
+  if (e == 0) initiating = 1;
+  return e;
+}
+
+static void stop_waiting_for_le (void) {
+  if (!initiating) return;
+  CMD (0x200e);
+  for (long end = now () + 2000; initiating && now () < end; ) hci_step (50);
+  initiating = 0;
+}
+
+static void wait_for_le (void) {                        // the chip connects whichever of these calls first. The list cannot be changed while it is in use: if it has to be another one, start again
+  static unsigned waiting;                                              // the devices on the list, one bit each
+  unsigned want = 0;
+  u8 r[7];
+  for (int i = 0; i < MAX_KNOWN; i++) {
+    struct known *k = &known[i];
+    if (k->used && k->d.type != BT_CLASSIC && k->retry <= now () && !conn_of (k)) want |= 1u @<< i;
+  }
+  if (initiating && want == waiting) return;
+  stop_waiting_for_le ();
+  waiting = want;
+  if (!want) return;
+  CMD (0x2010);                                                         // empty the list
+  for (int i = 0; i < MAX_KNOWN; i++) {
+    if (!(want >> i & 1)) continue;
+    r[0] = known[i].d.type == BT_RANDOM;  turn (r + 1, known[i].d.addr);
+    hci_cmd (0x2011, r, 7, 0, 0);
+  }
+  le_connect (0);
+}
+
+static struct conn *call (struct known *k, int repeat, int clock) {     // connect to one device now; 0 and a text in "trouble" if it does not answer
+  struct conn *c = new_conn (k, CONNECTING);
+  if (!c) { fail ("too many connections");  return 0; }
+  int e;
+  if (k->d.type == BT_CLASSIC) {
+    u8 r[13] = { 0, 0, 0, 0, 0, 0, W (0xcc18), repeat, 0, W (clock ? clock | 0x8000 : 0), 1 };
+    turn (r, k->d.addr);
+    e = hci_cmd (0x0405, r, 13, 0, 0);
+  } else { stop_waiting_for_le ();  e = le_connect (&k->d); }
+  if (e == 0) WAIT (c->state != CONNECTING, 12000);
+  if (e == 0 && c->state == OPEN) return c;
+  if (client_gone) fail ("cancelled");
+  else fail ("%s does not answer: is it switched on, near, and ready to pair?", k->d.name[0] ? k->d.name : bc_addr (k->d.addr));
+  drop (c);
+  return 0;
+}
+
+static void setup (struct conn *c, int called) {                        // a known device is connected: check the key, open the way for the reports
+  struct bt_device *d = &c->k->d;
+  int r = d->type == BT_CLASSIC ? secure_classic (c) : le_encrypt (c, d->rand, d->ediv, d->key);
+  if (r == 0) r = d->type == BT_CLASSIC ? hid_classic (c, called) : hid_le (c);
+  c->k->note[0] = 0;
+  if (r == 0) { c->ready = 1;  printf ("btd: %s connected\n", d->name); }
+  else { printf ("btd: %s: %s\n", d->name, trouble);  strcpy (c->k->note, trouble);  c->k->retry = now () + 10000;  drop (c); }
+  fflush (stdout);
+}
+
+static int pair (struct seen *s) {
+  struct known *k = known_addr (s->d.addr);
+  if (!s->d.kind) return fail ("%s is not a keyboard or mouse: Ulix cannot use it", s->d.name);
+  if (s->d.type == BT_RANDOM && (s->d.addr[0] & 0xc0) != 0xc0) return fail ("%s changes its address all the time: Ulix cannot find such devices again", s->d.name);
+  for (int i = 0; i < MAX_CONN; i++) if (conns[i].state != FREE && conns[i].k == k && k) drop (&conns[i]);      // paired again: the old connection goes
+  if (!k) for (int i = 0; i < MAX_KNOWN && !k; i++) if (!known[i].used) k = &known[i];
+  if (!k) return fail ("%d devices are known, forget one first", MAX_KNOWN);
+  memset (&fresh, 0, sizeof fresh);
+  fresh.d = s->d;
+  if (!fresh.d.name[0]) strcpy (fresh.d.name, bc_addr (s->d.addr));
+  struct conn *c = call (&fresh, s->repeat, s->clock);
+  if (!c) return -1;
+  c->pairing = 1;
+  int r = s->d.type == BT_CLASSIC ? secure_classic (c) : pair_le (c);
+  if (r == 0) r = s->d.type == BT_CLASSIC ? hid_classic (c, 0) : hid_le (c);
+  if (r == 0 && client_gone) r = fail ("cancelled");
+  if (r != 0) { drop (c);  return -1; }
+  fresh.used = 1;  fresh.tried = 1;
+  *k = fresh;                                                           // it works: now it is a known device
+  c->k = k;  c->pairing = 0;  c->ready = 1;
+  answer_calls ();
+  printf ("btd: %s paired\n", k->d.name);
+  if (bc_store (BT_CONF_PATH, k->d.addr, &k->d) != 0) return fail ("connected, but %s cannot be written: after a reboot it has to be paired again", BT_CONF_PATH);
+  return 0;
+}
+@
+
+\subsection{The search}
+
+Four seconds for LE, five for classic, and then the classic keyboards and mice that did not say their name are asked for it.
+
+<<libc/btd.c: scan>>=
+static int scan (void) {
+  nseen = 0;
+  stop_waiting_for_le ();
+  int e = CMD (0x200b, 1, W (0x60), W (0x60), 0, 0);                    // ask the devices for their names, too
+  if (e == 0) e = CMD (0x200c, 1, 1);
+  if (e) return fail ("the chip refused the search (error 0x%02x)", e);
+  WAIT (0, 4000);
+  CMD (0x200c, 0, 0);
+  inquiry_done = 0;
+  if (CMD (0x0401, 0x33, 0x8b, 0x9e, 4, 0) == 0 && !WAIT (inquiry_done, 8000)) CMD (0x0402);
+  for (int i = 0; i < nseen; i++) {
+    struct seen *s = &seen[i];
+    if (s->d.type != BT_CLASSIC || !s->d.kind || s->d.name[0]) continue;
+    u8 r[10] = { 0, 0, 0, 0, 0, 0, s->repeat, 0, W (s->clock | 0x8000) };
+    turn (r, s->d.addr);
+    name_done = 0;
+    if (hci_cmd (0x0419, r, 10, 0, 0) == 0) WAIT (name_done, 6000);
+  }
+  return 0;
+}
+@
+
+\subsection{Questions}
+
+<<libc/btd.c: questions>>=
+
+static void tell_device (const struct bt_device *d, int rssi, const char *state) {
+  tell ("device %s %s %s %d %s %s\n", bc_addr (d->addr), bt_types[d->type], bt_kinds[d->kind & 3], rssi, state, d->name[0] ? d->name : "(no name)");
+}
+
+static void tell_known (void) {
+  for (int i = 0; i < MAX_KNOWN; i++) {
+    if (!known[i].used) continue;
+    struct conn *c = conn_of (&known[i]);
+    int rssi = 0;
+    for (int j = 0; j < nseen; j++) if (!memcmp (seen[j].d.addr, known[i].d.addr, 6)) rssi = seen[j].rssi;
+    tell_device (&known[i].d, rssi, c && c->ready ? "connected" : "known");
+  }
+}
+
+static int loudest_first (const void *a, const void *b) { return ((const struct seen *) b)->rssi - ((const struct seen *) a)->rssi; }
+
+static int question (char *line, int root) {                            // 0 = good
+  char cmd[16] = "", addr[24] = "";
+  const char *p = addr;
+  u8 a[6];
+  u8 me[6], shown[6];
+  sscanf (line, "%15s %23s", cmd, addr);
+  if (!strcmp (cmd, "status")) {
+    if (hci_cmd (0x1009, 0, 0, me, 6) == 0) { turn (shown, me);  tell ("chip %s\n", bc_addr (shown)); }
+    tell_known ();
+    for (int i = 0; i < MAX_KNOWN; i++) if (known[i].used && known[i].note[0]) tell ("note %s\n", known[i].note);
+    return 0;
+  }
+  if (!root) return fail ("only root may set up Bluetooth (use su)");
+  if (!strcmp (cmd, "scan")) {
+    if (scan () < 0) return -1;
+    qsort (seen, nseen, sizeof seen[0], loudest_first);
+    tell_known ();
+    for (int i = 0; i < nseen; i++) if (!known_addr (seen[i].d.addr) && (seen[i].d.kind || seen[i].d.name[0])) tell_device (&seen[i].d, seen[i].rssi, "new");
+    return 0;
+  }
+  if (!bc_hex (&p, a, 6, 1) || *p) return fail ("this is not a question that btd understands");
+  struct known *k = known_addr (a);
+  struct conn *c = k ? conn_of (k) : 0;
+  if (!strcmp (cmd, "pair")) {
+    for (int i = 0; i < nseen; i++) if (!memcmp (seen[i].d.addr, a, 6)) return pair (&seen[i]);
+    return fail ("%s was not seen in the last search", addr);
+  }
+  if (!k) return fail ("%s is not a known device", addr);
+  if (!strcmp (cmd, "drop")) { if (!c) return fail ("%s is not connected", k->d.name);  k->retry = now () + 10000;  drop (c);  return 0; }
+  if (!strcmp (cmd, "forget")) {
+    stop_waiting_for_le ();                                             // (it may be on the list in the chip; the list is made again)
+    if (c || (c = conn_of (k))) drop (c);
+    k->used = 0;
+    answer_calls ();
+    return bc_store (BT_CONF_PATH, a, 0) == 0 ? 0 : fail ("cannot write %s", BT_CONF_PATH);
+  }
+  return fail ("this is not a question that btd understands");
+}
+
+static void serve (void) {                                              // one client, one question
+  char line[128];
+  int n = 0, who[3] = { 0, -1, -1 };
+  socklen_t size = sizeof who;
+  knock = 0;
+  client = accept (listener, 0, 0);
+  if (client < 0) return;
+  client_gone = 0;
+  getsockopt (client, SOL_SOCKET, 17, who, &size);                      // SO_PEERCRED: process, user, group
+  struct pollfd f = { client, POLLIN, 0 };
+  while (n < (int) sizeof line - 1 && poll (&f, 1, 2000) > 0 && read (client, line + n, 1) == 1 && line[n] != '\n') n++;
+  line[n] = 0;
+  if (question (line, who[1] == 0) == 0) tell ("ok\n");
+  else tell ("error %s\n", trouble);
+  close (client);
+  client = -1;  client_gone = 0;
+  fflush (stdout);
+}
+@
+
+\subsection{The loop}
+
+<<libc/btd.c: main>>=
+static void on_term (int sig) { (void) sig;  quit = 1; }
+
+int main (void) {
+  struct bt_device list[MAX_KNOWN];
+  struct sigaction sa;
+  int off = 0;
+  hci = open ("/dev/bt0", O_RDWR);
+  if (hci < 0) {
+    if (errno == ENODEV) { printf ("btd: there is no Bluetooth chip, nothing to do\n");  return 0; }
+    printf ("btd: cannot open /dev/bt0%s\n", errno == EACCES ? ": only root may" : "");
+    return 1;
+  }
+  memset (&sa, 0, sizeof sa);
+  sa.sa_handler = on_term;    sigaction (SIGTERM, &sa, 0);  sigaction (SIGINT, &sa, 0);
+  sa.sa_handler = SIG_IGN;    sigaction (SIGPIPE, &sa, 0);
+  struct sockaddr_un name = { .sun_family = AF_UNIX, .sun_path = BT_SOCKET };
+  int l = socket (AF_UNIX, SOCK_STREAM, 0);                             // (the name first: it tells whether another btd is running, which must keep its chip)
+  if (l < 0 || bind (l, (struct sockaddr *) &name, sizeof name) != 0 || listen (l, 4) != 0) { printf ("btd: cannot listen on %s (is btd running already?)\n", BT_SOCKET);  return 1; }
+  int n = bc_load (BT_CONF_PATH, list, MAX_KNOWN);
+  for (int i = 0; i < n; i++) { known[i].used = 1;  known[i].d = list[i]; }
+  if (start_chip () != 0) { printf ("btd: the Bluetooth chip does not work\n");  ioctl (hci, BT_POWER, &off);  return 1; }
+  listener = l;
+  printf ("btd: started, %d known device%s\n", n, n == 1 ? "" : "s");
+  fflush (stdout);
+  while (!quit) {
+    hci_step (200);
+    if (knock) serve ();
+    for (int i = 0; i < MAX_CONN; i++) {
+      struct conn *c = &conns[i];
+      if (c->state == CLOSED) { if (c->k) printf ("btd: %s disconnected\n", c->k->d.name);  c->state = FREE;  fflush (stdout); }
+      else if (c->state == OPEN && c->waiting) { c->waiting = 0;  setup (c, 1); }
+    }
+    wait_for_le ();
+    for (int i = 0; i < MAX_KNOWN && !knock; i++) {                     // after the start: call each classic device once
+      struct known *k = &known[i];
+      if (!k->used || k->tried || k->d.type != BT_CLASSIC) continue;
+      k->tried = 1;
+      struct conn *c = conn_of (k) ? 0 : call (k, 1, 0);
+      if (c) setup (c, 0);
+    }
+  }
+  ioctl (hci, BT_POWER, &off);
+  printf ("btd: stopped\n");
+  return 0;
+}
+@
+
+The service description. The switch in \texttt{rc.conf} is on by default, as for Wi-Fi: on a machine without the chip [[btd]] says so and ends.
+
+<<etc/rc.d/btd>>=
+# btd: Bluetooth keyboards and mice; connects the devices of /etc/bt.conf. On unless rc.conf says bt_enable="NO".
+command="/musl/btd"
+rcvar="bt_enable"
+default="YES"
+pidfile="/var/run/btd.pid"
+@
+
+\section{The program \texttt{btsetup}}
+\label{sec:bluetooth:btsetup}
+
+It looks and works like [[wifisetup]]:
+
+\begin{quote}\begin{verbatim}
+ Bluetooth setup  4 devices
+ Up/Down or j/k: move  Enter: pair  f: forget  r: search again  q: quit
+
+ >  1   Ulix Keyboard       [####]  -48 dBm  keyboard        new
+    2 * Travel Mouse        [###.]  -60 dBm  mouse           connected
+    3   Headset             [##..]  -70 dBm  not supported   new
+
+ * = paired
+\end{verbatim}\end{quote}
+
+\noindent Enter on a keyboard shows six digits; they are typed on the \emph{new} keyboard, followed by Enter. A mouse needs nothing. And for scripts and tests:
+
+\begin{center}
+\begin{tabular}{ll}
+[[btsetup]] & the list for a person \\
+[[btsetup -l]] & search and print the list \\
+\texttt{btsetup -s DEVICE} & search, pair DEVICE (its name or its address), save it \\
+[[btsetup -i]] & show the known devices and whether they are connected \\
+\texttt{btsetup -d DEVICE} & end the connection (a key press on the device brings it back) \\
+\texttt{btsetup -f DEVICE} & forget the device: its key is deleted \\
+\end{tabular}
+\end{center}
+
+The output through [[say]] and the reading of keys are the very same pieces of code as in [[wifisetup]] (chapter~\ref{ch:wifisetup}).
+
+<<libc/btsetup.c>>=
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+#define BT_SOCKET "/var/run/btd.sock"
+#define MAX_DEV   64
+#define K_UP      1001
+#define K_DOWN    1002
+#define K_ESC     27
+
+static struct dev { char addr[18], type[12], kind[16], state[12], name[64];  int rssi; } devs[MAX_DEV];
+static int  n_devs = 0;
+static char chip[18], trouble[200];
+static int  rows = 24, cols = 80;
+static struct termios saved_tio;
+static int  tio_saved = 0;
+
+<<setup programs: output>>
+<<setup programs: keys>>
+<<libc/btsetup.c: asking btd>>
+<<libc/btsetup.c: steps>>
+<<libc/btsetup.c: list>>
+<<libc/btsetup.c: main>>
+@
+
+One question, and the lines of the answer. While the person has to type digits, the program waits for the answer \emph{and} for the Esc key: Esc closes the connection to [[btd]], which ends the pairing. (The keyboard that types Esc is the old one, of course.)
+
+<<libc/btsetup.c: asking btd>>=
+static void line_from_btd (char *line) {
+  struct dev d;
+  int at = 0;
+  if (sscanf (line, "chip %17s", chip) == 1) return;
+  if (!strncmp (line, "note ", 5)) { say ("last problem: %s\n", line + 5);  return; }
+  if (!strncmp (line, "type ", 5)) {
+    say ("\n   Type  %s  on the Bluetooth keyboard, then press Enter there.%s\n\n", line + 5, tio_saved ? "  (Esc here: cancel)" : "");
+    flush_out ();
+    return;
+  }
+  memset (&d, 0, sizeof d);
+  if (sscanf (line, "device %17s %11s %15s %d %11s %n", d.addr, d.type, d.kind, &d.rssi, d.state, &at) < 5 || n_devs == MAX_DEV) return;
+  strncpy (d.name, line + at, sizeof d.name - 1);
+  devs[n_devs++] = d;
+}
+
+static int btd (const char *question, const char *arg) {            // 0 = ok, -1 = failed, the reason is in "trouble"
+  struct sockaddr_un name = { .sun_family = AF_UNIX, .sun_path = BT_SOCKET };
+  char line[256];
+  int n = 0, s = socket (AF_UNIX, SOCK_STREAM, 0);
+  flush_out ();
+  if (s < 0 || connect (s, (struct sockaddr *) &name, sizeof name) != 0) {
+    if (s >= 0) close (s);
+    strcpy (trouble, "the Bluetooth service is not running (service btd start). Without a Bluetooth chip it ends at once.");
+    return -1;
+  }
+  strcpy (trouble, "the Bluetooth service has stopped");
+  n_devs = 0;
+  snprintf (line, sizeof line, "%s %s\n", question, arg);
+  if (write (s, line, strlen (line)) < 0) { close (s);  return -1; }
+  for (;;) {
+    struct pollfd p[2] = { { s, POLLIN, 0 }, { 0, POLLIN, 0 } };
+    poll (p, tio_saved ? 2 : 1, -1);
+    if (tio_saved && (p[1].revents & POLLIN) && get_key () == K_ESC) { strcpy (trouble, "cancelled");  break; }
+    if (!p[0].revents) continue;
+    char c;
+    if (read (s, &c, 1) != 1) break;
+    if (c != '\n') { if (n < (int) sizeof line - 1) line[n++] = c;  continue; }
+    line[n] = 0;  n = 0;
+    if (!strcmp (line, "ok")) { close (s);  return 0; }
+    if (!strncmp (line, "error ", 6)) { strncpy (trouble, line + 6, sizeof trouble - 1);  break; }
+    line_from_btd (line);
+  }
+  close (s);
+  return -1;
+}
+
+static int failed (void) { say ("btsetup: %s\n", trouble);  return 1; }
+@
+
+<<libc/btsetup.c: steps>>=
+static int usable (const struct dev *d) { return strcmp (d->kind, "other") != 0; }
+
+static int search (void) { say ("Searching for devices ... (ten seconds; a new device has to be in pairing mode)\n");  return btd ("scan", ""); }
+
+static int pair_with (struct dev d) {                               // (a copy: the list is gone after the next question)
+  if (!usable (&d)) { say ("%s is not a keyboard or mouse: Ulix cannot use it.\n", d.name);  return -1; }
+  say ("Pairing with %s ... (a few seconds)\n", d.name);
+  if (btd ("pair", d.addr) != 0) { say ("Could not pair with %s: %s.\n", d.name, trouble);  return -1; }
+  say ("Connected to %s.\nSaved in /etc/bt.conf (mode 0600): the Bluetooth daemon connects it again after a reboot.\n", d.name);
+  return 0;
+}
+
+static struct dev *find (const char *who) {                          // by address or by name
+  for (int i = 0; i < n_devs; i++) if (!strcasecmp (devs[i].addr, who) || !strcmp (devs[i].name, who)) return &devs[i];
+  snprintf (trouble, sizeof trouble, "there is no device %s", who);
+  return 0;
+}
+
+static int tell_btd (const char *what, const char *who, const char *done) {      // -d and -f
+  struct dev *d;
+  if (btd ("status", "") != 0 || !(d = find (who))) return failed ();
+  struct dev copy = *d;
+  if (btd (what, copy.addr) != 0) return failed ();
+  say ("%s %s\n", done, copy.name);
+  return 0;
+}
+@
+
+<<libc/btsetup.c: list>>=
+static void put_bars (int rssi) {
+  int bars = !rssi ? 0 : rssi > -55 ? 4 : rssi > -65 ? 3 : rssi > -75 ? 2 : rssi > -85 ? 1 : 0;
+  say ("[%.*s%.*s]", bars, "####", 4 - bars, "....");
+}
+
+static void show (int i, int width) {
+  struct dev *d = &devs[i];
+  int paired = strcmp (d->state, "new") != 0;
+  say ("%2d %c %-*.*s  ", i + 1, paired ? '*' : ' ', width, width, d->name);
+  put_bars (d->rssi);
+  if (d->rssi) say (" %4d dBm", d->rssi);  else say ("         ");
+  say ("  %-14s  %s", usable (d) ? d->kind : "not supported", d->state);
+}
+
+static void draw_list (int sel, int top) {
+  get_size ();
+  int width = cols - 54;
+  if (width > 40) width = 40;
+  if (width < 8) width = 8;
+  say ("\x1b[2J\x1b[H");
+  say (" Bluetooth setup  %d device%s\n", n_devs, n_devs == 1 ? "" : "s");
+  say (" Up/Down or j/k: move  Enter: pair  f: forget  r: search again  q: quit\n\n");
+  for (int i = top; i < n_devs && i < top + rows - 8; i++) {
+    say (i == sel ? "\x1b[7m > " : "   ");
+    show (i, width);
+    say (i == sel ? "\x1b[0m\n" : "\n");
+  }
+  say ("\n * = paired\n");
+}
+
+static int interactive (void) {
+  raw_on ();
+  int sel = 0, top = 0, again = 1;
+  for (;;) {
+    if (again) {
+      again = 0;
+      if (search () != 0) { raw_off ();  return failed (); }
+      if (sel >= n_devs) sel = 0;
+    }
+    if (sel < top) top = sel;
+    if (sel >= top + rows - 8) top = sel - (rows - 8) + 1;
+    draw_list (sel, top);
+    int c = get_key ();
+    if (c == 'q' || c == 'Q' || c < 0) break;
+    else if (c == K_UP || c == 'k') { if (sel > 0) sel--; }
+    else if (c == K_DOWN || c == 'j') { if (sel + 1 < n_devs) sel++; }
+    else if (c == 'r') again = 1;
+    else if (c >= '1' && c <= '9' && c - '1' < n_devs) sel = c - '1';
+    else if ((c == '\n' || c == '\r') && n_devs > 0) {
+      say ("\x1b[2J\x1b[H");
+      int r = pair_with (devs[sel]);
+      wait_for_key ();
+      if (r == 0) break;
+      again = 1;
+    } else if (c == 'f' && n_devs > 0 && strcmp (devs[sel].state, "new") != 0) {
+      struct dev d = devs[sel];
+      say ("\x1b[2J\x1b[H");
+      if (btd ("forget", d.addr) == 0) say ("%s is forgotten.\n", d.name);  else say ("%s\n", trouble);
+      wait_for_key ();
+      again = 1;
+    }
+  }
+  raw_off ();
+  say ("\n");
+  return 0;
+}
+@
+
+<<libc/btsetup.c: main>>=
+static void cleanup (void) { flush_out ();  raw_off (); }
+
+static int usage (void) {
+  say ("usage: btsetup             choose a device from a list and pair it\n"
+       "       btsetup -l          list the devices that are in range\n"
+       "       btsetup -s DEVICE   pair DEVICE (a name or an address) and save it\n"
+       "       btsetup -i          show the known devices\n"
+       "       btsetup -d DEVICE   end the connection\n"
+       "       btsetup -f DEVICE   forget the device\n");
+  return 2;
+}
+
+int main (int argc, char **argv) {
+  atexit (cleanup);
+  signal (SIGPIPE, SIG_IGN);
+  char mode = argc > 1 && argv[1][0] == '-' && argv[1][1] && !argv[1][2] ? argv[1][1] : 0;
+  if (argc > 1 && !mode) return usage ();
+  if (argc == 3 && mode == 'd') return tell_btd ("drop", argv[2], "disconnected");
+  if (argc == 3 && mode == 'f') return tell_btd ("forget", argv[2], "forgotten:");
+  if (argc == 3 && mode == 's') {
+    struct dev *d;
+    if (search () != 0 || !(d = find (argv[2]))) return failed ();
+    return pair_with (*d) == 0 ? 0 : 1;
+  }
+  if (argc == 2 && mode == 'l') {
+    if (search () != 0) return failed ();
+    for (int i = 0; i < n_devs; i++) say ("%s  %-20.20s %4d dBm  %-13s  %s\n", devs[i].addr, devs[i].name, devs[i].rssi, usable (&devs[i]) ? devs[i].kind : "not supported", devs[i].state);
+    say ("%d device%s\n", n_devs, n_devs == 1 ? "" : "s");
+    return 0;
+  }
+  if (argc == 2 && mode == 'i') {
+    if (btd ("status", "") != 0) return failed ();
+    say ("chip: %s\n", chip[0] ? chip : "no answer");
+    for (int i = 0; i < n_devs; i++) say ("%s: %s, %s %s\n", devs[i].name, devs[i].state, devs[i].kind, devs[i].addr);
+    say ("%d known device%s\n", n_devs, n_devs == 1 ? "" : "s");
+    return 0;
+  }
+  if (argc > 1) return usage ();
+  if (!isatty (0) || !isatty (1)) { say ("btsetup: this needs a terminal; see btsetup -l and -s\n");  return 1; }
+  return interactive ();
+}
+@
+
+\section{Tests}
+\label{sec:bluetooth:tests}
+
+qemu's Raspberry Pi has the mini UART, but nothing is connected to it. The test connects a program: [[tools/btmodel.py]] speaks the language of the chip on that line. It takes the firmware and checks it, and it has a small world of devices around it: a classic keyboard and a classic mouse, an LE mouse and an
+LE keyboard, a headset, and a stranger who pretends to be the keyboard. So the whole way is tested, from the registers of the serial port to the letter that the wireless keyboard types into the shell. The model is written in another language and computes the pairing
+with its own code; a misunderstanding of the byte order on our side is found.
+
+[[make bt-test]] has two parts:
+
+\begin{enumerate}
+\item on the host ([[tools/bt_test.c]]): AES, [[c1]] and [[s1]] with the example values of the standards, the file [[bt.conf]], and report maps of a keyboard, of a mouse with 12-bit movements and of a combined device;
+\item in qemu ([[tools/bt_test.py]]), three machines at the same time: \emph{classic} (a user who is not root, firmware, wrong and right digits, keys and movements that arrive as input events, disconnect and return, the stranger), \emph{le} (the same for LE, large movements, two devices that sleep and wake) and \emph{list} (the search, devices that are not supported, [[bt.conf]], the list with pairing, forgetting and Esc, reboot, the service stopped and started).
+\end{enumerate}
+
+\noindent What only the board shows: the power line, the pins and the clock of the serial port, the real firmware, the radio, and how real devices differ from the model.
+@

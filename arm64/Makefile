@@ -12,7 +12,7 @@ OBJCOPY = $(CROSS)objcopy
 CFLAGS = -I$(GENDIR) -mno-outline-atomics -O0 -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
 
 # the programs linked with musl besides /muslhello64: they live in the directory /musl of the disk (see lit/libc.nw)
-MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv startx winterm
+MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid btsetup btd shmtest gktest ptypool winsrv startx winterm ffneeds
 
 # the Python interpreter (third_party/cpython, chapter "Python" of lit/libc.nw, issue #59): make PYTHON=0 leaves it out. It is part of the
 # system when the submodule is checked out (git submodule update --init third_party/cpython) and a Python 3.12 is on the host.
@@ -62,7 +62,19 @@ MUSL_NAMES += gltest vktest cube v3dtest
 ROOT_ZONES ?= 131072
 MESA_DISK_FILES = $(if $(filter 1,$(GUI)),,--mkdir=/usr --mkdir=/usr/share --mkdir=/usr/share/licenses) /usr/share/licenses/mesa-license.rst=../third_party/mesa/docs/license.rst
 endif
-MUSL_PROGS = $(foreach p,$(MUSL_NAMES),libc/build/$(p).elf) $(ARCHIVE_PROGS) $(NANO_PROGS)
+# FFmpeg (third_party/ffmpeg, chapter "Playing Video" of lit/film.nw): the player /musl/video. VIDEO=1 is the default when the submodule is checked out
+VIDEO ?= $(if $(wildcard ../third_party/ffmpeg/configure),1,0)
+ifeq ($(VIDEO),1)
+MUSL_NAMES += video
+VIDEO_DISK_FILES = /musl/testclip.mp4=tools/testclip.mp4 /musl/ffmpeg-licence.txt=../third_party/ffmpeg/COPYING.LGPLv3
+endif
+# Links (third_party/links, chapter "A Text Browser: Links" of lit/links.nw): /bin/links. make LINKS=0 leaves it out
+LINKS ?= $(if $(wildcard ../third_party/openssl/Configure),1,0)
+ifeq ($(LINKS),1)
+LINKS_PROGS = libc/build/links.elf
+LINKS_DISK_FILES = /bin/links=libc/build/links.elf
+endif
+MUSL_PROGS = $(foreach p,$(MUSL_NAMES),libc/build/$(p).elf) $(ARCHIVE_PROGS) $(NANO_PROGS) $(LINKS_PROGS)
 
 # Disk image: the Minix image of the x86 version plus the AArch64 user programs.
 # "-snapshot" keeps the file unmodified when running.
@@ -83,6 +95,8 @@ SUBMODULES_NEEDED = musl:COPYRIGHT llvm-project:libcxx/include/vector $(if $(fil
   $(if $(filter 1,$(NANO)),nano:configure ncurses:configure) \
   $(if $(filter 1,$(GUI)),lvgl:lvgl.h) \
   $(if $(filter 1,$(MESA)),mesa:meson.build) \
+  $(if $(filter 1,$(LINKS)),openssl:Configure zlib:zlib.h bzip2:bzlib.h xz:configure.ac) \
+  $(if $(filter 1,$(VIDEO)),ffmpeg:configure openssl:Configure) \
   $(if $(filter 1,$(ARCHIVE)),libarchive:CMakeLists.txt $(if $(filter 1,$(PYTHON)),,zlib:zlib.h bzip2:bzlib.h xz:configure.ac))
 check-submodules:
 	@missing=""; for e in $(sort $(SUBMODULES_NEEDED)); do d=$${e%%:*}; f=$${e#*:}; \
@@ -97,7 +111,7 @@ check-submodules:
 all: check-submodules
 .PHONY: check-submodules
 
-OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o ramfb.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o bwfm.o fakechip.o wifi_selftest.o wifinet.o wififake.o wifisys.o ushm.o v3d.o v3dsys.o v3dmodel.o \
+OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o ramfb.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o bwfm.o fakechip.o wifi_selftest.o wifinet.o wififake.o wifisys.o bt.o ushm.o v3d.o v3dsys.o v3dmodel.o \
        bookfs_test.o thread_test.o proc_test.o kmain.o
 
 all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-shell.bin $(DISK) $(GENDIR)/disk_expected.h
@@ -109,9 +123,11 @@ userland/build/bin/init.elf: FORCE
 	$(MAKE) -C userland all PORT_PFD=$(PORT_PFD)          # (without "all" the default goal of userland/Makefile is its first rule, swapper.c: the programs were never rebuilt)
 
 # The Wi-Fi firmware (tools/fetch_wifi_firmware.sh puts it into firmware-wifi/, untracked): copied to /lib/firmware/brcm/ of the root file system if it is there
-WIFI_FW_DISK_FILES = $(if $(wildcard firmware-wifi/*),--mkdir=/lib --mkdir=/lib/firmware --mkdir=/lib/firmware/brcm) $(foreach f,$(wildcard firmware-wifi/*),/lib/firmware/brcm/$(notdir $(f))=$(f))
+# (and the Bluetooth firmware, from tools/fetch_bt_firmware.sh, to the same place)
+RADIO_FW_FILES = $(wildcard firmware-wifi/*) $(wildcard firmware-bt/*)
+WIFI_FW_DISK_FILES = $(if $(strip $(RADIO_FW_FILES)),--mkdir=/lib --mkdir=/lib/firmware --mkdir=/lib/firmware/brcm) $(foreach f,$(RADIO_FW_FILES),/lib/firmware/brcm/$(notdir $(f))=$(f))
 
-disk.img: etc/rc.d/wifid $(wildcard userland/build/bin/*.elf) $(wildcard firmware-wifi/*) $(if $(filter 1,$(PYTHON)),libc/hello.py libc/hello_http.py libc/zirkus.py libc/modtest.py libc/_sysconfigdata__linux_.py) ../bin-build/minixdata.img etc/rc.conf etc/hosts etc/resolv.conf etc/services etc/startx.conf user/hello.elf user/cat.elf user/crash.elf user/forktest.elf user/sigtest.elf user/contest.elf user/cowtest.elf user/thtest.elf user/badptr.elf user/swaptest.elf user/screentest.elf user/stacktest.elf user/memtest.elf user/pipetest.elf libc/build/hello.elf $(MUSL_PROGS) userland/build/bin/init.elf tools/minix_add.py tools/minix_copy.py tools/minix_mkfs.py etc/ssl/cacert.pem etc/rc.d/heartbeat etc/rc.d/echod etc/rc.d/telnetd etc/rc.d/mixd $(if $(filter 1,$(TLS)),etc/ssh/ssh_host_ecdsa_key etc/rc.d/sshd)
+disk.img: etc/rc.d/wifid etc/rc.d/btd $(wildcard userland/build/bin/*.elf) $(RADIO_FW_FILES) $(if $(filter 1,$(PYTHON)),libc/hello.py libc/hello_http.py libc/zirkus.py libc/modtest.py libc/_sysconfigdata__linux_.py) ../bin-build/minixdata.img etc/rc.conf etc/hosts etc/resolv.conf etc/services etc/startx.conf user/hello.elf user/cat.elf user/crash.elf user/forktest.elf user/sigtest.elf user/contest.elf user/cowtest.elf user/thtest.elf user/badptr.elf user/swaptest.elf user/screentest.elf user/stacktest.elf user/memtest.elf user/pipetest.elf libc/build/hello.elf $(MUSL_PROGS) userland/build/bin/init.elf tools/minix_add.py tools/minix_copy.py tools/minix_mkfs.py etc/ssl/cacert.pem etc/rc.d/heartbeat etc/rc.d/echod etc/rc.d/telnetd etc/rc.d/mixd $(if $(filter 1,$(TLS)),etc/ssh/ssh_host_ecdsa_key etc/rc.d/sshd)
 	# a root file system of ROOT_ZONES KByte: the image of the book is too small for big programs (tools/minix_copy.py)
 	python3 tools/minix_mkfs.py $@ $(ROOT_ZONES) --inodes=$(ROOT_INODES) $(ROOT_MKFS_FLAGS) > /dev/null
 	python3 tools/minix_copy.py ../bin-build/minixdata.img $@ > /dev/null
@@ -122,8 +138,8 @@ disk.img: etc/rc.d/wifid $(wildcard userland/build/bin/*.elf) $(wildcard firmwar
 	python3 tools/minix_add.py $@ --mkdir=/var --mkdir=/var/run --mkdir=/var/log --chmod=/tmp:1777 --chmod=/var:1777 --chmod=/var/run:1777 --chmod=/var/log:1777 hello64=user/hello.elf cat64=user/cat.elf crash64=user/crash.elf forktest64=user/forktest.elf sigtest64=user/sigtest.elf contest64=user/contest.elf cowtest64=user/cowtest.elf thtest64=user/thtest.elf badptr64=user/badptr.elf swaptest64=user/swaptest.elf screentest64=user/screentest.elf stacktest64=user/stacktest.elf memtest64=user/memtest.elf pipetest64=user/pipetest.elf muslhello64=libc/build/hello.elf \
 		badarch64=bad-arch.elf badwx64=bad-wx.elf \
 		$(WIFI_FW_DISK_FILES) \
-		--mkdir=/musl $(foreach p,$(MUSL_NAMES),/musl/$(p)=libc/build/$(p).elf) $(PYTHON_DISK_FILES) $(PYTHON_LINKS) $(ARCHIVE_DISK_FILES) $(NANO_DISK_FILES) $(GUI_DISK_FILES) $(MESA_DISK_FILES) $(GUI_LINKS) /init=$(USERLAND_BIN)/init.elf /etc/rc.conf=etc/rc.conf /etc/hosts=etc/hosts /etc/resolv.conf=etc/resolv.conf /etc/services=etc/services /etc/startx.conf=etc/startx.conf $(if $(filter --v2,$(ROOT_MKFS_FLAGS)),,--hi-inode=/etc/hi-inode.txt=etc/hosts) --mkdir=/etc/rc.d /etc/rc.d/heartbeat=etc/rc.d/heartbeat /etc/rc.d/echod=etc/rc.d/echod /etc/rc.d/telnetd=etc/rc.d/telnetd /etc/rc.d/mixd=etc/rc.d/mixd /etc/rc.d/wifid=etc/rc.d/wifid \
-		$(if $(filter 1,$(TLS)),--mkdir=/etc/ssl /etc/ssl/cacert.pem=etc/ssl/cacert.pem --mkdir=/etc/ssh /etc/ssh/ssh_host_ecdsa_key=etc/ssh/ssh_host_ecdsa_key --chmod=/etc/ssh/ssh_host_ecdsa_key:600 /etc/rc.d/sshd=etc/rc.d/sshd) \
+		--mkdir=/musl $(foreach p,$(MUSL_NAMES),/musl/$(p)=libc/build/$(p).elf) $(PYTHON_DISK_FILES) $(PYTHON_LINKS) $(ARCHIVE_DISK_FILES) $(NANO_DISK_FILES) $(GUI_DISK_FILES) $(MESA_DISK_FILES) $(LINKS_DISK_FILES) $(VIDEO_DISK_FILES) $(GUI_LINKS) /init=$(USERLAND_BIN)/init.elf /etc/rc.conf=etc/rc.conf /etc/hosts=etc/hosts /etc/resolv.conf=etc/resolv.conf /etc/services=etc/services /etc/startx.conf=etc/startx.conf $(if $(filter --v2,$(ROOT_MKFS_FLAGS)),,--hi-inode=/etc/hi-inode.txt=etc/hosts) --mkdir=/etc/rc.d /etc/rc.d/heartbeat=etc/rc.d/heartbeat /etc/rc.d/echod=etc/rc.d/echod /etc/rc.d/telnetd=etc/rc.d/telnetd /etc/rc.d/mixd=etc/rc.d/mixd /etc/rc.d/wifid=etc/rc.d/wifid /etc/rc.d/btd=etc/rc.d/btd \
+		$(if $(filter 1,$(TLS)),--mkdir=/etc/ssl /etc/ssl/cacert.pem=etc/ssl/cacert.pem --link=/etc/ssl/cert.pem=/etc/ssl/cacert.pem --mkdir=/etc/ssh /etc/ssh/ssh_host_ecdsa_key=etc/ssh/ssh_host_ecdsa_key --chmod=/etc/ssh/ssh_host_ecdsa_key:600 /etc/rc.d/sshd=etc/rc.d/sshd) \
 		$$(for f in $(USERLAND_BIN)/*.elf; do n=$$(basename $$f .elf); [ $$n != init ] && echo /bin/$$n=$$f; done)
 
 # the host key of the SSH server (sshd.c): 32 random bytes as 64 hexadecimal digits, made once per checkout and never part of the repository
@@ -160,7 +176,7 @@ user/%.elf: FORCE
 
 # the programs linked with musl (libc/Makefile builds musl first, from the unmodified submodule third_party/musl)
 libc/build/%.elf: FORCE
-	$(MAKE) -C libc PYTHON=$(PYTHON) ARCHIVE=$(ARCHIVE) NANO=$(NANO) GUI=$(GUI) MESA=$(MESA)
+	$(MAKE) -C libc PYTHON=$(PYTHON) ARCHIVE=$(ARCHIVE) NANO=$(NANO) GUI=$(GUI) MESA=$(MESA) VIDEO=$(VIDEO) LINKS=$(LINKS)
 
 # the book of the ARM64 part (lit/build/ulix-arm64.pdf)
 book:
@@ -314,6 +330,7 @@ wifisys.o: wifisys.c wifi.h wifinet.h wifiabi.h $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -Dhash=wifisys_unused_hash -c -o $@ $<
 v3dsys.o: v3dsys.c $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -Dhash=v3dsys_unused_hash -c -o $@ $<
+bt.o: btabi.h plat.h gic.h ulix.h
 v3d.o v3dmodel.o: v3d.h plat.h ulix.h cache.h delay.h
 hdmiaudio.o: audio.h hdmicalc.h plat.h gic.h cache.h delay.h fb.h ulix.h
 pipes.o linux_abi.o: audio.h
@@ -378,6 +395,7 @@ sd.img: tools/make_sdcard.py $(DISK) $(DISK2) $(DISK3)
 sd-pi.img: kernel8-shell.img rpi4-config.txt rpi4-cmdline.txt tools/make_sdcard.py $(DISK) $(DISK2) $(DISK3)
 	rm -rf sd-boot && mkdir sd-boot
 	if [ -d firmware ]; then cp -R firmware/. sd-boot/; else echo "note: no directory firmware/: the boot partition lacks the firmware files"; fi
+	if [ ! -d firmware-bt ]; then echo "note: no directory firmware-bt/: the root file system has no Bluetooth firmware (make bt-firmware fetches it)"; fi
 	if [ ! -d firmware-wifi ]; then echo "note: no directory firmware-wifi/: the root file system has no Wi-Fi firmware (make wifi-firmware fetches it)"; fi
 	cp rpi4-config.txt sd-boot/config.txt
 	cp rpi4-cmdline.txt sd-boot/cmdline.txt
@@ -387,6 +405,10 @@ sd-pi.img: kernel8-shell.img rpi4-config.txt rpi4-cmdline.txt tools/make_sdcard.
 # The Wi-Fi firmware of the Pi 4B (not part of the repository, its licence asks you to accept it yourself): into firmware-wifi/, then make disk.img sd-pi.img
 wifi-firmware:
 	sh tools/fetch_wifi_firmware.sh
+
+# The Bluetooth firmware of the same chip, the same way: into firmware-bt/
+bt-firmware:
+	sh tools/fetch_bt_firmware.sh
 
 # the system with login and shell on the emulated Pi (Ctrl-A X leaves qemu)
 run-rpi4-shell: kernel8-shell.img rpi4-qemu.dtb sd.img
@@ -581,6 +603,20 @@ files-test: ulix-shell.bin $(DISK)
 	cc -Wall -Werror -Ilibc -o $(GENDIR)/files_test tools/files_test.c && $(GENDIR)/files_test
 	QEMU_PORT=$${QEMU_PORT:-47860} python3 tools/files_test.py ulix-shell.bin $(DISK)
 
+# films (chapter "Playing Video" of lit/film.nw): decoding, a window with sound, pause, jump, a web server with and without TLS; needs the submodule ffmpeg
+.PHONY: video-test
+video-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-47960} python3 tools/video_test.py ulix-shell.bin $(DISK)
+
+# the text browser (chapter "A Text Browser: Links" of lit/links.nw) against a web server on the host
+.PHONY: links-test ffneeds-test
+links-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-47970} python3 tools/links_test.py ulix-shell.bin $(DISK)
+
+# what Firefox needs from the system (chapter "What Firefox Needs" of lit/firefox.nw)
+ffneeds-test: ulix-shell.bin $(DISK)
+	python3 tools/ffneeds_test.py ulix-shell.bin $(DISK)
+
 # the pool of pseudo terminals (chapter "Servers as programs"): two shells at once on pairs, sizes, SIGWINCH, hang-up (qemu virt, an ordinary user)
 pty-test: ulix-shell.bin $(DISK)
 	python3 tools/pty_test.py ulix-shell.bin $(DISK)
@@ -595,6 +631,14 @@ wifisetup-test: ulix-shell.bin $(DISK)
 	mkdir -p $(GENDIR)
 	cc -Wall -Werror -Ilibc -o $(GENDIR)/wificonf_test tools/wificonf_test.c && $(GENDIR)/wificonf_test
 	python3 tools/wifisetup_test.py ulix-shell.bin $(DISK)
+
+# Bluetooth (chapter "Bluetooth"): arithmetic, bt.conf and report maps on the host, then btsetup and btd on qemu's Raspberry Pi with a model of the chip on the second serial port
+bt-test: bt-host-test kernel8-shell.img rpi4-qemu.dtb $(DISK) $(DISK2) $(DISK3)
+	python3 tools/bt_test.py kernel8-shell.img
+bt-host-test: libc/btcrypto.h libc/btconf.h libc/hidmap.h
+	mkdir -p $(GENDIR)
+	cc -Wall -Werror -Ilibc -o $(GENDIR)/bt_test tools/bt_test.c && $(GENDIR)/bt_test
+.PHONY: bt-test bt-host-test bt-firmware
 
 # The network: the net test kernel talks to a Python program on the host through qemu's user-mode network
 net-test: ulix-net.bin

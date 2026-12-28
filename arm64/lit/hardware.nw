@@ -616,10 +616,12 @@ extern void book_syscall (void *frame);
 extern void book_user_fault (void *frame);
 extern int  book_current_pid (void);
 extern void arch_signal_check (void *frame);
+extern int  arch_fault_signal (void *frame, u64 va, int mapped);
 extern void arch_note_user_state (void *frame, int from_user);   // DBG-HTTP arch_thread.c: remember where the interrupted program was (for [[ps]] of the kernel shell)
 extern void dbg_tick (int from_user, unsigned long elr);          // DBG-HTTP dbg_http.c: the heartbeat on the console
 extern void uart_rx_irq (void);
 extern int  v3d_irq;  extern void v3d_interrupt (void), gpu_wake (void);      // v3d.c: the GPU
+extern int  bt_irq;  extern void bt_interrupt (void);           // bt.c: the serial port of the Bluetooth chip
 extern int  audio_irq;  extern void audio_pwm_irq (void);      // pwmaudio.c: the DMA channel of the sound
 extern void uart_rx_enable (void);
 extern void sdisk_irq (void);
@@ -726,6 +728,7 @@ static void exc_handler_locked (struct frame *f, int kind) {
     else if (netd_irq && irq == (u32)netd_irq) { if (book_scheduler_on) { netd_interrupt (); disk_woke_someone = 1; } }      // the network card
     else if (plat.uart2 && irq == (u32)plat.uart2_irq) sdisk_irq ();          // the serial disk
     else if (v3d_irq && irq == (u32)v3d_irq) { if (book_scheduler_on) { v3d_interrupt (); disk_woke_someone = 1; } }          // the GPU
+    else if (bt_irq && irq == (u32)bt_irq) bt_interrupt ();                   // the Bluetooth chip
     else if (audio_irq && irq == (u32)audio_irq) { if (book_scheduler_on) { audio_pwm_irq (); disk_woke_someone = 1; } }   // sound
     else if (blk_is_irq ((int)irq)) { if (book_scheduler_on) { hd_interrupt (); disk_woke_someone = 1; } else blk_irq_ack (); }   // the disk
     else if (irq < 16) ;                    // software interrupt from another CPU: entering the kernel was the point
@@ -775,6 +778,7 @@ static void exc_handler_locked (struct frame *f, int kind) {
     return;
   }
   if (from_user && kind == 0 && ec == 0 && repair_stale_icache (f)) return;      // (the instruction is fine in memory: try again)
+  if (from_user && kind == 0 && (ec == 0x20 || ec == 0x24) && arch_fault_signal (f, far, (esr & 0x3c) == 0x0c)) return;       // the program handles its memory faults itself
   if (from_user && kind == 0) {             // user mistake: kill the process, not the kernel
     printf ("[kernel] process %d killed on CPU %d: EC=0x%x ESR=0x%lx FAR=0x%lx ELR=0x%lx\n",
             book_current_pid (), smp_cpu (), ec, esr, far, f->elr);

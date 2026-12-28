@@ -1,0 +1,198 @@
+\chapter{What Firefox Needs}
+\label{ch:firefox}
+
+The goal of milestone M9 is Firefox, with add-ons and with films from YouTube. Firefox is the largest program that anybody would want to run here: about thirty million lines of C++, Rust and JavaScript, several processes, hundreds of threads. Before such a port one wants to know what is
+missing, and the honest way is to ask the machine. The program \texttt{/musl/ffneeds} tries, one after the other, the things that Firefox expects from an operating system like Linux, and prints \texttt{yes} or \texttt{no}. A \texttt{no} is work that has to be done, not an error of the test.
+
+Each check runs in a child process with a time limit, so one that crashes or hangs is a \texttt{no} and the next one still runs.
+
+The list comes from the way Firefox works:
+
+\begin{itemize}
+\item \emph{Memory.} The JavaScript engine reserves address space in gigabytes and uses little of it. A reservation must cost no memory (\texttt{PROT\_NONE}, later \texttt{mprotect}), and memory given back with \texttt{madvise} must really be free.
+\item \emph{Machine code.} The engine compiles JavaScript and WebAssembly while the program runs. It writes the code, then makes it executable; Ulix never allows both at once, and Firefox can live with that.
+\item \emph{Processes.} Every web page lives in a process of its own. The processes pass descriptors to each other through sockets (\texttt{SCM\_RIGHTS}) and share pictures in memory without a name (\texttt{memfd\_create}).
+\item \emph{Waiting.} \texttt{epoll} and \texttt{eventfd}, for hundreds of descriptors.
+\item \emph{Threads.} About fifty in each process.
+\item \emph{Libraries.} Firefox is one large shared library that is loaded with \texttt{dlopen}, and it loads others.
+\end{itemize}
+
+<<libc/ffneeds.c>>=
+// ffneeds: what does Firefox expect from the system, and what of it is there? (chapter "What Firefox Needs" of lit/firefox.nw)
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define MB (1UL << 20)
+#define GB (1UL << 30)
+#define ANON (MAP_PRIVATE | MAP_ANONYMOUS)
+
+static int reserve (size_t n) {                          // address space without memory, of which one page is used
+  char *p = mmap (0, n, PROT_NONE, ANON | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED || mprotect (p + n / 2, 4096, PROT_READ | PROT_WRITE)) return 0;
+  p[n / 2] = 7;
+  return p[n / 2] == 7;
+}
+static int reserve_256m (void) { return reserve (256 * MB); }
+static int reserve_2g (void)   { return reserve (2 * GB); }
+static int reserve_8g (void)   { return reserve (8 * GB); }       // (WebAssembly wants this much for each module)
+
+static int give_back (void) {                            // after madvise the page is empty again
+  char *p = mmap (0, MB, PROT_READ | PROT_WRITE, ANON, -1, 0);
+  if (p == MAP_FAILED) return 0;
+  p[0] = 7;
+  return madvise (p, MB, MADV_DONTNEED) == 0 && p[0] == 0;
+}
+static int with_fork (void) {                            // the child empties, uses and changes pages; the parent does not notice
+  int st = 1;
+  char *p = mmap (0, MB, PROT_READ | PROT_WRITE, ANON, -1, 0), *q = mmap (0, MB, PROT_NONE, ANON, -1, 0);
+  if (p == MAP_FAILED || q == MAP_FAILED) return 0;
+  p[0] = p[4096] = 7;
+  madvise (p + 4096, 4096, MADV_DONTNEED);               // (an empty page that both have)
+  pid_t pid = fork ();
+  if (pid == 0) {
+    if (p[4096] != 0 || madvise (p, 4096, MADV_DONTNEED) || p[0] != 0 || mprotect (q, MB, PROT_READ | PROT_WRITE)) _exit (1);
+    p[4096] = q[5000] = 9;
+    _exit (q[5000] == 9 ? 0 : 1);
+  }
+  waitpid (pid, &st, 0);
+  return st == 0 && p[0] == 7 && p[4096] == 0 && mprotect (q, MB, PROT_READ | PROT_WRITE) == 0 && q[5000] == 0;
+}
+
+static int machine_code (void) {                         // write a function, make it executable, call it; then change it
+  unsigned *p = mmap (0, 4096, PROT_READ | PROT_WRITE, ANON, -1, 0);
+  if (p == MAP_FAILED) return 0;
+  for (int k = 1; k < 3; k++) {
+    p[0] = 0x52800000 | k << 5;  p[1] = 0xd65f03c0;      // mov w0, #k; ret
+    if (mprotect (p, 4096, PROT_READ | PROT_EXEC)) return 0;
+    __builtin___clear_cache ((char *) p, (char *) (p + 2));
+    if (((int (*) (void)) p) () != k || mprotect (p, 4096, PROT_READ | PROT_WRITE)) return 0;
+  }
+  return 1;
+}
+
+static char *guard;
+static void on_fault (int sig, siginfo_t *i, void *c) { (void) sig;  (void) c;  if ((char *) i->si_addr == guard) mprotect (guard, 4096, PROT_READ | PROT_WRITE);  else _exit (1); }
+static int fault_handler (void) {                        // a memory fault is caught, repaired, and the program goes on
+  struct sigaction sa = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO };
+  sigaction (SIGSEGV, &sa, 0);
+  guard = mmap (0, 4096, PROT_NONE, ANON, -1, 0);
+  if (guard == MAP_FAILED) return 0;
+  *(volatile char *) guard = 7;
+  return *guard == 7;
+}
+
+static int nameless_memory (void) {                      // memory with a descriptor, mapped twice
+  int fd = memfd_create ("test", MFD_CLOEXEC);
+  if (fd < 0 || ftruncate (fd, 8192)) return 0;
+  char *a = mmap (0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), *b = mmap (0, 8192, PROT_READ, MAP_SHARED, fd, 0);
+  if (a == MAP_FAILED || b == MAP_FAILED) return 0;
+  a[5000] = 7;
+  return b[5000] == 7;
+}
+
+static int pass_descriptor (void) {                      // one end of a pipe goes through a socket
+  int s[2], p[2], got = -1;
+  char c = 'x', space[CMSG_SPACE (sizeof (int))] = { 0 };
+  struct iovec v = { &c, 1 };
+  struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = space, .msg_controllen = sizeof space };
+  if (socketpair (AF_UNIX, SOCK_STREAM, 0, s) || pipe (p)) return 0;
+  struct cmsghdr *h = CMSG_FIRSTHDR (&m);
+  h->cmsg_level = SOL_SOCKET;  h->cmsg_type = SCM_RIGHTS;  h->cmsg_len = CMSG_LEN (sizeof (int));
+  memcpy (CMSG_DATA (h), &p[1], sizeof (int));
+  if (sendmsg (s[0], &m, 0) != 1) return 0;
+  memset (space, 0, sizeof space);
+  m.msg_controllen = sizeof space;
+  if (recvmsg (s[1], &m, 0) != 1 || !(h = CMSG_FIRSTHDR (&m)) || h->cmsg_type != SCM_RIGHTS) return 0;
+  memcpy (&got, CMSG_DATA (h), sizeof (int));
+  return write (got, "y", 1) == 1 && read (p[0], &c, 1) == 1 && c == 'y';
+}
+
+static int close_on_exec (void) {                        // a descriptor that the next program must not get
+  int fd = open ("/dev/null", O_RDONLY | O_CLOEXEC);
+  return fd >= 0 && fcntl (fd, F_GETFD) == FD_CLOEXEC;
+}
+
+static int epoll_works (void) {
+  int p[2], e = epoll_create1 (0);
+  struct epoll_event ev = { .events = EPOLLIN, .data.u32 = 42 }, got;
+  if (e < 0 || pipe (p) || epoll_ctl (e, EPOLL_CTL_ADD, p[0], &ev) || write (p[1], "x", 1) != 1) return 0;
+  return epoll_wait (e, &got, 1, 1000) == 1 && got.data.u32 == 42;
+}
+static int eventfd_works (void) {
+  int e = eventfd (0, 0);
+  eventfd_t v = 0;
+  return e >= 0 && eventfd_write (e, 3) == 0 && eventfd_read (e, &v) == 0 && v == 3;
+}
+static int descriptors (void) {                          // 1024 is what Firefox asks for at least
+  struct rlimit r;
+  return getrlimit (RLIMIT_NOFILE, &r) == 0 && r.rlim_max >= 1024;
+}
+
+static pthread_barrier_t all;
+static void *thread (void *x) { pthread_barrier_wait (&all);  return x; }
+static int threads (void) {                              // sixty at the same time
+  pthread_t t[60];
+  pthread_barrier_init (&all, 0, 61);
+  for (int i = 0; i < 60; i++) if (pthread_create (&t[i], 0, thread, 0)) return 0;
+  pthread_barrier_wait (&all);
+  for (int i = 0; i < 60; i++) pthread_join (t[i], 0);
+  return 1;
+}
+
+static int load_library (void) { return dlopen ("libc.so", RTLD_NOW) != 0; }
+static int own_maps (void) { char b[64];  int fd = open ("/proc/self/maps", O_RDONLY);  return fd >= 0 && read (fd, b, sizeof b) > 0; }
+static int random_numbers (void) { char b[16];  return getentropy (b, sizeof b) == 0; }
+
+static const struct { const char *what;  int (*check) (void); } needs[] = {
+  { "reserve 256 MByte of addresses",        reserve_256m },
+  { "reserve 2 GByte of addresses",          reserve_2g },
+  { "reserve 8 GByte of addresses",          reserve_8g },
+  { "give memory back (madvise)",            give_back },
+  { "both of them together with fork",       with_fork },
+  { "machine code made at run time",         machine_code },
+  { "catch and repair a memory fault",       fault_handler },
+  { "60 threads at once",                    threads },
+  { "shared memory without a name (memfd)",  nameless_memory },
+  { "pass a descriptor through a socket",    pass_descriptor },
+  { "close-on-exec",                         close_on_exec },
+  { "epoll",                                 epoll_works },
+  { "eventfd",                               eventfd_works },
+  { "1024 descriptors in a process",         descriptors },
+  { "load a shared library (dlopen)",        load_library },
+  { "/proc/self/maps",                       own_maps },
+  { "random numbers",                        random_numbers },
+};
+
+int main (void) {
+  int n = sizeof needs / sizeof needs[0], yes = 0;
+  for (int i = 0; i < n; i++) {
+    int st = 0, done = 0;
+    pid_t pid = fork ();
+    if (pid == 0) _exit (needs[i].check () ? 0 : 1);
+    for (int t = 0; t < 200 && !done; t++) { done = waitpid (pid, &st, WNOHANG) == pid;  if (!done) usleep (50000); }      // ten seconds
+    if (!done) { kill (pid, SIGKILL);  waitpid (pid, &st, 0);  st = 1; }
+    yes += st == 0;
+    printf ("ffneeds: %-3s %s%s\n", st == 0 ? "yes" : "no", needs[i].what, !done ? " (does not end)" : "");
+    fflush (stdout);
+  }
+  printf ("ffneeds: %d of %d\n", yes, n);
+  return 0;
+}
+@
+
+\noindent The result and what follows from it is in section 97 of \texttt{ARM64-PORT.md}.
+@

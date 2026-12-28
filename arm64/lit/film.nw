@@ -1,0 +1,418 @@
+\chapter{Playing Video}
+\label{ch:film}
+
+A film is two streams in one file: some thousand compressed pictures and some thousand compressed pieces of sound, each with the time at which it is due. A player has to do three things: take the file apart, undo the
+compression, and show and play everything \emph{at the right time}. The first two are the work of FFmpeg, an unmodified submodule ([[third_party/ffmpeg]]). The third is this chapter: one program, \texttt{/musl/video}.
+
+\begin{verbatim}
+  video FILE              a file, or an address http://... or https://...
+  video PICTURES SOUND    two files that belong together
+  video -b FILE           how fast can this machine decode? (no window, no sound, no waiting)
+\end{verbatim}
+
+Keys: space pauses, left and right jump ten seconds, [[f]] makes the window as large as possible, [[q]] or Escape ends.
+
+\section{What we take from FFmpeg}
+
+FFmpeg knows hundreds of formats. We build only what is common today: the containers MP4, WebM/Matroska, MPEG-TS and HLS, the picture formats H.264, HEVC, VP8, VP9 and MPEG-4, the sound formats AAC, MP3, Opus, Vorbis and
+FLAC, and the network with TLS from OpenSSL, which Python uses, too. Not there: AV1 (needs another library, \emph{dav1d}). Everything is static, as everywhere on Ulix. Unlike Mesa, FFmpeg needs no help from us: threads, sockets and files of musl are enough. It brings
+its own assembler code for the Cortex-A72, and without it there would be no point in trying. The rules are in [[libc/Makefile]].
+
+The Raspberry Pi 4 also has hardware that decodes H.264 and HEVC. We do not use it: the H.264 decoder is reached only through a message protocol of the VideoCore firmware, the HEVC decoder has no public documentation. The CPU does it.
+
+\section{Who gives the time?}
+
+The eye forgives a picture that comes 20 ms late. The ear forgives nothing: a gap of 5 ms in the sound is a click. So the sound is never adjusted; it runs, and the pictures follow it. The mixer (chapter~\ref{ch:mixer}) takes
+sound faster than it is heard, and keeps a queue. We know how much we have sent, so we know when each piece will be heard: when everything before it is finished. Three numbers are enough:
+
+\begin{description}
+\item[[[sent_end]]] the time (of the machine's clock) when all the sound sent so far will have been heard;
+\item[[[zero]]] the time at which the beginning of the film would have been heard: this gives the position now;
+\item[[[limit]]] the position up to which sound was sent. The film is never further than that.
+\end{description}
+
+\noindent This one rule covers all the special cases. \emph{Pause}: no more sound is sent, the pictures go on to the end of the queue and stop there, together with the sound. \emph{The network is slow}: the same happens by itself. \emph{A jump}: the new sound comes after the queue, so
+the pictures wait for it. \emph{No sound in the film, or no mixer}: silence is ``sent'' to nobody, and the clock runs all the same.
+
+\section{Three threads}
+
+\begin{verbatim}
+  sound thread:    read file -> decode -> mixer, sets the clock
+  picture thread:  read file -> decode -> queue of finished pictures (FFmpeg uses more threads inside)
+  main thread:     window; takes a picture from the queue when it is due
+\end{verbatim}
+
+The two readers open the file \emph{each for itself} and ignore what is for the other. A usual player has one reader and two queues of packets, and has to decide what to do when one is full and the other empty. We read a file twice instead; for a film from the network
+that costs a second connection. In return the threads share nothing but the clock.
+
+<<libc/video.c>>=
+// video: plays a film (chapter "Playing Video" of lit/film.nw).   video [-b] FILE [SOUNDFILE]
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/adler32.h>
+#include <libavutil/avstring.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+#include "mesa/screen.h"
+#include "mixer.h"
+#include "win.h"
+
+#define RATE  48000                                      // of the sound that goes to the mixer: 16 bit, stereo
+#define QUEUE 6                                          // finished pictures that wait
+
+static volatile int paused, seek_count;                  // each jump has a number: whoever sees a new one goes to seek_to
+static volatile double seek_to;
+
+static double now (void) { struct timespec t;  clock_gettime (CLOCK_MONOTONIC, &t);  return t.tv_sec + t.tv_nsec / 1e9; }
+static void die (const char *what, const char *why) { fprintf (stderr, "video: %s: %s\n", what, why);  exit (1); }
+
+<<video.c: the clock>>
+<<video.c: a stream>>
+<<video.c: sound>>
+<<video.c: pictures>>
+<<video.c: benchmark>>
+<<video.c: showing>>
+<<video.c: main>>
+@
+
+<<video.c: the clock>>=
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static double sent_end, zero, limit = -1;                // see the text; limit < 0: nothing sent yet
+
+static double position (void) {                          // of the film, in seconds; before the first sound: -1
+  pthread_mutex_lock (&lock);
+  double p = limit < 0 ? -1 : fmin (now () - zero, limit);
+  pthread_mutex_unlock (&lock);
+  return p;
+}
+
+static void will_send (double pts, double seconds) {     // sound for this part of the film goes out now
+  pthread_mutex_lock (&lock);
+  if (sent_end < now ()) sent_end = now ();              // the queue is empty: it is heard at once
+  zero = sent_end - pts;
+  limit = pts + seconds;
+  sent_end += seconds;
+  pthread_mutex_unlock (&lock);
+}
+@
+
+\section{Reading and decoding}
+
+[[struct stream]] is an open file, the one stream in it that we want, and its decoder. FFmpeg's decoders are fed with packets and return pictures or pieces of sound, not necessarily one for one: [[next_frame]] hides that.
+
+For an address of the network, the prefix \texttt{async:} makes FFmpeg read ahead in a thread of its own (4~MByte). That bridges the moments in which the network does not deliver. The certificate of an \texttt{https} server is checked; FFmpeg does not do that unless it is told to.
+
+<<video.c: a stream>>=
+struct stream {
+  AVFormatContext *file;
+  AVCodecContext *dec;
+  AVPacket *packet;
+  int index, seen_seek, ended;
+  double unit, begin;                                    // seconds per tick; time of the first tick of the film
+};
+
+static int stream_open (struct stream *s, const char *where, enum AVMediaType type) {      // 1: opened, 0: the file has no such stream
+  const AVCodec *codec;
+  AVDictionary *opt = NULL;
+  char *address = NULL;
+  const char *name = where;
+  int net = strstr (name, "://") != NULL, e;
+  memset (s, 0, sizeof *s);
+  if (net) {
+    av_dict_set (&opt, "tls_verify", "1", 0);
+    av_dict_set (&opt, "ca_file", "/etc/ssl/cacert.pem", 0);
+    if (!strstr (name, ".m3u8")) name = address = av_asprintf ("async:%s", name);         // (HLS is a list of many small files: no reading ahead)
+  }
+  if ((e = avformat_open_input (&s->file, name, NULL, &opt)) < 0) die (where, av_err2str (e));
+  av_dict_free (&opt);
+  av_free (address);
+  if ((e = avformat_find_stream_info (s->file, NULL)) < 0) die ("cannot understand the file", av_err2str (e));
+  s->index = av_find_best_stream (s->file, type, -1, -1, &codec, 0);
+  if (s->index == AVERROR_DECODER_NOT_FOUND) fprintf (stderr, "video: the %s has a format that is not built in\n", av_get_media_type_string (type));
+  if (s->index < 0) { avformat_close_input (&s->file);  return 0; }
+  AVStream *st = s->file->streams[s->index];
+  s->dec = avcodec_alloc_context3 (codec);
+  avcodec_parameters_to_context (s->dec, st->codecpar);
+  s->dec->thread_count = type == AVMEDIA_TYPE_VIDEO ? sysconf (_SC_NPROCESSORS_ONLN) : 1;
+  if ((e = avcodec_open2 (s->dec, codec, NULL)) < 0) die ("decoder", av_err2str (e));
+  s->packet = av_packet_alloc ();
+  s->unit = av_q2d (st->time_base);
+  s->begin = s->file->start_time == AV_NOPTS_VALUE ? 0 : s->file->start_time / (double) AV_TIME_BASE;
+  return 1;
+}
+
+static int next_frame (struct stream *s, AVFrame *f) {   // 1: a frame, 0: the end
+  for (;;) {
+    int e = avcodec_receive_frame (s->dec, f);
+    if (e == 0) return 1;
+    if (e != AVERROR (EAGAIN)) return 0;
+    do {                                                 // it wants more
+      av_packet_unref (s->packet);
+      e = av_read_frame (s->file, s->packet);
+    } while (e == 0 && s->packet->stream_index != s->index);
+    avcodec_send_packet (s->dec, e == 0 ? s->packet : NULL);       // NULL: that was all, give me what you still have. (A damaged packet is refused; the next one may be good)
+  }
+}
+
+static double frame_time (struct stream *s, AVFrame *f) { return f->best_effort_timestamp * s->unit - s->begin; }
+
+static int check_seek (struct stream *s) {               // 1: there was a jump, the stream is now at the last key picture before the place
+  int n = seek_count;
+  if (n == s->seen_seek) return 0;
+  s->seen_seek = n;
+  s->ended = 0;
+  int64_t t = (seek_to + s->begin) * AV_TIME_BASE;
+  avformat_seek_file (s->file, -1, INT64_MIN, t, t, 0);
+  avcodec_flush_buffers (s->dec);
+  return 1;
+}
+@
+
+\section{The sound}
+
+The mixer takes stereo with 16 bits; FFmpeg's \emph{swresample} converts what the decoder gives. The connection to the mixer blocks when its queue is full, and that is what keeps this thread in step. Without the mixer the thread sleeps for the same time.
+
+<<video.c: sound>>=
+static struct stream sound;
+static int have_sound, mixer = -1;
+
+static void send_sound (double pts, short *s, int n) {
+  will_send (pts, (double) n / RATE);
+  if (mixer >= 0 && mix_write_all (mixer, s, 4 * n) < 0) { close (mixer);  mixer = -1; }       // the mixer has gone: the film goes on without sound
+  if (mixer < 0) { double wait = sent_end - 0.1 - now ();  if (wait > 0) usleep (wait * 1e6); }
+}
+
+static void *sound_thread (void *unused) {
+  static short out[2 * RATE], silence[2 * 960];
+  AVFrame *f = av_frame_alloc ();
+  SwrContext *conv = NULL;
+  double pts = 0;
+  int seen = 0;
+  for (;;) {
+    int jump = seek_count;
+    if (jump != seen) { seen = jump;  pts = seek_to;  if (have_sound) check_seek (&sound); }
+    if (paused) { usleep (10000);  continue; }
+    if (!have_sound || sound.ended) { send_sound (pts, silence, 960);  pts += 960.0 / RATE;  continue; }
+    if (!next_frame (&sound, f)) { sound.ended = 1;  continue; }
+    if (f->best_effort_timestamp != AV_NOPTS_VALUE) pts = frame_time (&sound, f);
+    if (!conv) {
+      AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+      if (swr_alloc_set_opts2 (&conv, &stereo, AV_SAMPLE_FMT_S16, RATE, &f->ch_layout, f->format, f->sample_rate, 0, NULL) < 0 || swr_init (conv) < 0) die ("sound", "cannot convert it");
+    }
+    uint8_t *to[1] = { (uint8_t *) out };
+    int n = swr_convert (conv, to, RATE, (const uint8_t **) f->extended_data, f->nb_samples);
+    if (n > 0 && !(seen && pts < seek_to - 0.05)) send_sound (pts, out, n);                      // (after a jump: what is before the place is not played)
+    pts += (double) f->nb_samples / f->sample_rate;
+  }
+  return unused;
+}
+@
+
+\section{The pictures}
+
+The queue is a ring with one writer (this thread) and one reader (the main thread). If the machine is too slow, the decoder is told to leave out pictures on which no other picture depends. That is half of the work in many films, and the film stays in step with the sound.
+
+<<video.c: pictures>>=
+static struct stream video;
+static struct { AVFrame *f;  double pts;  int jump; } queue[QUEUE];
+static unsigned q_in, q_out;                             // both only grow
+static int video_ended;
+static pthread_cond_t moved = PTHREAD_COND_INITIALIZER;
+
+static void *picture_thread (void *unused) {
+  AVFrame *f = av_frame_alloc ();
+  double from = -1;                                      // after a jump: earlier pictures are decoded, but not shown
+  for (;;) {
+    if (check_seek (&video)) from = seek_to - 0.001;
+    if (video.ended || !next_frame (&video, f)) { video.ended = 1;  video_ended = 1;  usleep (10000);  continue; }
+    double pts = frame_time (&video, f);
+    if (pts < from) continue;
+    video.dec->skip_frame = position () - pts > 0.3 ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    pthread_mutex_lock (&lock);
+    while (q_in - q_out == QUEUE) pthread_cond_wait (&moved, &lock);
+    av_frame_unref (queue[q_in % QUEUE].f);
+    av_frame_move_ref (queue[q_in % QUEUE].f, f);
+    queue[q_in % QUEUE].pts = pts;
+    queue[q_in % QUEUE].jump = video.seen_seek;
+    video_ended = 0;
+    q_in++;
+    pthread_mutex_unlock (&lock);
+  }
+  return unused;
+}
+
+static int waiting (void) { pthread_mutex_lock (&lock);  int n = q_in - q_out;  pthread_mutex_unlock (&lock);  return n; }
+static void next_picture (void) { pthread_mutex_lock (&lock);  q_out++;  pthread_cond_signal (&moved);  pthread_mutex_unlock (&lock); }
+@
+
+A decoder does not give red, green and blue but brightness and two colour differences, the latter with a quarter of the pixels, because the eye does not see colour sharply. \emph{swscale} converts and scales in one step. The picture keeps its shape: what is left of the window stays black.
+
+<<video.c: pictures>>=
+static struct SwsContext *scaler;
+
+static void draw (AVFrame *f, uint32_t *pixels, int pitch, int width, int height) {
+  double shape = (double) f->width / f->height;
+  if (f->sample_aspect_ratio.num > 0) shape *= av_q2d (f->sample_aspect_ratio);       // (films from DVDs have pixels that are not square)
+  int w = width, h = lrint (width / shape);
+  if (h > height) { h = height;  w = lrint (height * shape); }
+  w &= ~1;  h &= ~1;
+  if (w < 16 || h < 16) return;
+  scaler = sws_getCachedContext (scaler, f->width, f->height, f->format, w, h, AV_PIX_FMT_BGR0, SWS_FAST_BILINEAR, NULL, NULL, NULL);
+  if (!scaler) return;
+  int space = f->colorspace == AVCOL_SPC_UNSPECIFIED ? (f->height >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601) : f->colorspace;
+  sws_setColorspaceDetails (scaler, sws_getCoefficients (space), f->color_range == AVCOL_RANGE_JPEG, sws_getCoefficients (SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+  uint8_t *to[1] = { (uint8_t *) pixels + (height - h) / 2 * pitch + (width - w) / 2 * 4 };
+  sws_scale (scaler, (const uint8_t **) f->data, f->linesize, 0, f->height, to, &pitch);
+}
+@
+
+\section{How fast is this machine?}
+
+[[video -b]] decodes the whole film without waiting, once only decoding and once with the conversion for the screen, and prints the pictures per second. More than the film has means that it can be played. It also prints a checksum of all pictures: decoders of these formats have to agree in every
+bit, so it can be compared with the one of another computer.
+
+<<video.c: benchmark>>=
+static int benchmark (const char *name) {
+  static uint32_t *screen;
+  double rate = 0;
+  for (int draws = 0; draws < 2; draws++) {
+    unsigned n = 0, sum = 1;
+    double busy = 0, t;
+    AVFrame *f = av_frame_alloc ();
+    if (!stream_open (&video, name, AVMEDIA_TYPE_VIDEO)) die (name, "there are no pictures in it");
+    rate = av_q2d (video.file->streams[video.index]->avg_frame_rate);
+    for (;;) {
+      t = now ();
+      int more = next_frame (&video, f);
+      if (more && draws) {
+        if (!screen && !(screen = malloc (4 * f->width * f->height))) die (name, "no memory");
+        draw (f, screen, 4 * f->width, f->width, f->height);
+      }
+      busy += now () - t;
+      if (!more) break;
+      n++;
+      if (!draws) {                                      // the visible part of all planes
+        const AVPixFmtDescriptor *d = av_pix_fmt_desc_get (f->format);
+        for (int p = 0; p < av_pix_fmt_count_planes (f->format); p++)
+          for (int y = 0; y < (p ? AV_CEIL_RSHIFT (f->height, d->log2_chroma_h) : f->height); y++) sum = av_adler32_update (sum, f->data[p] + y * f->linesize[p], av_image_get_linesize (f->format, f->width, p));
+      }
+    }
+    if (!draws) printf ("video: %s, %d x %d, %.2f pictures a second, %d CPUs\n", video.dec->codec->name, video.dec->width, video.dec->height, rate, video.dec->thread_count);
+    printf ("video: %u pictures %s in %.2f s: %.1f a second", n, draws ? "decoded and converted" : "decoded", busy, n / busy);
+    if (!draws) printf (", checksum %08x", sum);
+    printf ("\n");
+    av_frame_free (&f);
+    avcodec_free_context (&video.dec);
+    avformat_close_input (&video.file);
+  }
+  return 0;
+}
+@
+
+\section{The window}
+
+The main thread sleeps until the next picture is due or until the window server has a message. A picture that is late is left out if the next one is there already. If there is no window server, the film gets the whole screen, and Ctrl+C ends it.
+
+<<video.c: showing>>=
+static struct win *win;
+static struct screen scr;
+static int shown, dropped, quit;
+
+static void jump (double seconds) {
+  double to = position () + seconds, end = video.file->duration / (double) AV_TIME_BASE;
+  if (to > end - 1) to = end - 1;
+  seek_to = to < 0 ? 0 : to;
+  video_ended = 0;
+  seek_count++;
+}
+
+static void clear (void) { for (int y = 0; y < win->height; y++) memset ((char *) win->pixels + y * win->pitch, 0, 4 * win->width);  win_damage (win, 0, 0, win->width, win->height); }
+
+static void message (struct wp_msg *m) {
+  if (m->h.type == WP_E_CLOSE_REQ) quit = 1;
+  if (m->h.type == WP_E_CONFIGURE) clear ();             // a new buffer; the next picture fills it
+  if (m->h.type != WP_E_INPUT || m->p.input.ev.type != GEV_KEY || !m->p.input.ev.pressed) return;
+  switch (m->p.input.ev.key) {
+    case ' ':         paused = !paused;  break;
+    case GKEY_LEFT:   jump (-10);  break;
+    case GKEY_RIGHT:  jump (10);  break;
+    case 'f':         win_set_state (win, win->state == WP_S_MAXIMISED ? WP_S_NORMAL : WP_S_MAXIMISED);  break;
+    case 'q': case GKEY_ESCAPE: quit = 1;
+  }
+}
+
+static void show (void) {
+  while (!quit && !(video_ended && !waiting ())) {
+    int wait = 20;                                       // milliseconds
+    if (waiting ()) {
+      double pos = position (), pts = queue[q_out % QUEUE].pts;
+      if (queue[q_out % QUEUE].jump != seek_count) { next_picture ();  continue; }        // from before the jump
+      if (pts <= pos) {
+        if (waiting () > 1 && queue[(q_out + 1) % QUEUE].pts <= pos) dropped++;
+        else {
+          AVFrame *f = queue[q_out % QUEUE].f;
+          if (win) { draw (f, win->pixels, win->pitch, win->width, win->height);  win_damage (win, 0, 0, win->width, win->height); }
+          else draw (f, scr.pixels, scr.pitch, scr.width, scr.height);
+          shown++;
+        }
+        next_picture ();
+        wait = 0;
+      } else if (pos >= 0 && (pts - pos) * 1000 < wait) wait = (pts - pos) * 1000;
+    }
+    struct wp_msg m;
+    if (!win) usleep (wait * 1000);
+    else for (int n; (n = win_next (&m, wait)) != 0; wait = 0) { if (n < 0) return;  message (&m); }
+  }
+}
+@
+
+<<video.c: main>>=
+static void stop (int sig) { (void) sig;  quit = 1; }
+
+int main (int argc, char **argv) {
+  pthread_t t;
+  setenv ("AV_LOG_FORCE_NOCOLOR", "1", 1);
+  av_log_set_level (AV_LOG_ERROR);
+  if (argc == 3 && !strcmp (argv[1], "-b")) return benchmark (argv[2]);
+  if (argc < 2 || argc > 3 || argv[1][0] == '-') { fprintf (stderr, "usage: video FILE [SOUNDFILE]    a film; FILE may be an address (https://...)\n       video -b FILE            how fast can it be decoded?\n");  return 2; }
+  signal (SIGPIPE, SIG_IGN);
+  signal (SIGINT, stop);
+  if (!stream_open (&video, argv[1], AVMEDIA_TYPE_VIDEO)) die (argv[1], "there are no pictures in it");
+  have_sound = stream_open (&sound, argv[argc - 1], AVMEDIA_TYPE_AUDIO);
+  if (have_sound && (mixer = mix_open (RATE, 100, NULL)) < 0) fprintf (stderr, "video: no sound: the mixer does not run (service mixd start)\n");
+  if (win_connect ("video") == 0) {
+    const struct wp_welcome *s = win_screen ();
+    int w = video.dec->width, h = video.dec->height, max_w = s->work_w - 20, max_h = s->work_h - 40;       // (room for the frame of the window)
+    const char *name = strrchr (argv[1], '/') ? strrchr (argv[1], '/') + 1 : argv[1];
+    if (w > max_w) { h = h * max_w / w;  w = max_w; }
+    if (h > max_h) { w = w * max_h / h;  h = max_h; }
+    if (!(win = win_create (WP_K_NORMAL, WP_AUTO, WP_AUTO, w, h, name))) die ("window", "refused");
+    clear ();
+  } else if (screen_open (&scr) || screen_take (&scr)) die ("screen", "there is none, or somebody else has it");
+  for (int i = 0; i < QUEUE; i++) queue[i].f = av_frame_alloc ();
+  pthread_create (&t, NULL, sound_thread, NULL);
+  pthread_create (&t, NULL, picture_thread, NULL);
+  show ();
+  printf ("video: %d pictures shown, %d left out, at %.2f s, %s\n", shown, dropped, position (), mixer >= 0 ? "with sound" : "without sound");
+  if (win) win_disconnect ();
+  fflush (stdout);
+  _exit (0);                                             // the other threads are in the middle of something: the system cleans up
+}
+@
+
+\section{Tests}
+\label{sec:film:tests}
+
+[[make video-test]] ([[tools/video_test.py]]) plays [[tools/testclip.mp4]], four seconds that we made ourselves (H.264 and AAC, 320 by 180, 25 pictures a second): each second has its own background colour, so a screen dump tells which second of the film is on the screen. The test compares the checksum of all pictures with that of
+FFmpeg's decoder on another computer, plays the film in a window with sound, pauses, jumps, makes the window large, and plays from a web server on the host.
+@

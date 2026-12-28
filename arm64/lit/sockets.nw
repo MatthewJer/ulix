@@ -124,6 +124,7 @@ struct sock {
   int local, peer, peer_gone, eof;                   // socketpair: this is one end, the slot of the other end, the other end is closed, it said SHUT_WR
   long sndtimeo;                                     // SO_SNDTIMEO in milliseconds, 0 = wait for ever
   int is_unix;                                       // AF_UNIX (a socketpair, or a named socket: path, backlog)
+  int cred[3];                                       // AF_UNIX: process, user and group at the other end of a connection (SO_PEERCRED)
   char path[UNIX_PATH];                              // AF_UNIX: the name given to bind (), empty if there is none
   int backlog[UNIX_BACKLOG], nback;                  // AF_UNIX, listening: the slots of the server ends of connections that accept () has not taken yet
   u8 lbuf[LBUF];  unsigned long lwritten, lread;      // socketpair: bytes the other end has written / this end has read (the difference is in the buffer)
@@ -555,7 +556,8 @@ mixer daemon of chapter \ref{ch:mixer} is the first one. The name of an \texttt{
 \emph{not a file}: it exists in the table of sockets only, for as long as the socket that was bound to it is open. That is a deliberate shortcut. The Minix file system of the
 book has no file type for a socket, and a name that lives in the file system outlives its server (the well-known problem of stale socket files: the next \texttt{bind} fails
 until somebody removes the file). Here the name goes away with the socket, also when the server is killed (the kernel closes the sockets of a killed process). The price is that \texttt{ls}
-does not show the name, and that there are no access rights on it. A name is looked up as a whole string; there are no directories in it and the abstract names of Linux (starting with a zero byte) are refused.
+does not show the name, and that there are no access rights on it. A server that serves only root asks who has connected: \texttt{getsockopt} with \texttt{SO\_PEERCRED}
+gives the process, user and group of the other end, noted by the kernel at the time of \texttt{connect} (the Bluetooth daemon of chapter \ref{ch:bluetooth} uses it). A name is looked up as a whole string; there are no directories in it and the abstract names of Linux (starting with a zero byte) are refused.
 
 The connection reuses the pair of the previous subsection. \texttt{connect} makes the server's end \emph{at once} (a new socket, linked to the client's socket as a pair) and puts it into the
 \emph{backlog} of the listening socket, four slots; \texttt{accept} takes the oldest one and gives it to the process as a new descriptor. The client can write immediately, the data waits in the
@@ -600,6 +602,8 @@ int sock_connect_unix (int gfd, const char *path) {
       struct sock *n = sock_of (g);
       n->local = c->local = 1;
       n->peer = gfd & 0xff;  c->peer = g & 0xff;
+      n->cred[0] = thread_table[current_task].pid;  n->cred[1] = thread_table[current_task].euid;  n->cred[2] = thread_table[current_task].egid;
+      for (int i = 0; i < 3; i++) c->cred[i] = l->cred[i];
       l->backlog[l->nback++] = g & 0xff;
       return 0;
     }
@@ -618,6 +622,13 @@ static int unix_accept (struct sock *s, int *new_gfd, u32 *ip, u16 *port, int no
   s->nback--;
   socks[slot].nonblock = nonblock_new;
   *new_gfd = (FS_SOCK << 8) | slot;  *ip = 0;  *port = 0;
+  return 0;
+}
+
+int sock_peercred (int gfd, int who[3]) {                                // the process, user and group that called connect (seen from the server) or listen (from the client)
+  struct sock *s = sock_of (gfd);
+  if (!s->is_unix || !s->local) return -E_NOTCONN;
+  for (int i = 0; i < 3; i++) who[i] = s->cred[i];
   return 0;
 }
 
@@ -643,6 +654,7 @@ int sock_listen (int gfd, int backlog) {
   if (s->is_unix) {                                                          // a name was bound, and the socket is not one end of a pair
     if (!s->path[0] || s->local || s->listening) return -E_INVAL;
     s->listening = 1;
+    s->cred[0] = thread_table[current_task].pid;  s->cred[1] = thread_table[current_task].euid;  s->cred[2] = thread_table[current_task].egid;
     return 0;
   }
   if (s->type != SOCK_STREAM_ || s->c || !s->local_port) return -E_INVAL;     // (a socket that was not bound has no port to listen on)

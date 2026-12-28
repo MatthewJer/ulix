@@ -112,7 +112,7 @@ try:
     if os.environ.get('SHOW_NET'): print(s.run('ifconfig', r'vioif0', 'ifconfig')[-600:])
     out = s.run('/musl/sockettest 10.0.2.2 %d %d' % (tcp.getsockname()[1], udp.getsockname()[1]), r'(?s)user (ok|FAIL):.*getaddrinfo \("gateway.ulix"\)|Killed', 'sockettest runs', timeout=120)
     print(out[-3000:])
-    check(out.count('user ok:') == 24 and 'user FAIL' not in out, 'all 24 socket checks of the program passed')
+    check(out.count('user ok:') == 27 and 'user FAIL' not in out, 'all 27 socket checks of the program passed')
     check('not implemented' not in out, 'no Linux system call that the kernel does not have')
     out = s.run('/musl/sockext 10.0.2.2 %d %d %d' % (tcp.getsockname()[1], udp.getsockname()[1], udp6.getsockname()[1]), r'(?s)user (ok|FAIL):.*still open through dup|Killed', 'sockext runs', timeout=120)
     print(out[-4000:])

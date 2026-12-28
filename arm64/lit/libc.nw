@@ -166,6 +166,7 @@ extern int  pfd2gfd (int pfd);
 extern int  is_sock (int gfd), sock_is_nonblock (int gfd);                // sockets.c (used by fcntl and ioctl)
 extern long audio_ioctl (int gfd, unsigned long req, void *arg);              // pipes.c: /dev/audio (chapter "Sound")
 extern void sock_set_nonblock (int gfd, int on);
+extern int  is_bt (int gfd), bt_ready (void);  extern long bt_ioctl (unsigned long req, void *arg);       // pipes.c, bt.c: /dev/bt0
 extern int  is_input (int gfd), input_pending (void);       // pipes.c, input.c: /dev/input
 extern void input_set_nonblock (int pfd, int on);
 extern int  sock_pair (int *g0, int *g1, int nonblock);
@@ -484,6 +485,7 @@ extern void free_frame (u64 pa);
 extern int  map_page_in (u64 l0_pa, u64 va, u64 pa, u64 flags);
 extern void release_page (unsigned int pageno);
 extern int  page_in (int as, int pageno);
+extern int  page_fill (u64 l0, u64 va);
 extern void sync_icache (void *p, u64 len);
 extern long frames_in_use;
 extern u64  arch_ram_frames (void);
@@ -497,6 +499,7 @@ extern u64  arch_ram_frames (void);
 #define PROT_EXEC   4
 #define MAP_FIXED   0x10
 #define MAP_ANONYMOUS 0x20
+#define MAP_NORESERVE 0x4000
 #define PAGE_UNONE  (PAGE_URW & ~PTE_AP_USER)           // PROT_NONE: no access from user mode
 
 // the page table entry bits for a protection, 0 if the combination is not allowed
@@ -512,7 +515,7 @@ static void flush_tlb_all (void) { __asm__ volatile ("dsb ishst; tlbi vmalle1is;
 
 static int page_is_free (u64 l0, u64 va) {
   u64 *e = pte_of (l0, va);
-  return !e || !(*e & (PTE_VALID | PTE_SWAPPED));
+  return !e || !(*e & (PTE_VALID | PTE_SWAPPED | PTE_LAZY));
 }
 
 // the lowest address of the highest run of n free pages in a row (the search goes downwards), 0 if there is none
@@ -614,7 +617,12 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     if (!base) { printf ("[kernel] mmap: no free address range of %lu pages\n", len >> 12); return -LE_ENOMEM; }
   }
   u64 pageflags = (gfd >= 0 ? PAGE_URW : flagbits) | ((flags & MAP_SHARED_) ? PTE_SHARED : 0);   // (a file is read in first: writable for now)
+  int lazy = (flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED_) && (!(prot & 7) || (flags & MAP_NORESERVE));       // only addresses: no memory yet (page_fill)
   for (u64 va = base; va < base + len; va += 4096) {
+    if (lazy) {
+      if (map_page_in (l0, va, 0, (pageflags & ~PTE_VALID) | PTE_LAZY) != 0) { unmap_range (base, va - base);  return -LE_ENOMEM; }
+      continue;
+    }
     if (fbpa) {                                                   // not cached: what the program writes is on the screen
       pageflags = (pageflags & ~PTE_ATTR (7)) | PTE_ATTR (2);
       if (map_page_in (l0, va, fbpa + (va - base), pageflags) != 0) { unmap_range (base, va - base);  return -LE_ENOMEM; }
@@ -681,10 +689,15 @@ static long linux_mprotect (u64 addr, u64 len, int prot) {
   len = (len + 4095) & ~4095UL;
   for (u64 va = addr; va < addr + len; va += 4096) {              // first: is everything mapped?
     u64 *e = pte_of (l0, va);
-    if (!e || !(*e & (PTE_VALID | PTE_SWAPPED))) return -LE_ENOMEM;
+    if (!e || !(*e & (PTE_VALID | PTE_SWAPPED | PTE_LAZY))) return -LE_ENOMEM;
   }
   for (u64 va = addr; va < addr + len; va += 4096) {
     u64 *e = pte_of (l0, va);
+    if (*e & PTE_LAZY) {                                         // it has no frame: it gets one with the first access that is allowed
+      *e = (flagbits & ~PTE_VALID) | PTE_LAZY;
+      if (!(prot & 7)) continue;
+      if (!page_fill (l0, va)) return -LE_ENOMEM;
+    }
     if (!(*e & PTE_VALID) && page_in (current_as, va >> 12) != 0) return -LE_ENOMEM;
     e = pte_of (l0, va);
     u64 old = *e, pa = old & PTE_ADDR, ne = pa | flagbits | (old & PTE_SHARED);
@@ -695,6 +708,23 @@ static long linux_mprotect (u64 addr, u64 len, int prot) {
     if (prot & PROT_EXEC) sync_icache (KVA (pa), 4096);          // the new code must be seen by the instruction fetch
   }
   flush_tlb_all ();
+  return 0;
+}
+
+// madvise (MADV_DONTNEED): the frames go back to the system, the addresses stay; the next access finds zeros. (A private mapping of a file would have to read the
+// file again; the kernel does not know any more that it was one, so there the program finds zeros, too.)
+static long linux_dontneed (u64 addr, u64 len) {
+  u64 l0 = arch_as_l0 (current_as);
+  if ((addr & 4095) || addr + len < addr) return -LE_EINVAL;
+  for (u64 va = addr; va < addr + len; va += 4096) {
+    if (va < MMAP_LO || va >= MMAP_HI) return 0;                   // (not made by mmap: it stays as it is)
+    u64 *e = pte_of (l0, va);
+    if (!e || !(*e & (PTE_VALID | PTE_SWAPPED)) || (*e & PTE_SHARED)) continue;
+    u64 fl = *e & ~(PTE_ADDR | PTE_VALID | PTE_SWAPPED | PTE_EVICTING);
+    if (fl & PTE_COW) fl &= ~(PTE_COW | PTE_RO);                   // (nothing is shared any more)
+    release_page (va >> 12);
+    *e = fl | PTE_LAZY;
+  }
   return 0;
 }
 
@@ -1033,7 +1063,7 @@ The book's signals are the base (handlers per process, a pending set, a blocked 
 \item \texttt{sigaction} hands over a \emph{restorer}: the function a handler returns to, which calls \texttt{rt\_sigreturn}. On Ulix the
   trampoline page of the kernel does that for the old programs; for musl's programs the restorer of musl is used instead (its
   \texttt{svc} has to be a Linux call). The register frame that \texttt{sigreturn} restores is Ulix's own layout, not Linux's
-  \texttt{ucontext}; a handler receives the signal number and, in \texttt{x1}, a \texttt{siginfo} that only has \texttt{si\_signo} filled in.
+  \texttt{ucontext}; a handler receives the signal number and, in \texttt{x1}, a \texttt{siginfo} that only has \texttt{si\_signo} filled in (after a memory fault also \texttt{si\_code} and \texttt{si\_addr}, see [[arch_fault_signal]]).
   That is enough for \texttt{signal}, \texttt{raise}, \texttt{abort} and handlers that do not inspect the interrupted registers.
 \item \texttt{sigprocmask} changes the set of blocked signals of the process. The book discards a signal that is blocked when it
   is sent (it does not stay pending); musl's \texttt{raise} blocks all signals around its \texttt{tkill} and needs the signal to be
@@ -1532,6 +1562,10 @@ static long linux_ioctl (int fd, unsigned long req, unsigned short *ws) {
     long r = audio_ioctl (pfd2gfd (fd), req, ws);
     return r == -25 ? -LE_ENOTTY : r;
   }
+  if (is_bt (pfd2gfd (fd))) {                                  // Bluetooth: the size of the argument is bits 16 to 29 of the number, as Linux does it
+    if (!user_ok ((u64) ws, (req >> 16) & 0x3fff, 1)) return -LE_EFAULT;
+    return bt_ioctl (req, ws);
+  }
   if (is_v3d (pfd2gfd (fd))) {                                 // the GPU: the number of the call is in the lowest byte, the arguments are copied in and out
     int size = v3d_ioctl_size (req & 0xff);
     u64 args[16];
@@ -1868,11 +1902,13 @@ static long linux_getdents64 (int fd, char *buf, u64 size) {
 so both share the read/write position as in Unix (the book's \texttt{u\_reopen} made a copy with its own position); for a pipe end it is one more user of
 the same end. The table has 64 entries (\texttt{MAX\_PFD} is 16 in the book; the Makefile variable \texttt{PORT\_PFD} sets the port's value, see section~60 of \texttt{ARM64-PORT.md}),
 so \texttt{EMFILE} comes at 61 open files; \texttt{open} now gives the file back when there is no free entry. \texttt{pipe2} and \texttt{dup3} use the
-book's calls from \texttt{pipes.c}; the flags \texttt{O\_CLOEXEC} and \texttt{O\_NONBLOCK} are accepted and ignored (a descriptor
-is never closed by \texttt{exec} yet, and reads on pipes always block).
+book's calls from \texttt{pipes.c}; \texttt{O\_NONBLOCK} works for pipes, the flag \texttt{O\_CLOEXEC} is accepted and ignored (a descriptor
+is never closed by \texttt{exec} yet).
 
 <<linux_abi.c: file status, directories and descriptors>>=
 extern void syscall_pipe (context_t *r), syscall_dup2 (context_t *r);
+extern void pipe_set_nonblock (int gfd, int on);
+extern int  pipe_is_nonblock (int gfd);
 
 static long linux_dup_from (int old, int from) {
   TCB *t = &thread_table[thread_table[current_task].pid];
@@ -1895,7 +1931,9 @@ static long linux_dup3 (context_t *r, int old, int new, int flags) {
 static long linux_pipe2 (context_t *r, int *fds, int flags) {
   if (!user_ok ((u64) fds, 8, 1)) return -LE_EFAULT;
   int k = ulix_call (r, syscall_pipe, (long) fds, 0, 0, 0, 0);
-  return k < 0 ? -LE_EMFILE : 0;
+  if (k < 0) return -LE_EMFILE;
+  for (int i = 0; i < 2; i++) pipe_set_nonblock (pfd2gfd (fds[i]), (flags & LO_NONBLOCK) != 0);
+  return 0;
 }
 
 #define F_DUPFD 0
@@ -1912,11 +1950,13 @@ static long linux_fcntl (int fd, int cmd, long arg) {
     case F_DUPFD: case F_DUPFD_CLOEXEC: return linux_dup_from (fd, arg);
     case F_GETFD: case F_SETFD: return 0;                        // no close-on-exec yet
     case F_SETFL: if (is_input (gfd)) input_set_nonblock (fd, (arg & LO_NONBLOCK) != 0);
-                  if (is_sock (gfd)) sock_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);  return 0;      // (only sockets can be non-blocking)
+                  if (is_sock (gfd)) sock_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);
+                  if (gfd >= 0 && (gfd >> 8) == FS_PIPE_NR) pipe_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);
+                  return 0;                                      // (files and terminals: accepted, but they are never non-blocking)
     case F_GETFL: {                                              // the access mode (and append) that the file was opened with
       if (is_sock (gfd)) return 2 | (sock_is_nonblock (gfd) ? LO_NONBLOCK : 0);
       if (is_input (gfd)) return (gfd & 0x80) ? LO_NONBLOCK : 0;
-      if (gfd < 0 || (gfd >> 8) != FS_MINIX) return gfd >= 0 && (gfd >> 8) == FS_PIPE_NR ? ((gfd & 1) ? 1 : 0) : 2;
+      if (gfd < 0 || (gfd >> 8) != FS_MINIX) return gfd >= 0 && (gfd >> 8) == FS_PIPE_NR ? (gfd & 1) | (pipe_is_nonblock (gfd) ? LO_NONBLOCK : 0) : 2;
       int m = mx_status[gfd & 0xff].mode;
       return (m & 3) | ((m & O_APPEND) ? LO_APPEND : 0);
     }
@@ -2070,6 +2110,7 @@ struct saddr { int v6; unsigned ip; unsigned char ip6[16]; unsigned short port; 
 extern int  sock_new (int family, int type, int nonblock), sock_close (int gfd), sock_bind (int gfd, const struct saddr *a);
 extern int  sock_connect (int gfd, const struct saddr *a), sock_shutdown (int gfd, int how), sock_ready (int gfd), is_sock (int gfd);
 extern int  sock_name (int gfd, int peer, struct saddr *a), sock_type (int gfd), sock_is_nonblock (int gfd), sock_error (int gfd);
+extern int  sock_peercred (int gfd, int who[3]);
 extern int  sock_bind_unix (int gfd, const char *path), sock_connect_unix (int gfd, const char *path), sock_is_unix (int gfd);
 extern long sock_send (int gfd, const void *buf, u64 n, const struct saddr *to);
 extern long sock_recv (int gfd, void *buf, u64 n, struct saddr *from, int flags);
@@ -2246,11 +2287,12 @@ static long linux_getname (int fd, void *addr, unsigned *alen, int peer) {
 #define SO_TYPE     3
 #define SO_ERROR    4
 #define SO_SNDTIMEO 21
+#define SO_PEERCRED 17                 // AF_UNIX: who is at the other end (struct ucred: pid, uid, gid)
 #define SO_RCVTIMEO 20                 // (the one with a 64-bit struct timeval, which is what musl uses on AArch64)
 
 struct timeval_ { long sec, usec; };
 
-// options are accepted and ignored, except three: SO_TYPE, SO_ERROR (the failed connect of a non-blocking socket; reading it clears it) and
+// options are accepted and ignored, except four: SO_PEERCRED (AF_UNIX), SO_TYPE, SO_ERROR (the failed connect of a non-blocking socket; reading it clears it) and
 // SO_RCVTIMEO (how long a receive call waits, as a struct timeval; 0 is for ever)
 static long linux_getsockopt (int fd, int level, int opt, void *val, unsigned *len) {
   long e;  int gfd = sock_arg (fd, &e);
@@ -2261,6 +2303,13 @@ static long linux_getsockopt (int fd, int level, int opt, void *val, unsigned *l
     struct timeval_ tv = { ms / 1000, ms % 1000 * 1000 };
     if (*len < sizeof tv) return -LE_EINVAL;
     memcpy (val, &tv, sizeof tv);  *len = sizeof tv;
+    return 0;
+  }
+  if (level == SOL_SOCKET && opt == SO_PEERCRED) {
+    int who[3];
+    if (*len < sizeof who) return -LE_EINVAL;
+    if ((e = sock_peercred (gfd, who)) != 0) return e;
+    memcpy (val, who, sizeof who);  *len = sizeof who;
     return 0;
   }
   if (*len < 4) return -LE_EINVAL;
@@ -2356,6 +2405,7 @@ static int poll_bits (int fd) {
   int gfd = pfd2gfd (fd);
   if (gfd == -1) return 32;
   if (is_sock (gfd)) return sock_ready (gfd);
+  if (is_bt (gfd)) return (bt_ready () ? 1 : 0) | 4;             // /dev/bt0: a whole packet has arrived
   if (is_input (gfd)) return input_pending () ? 1 : 0;          // /dev/input: readable when an event is waiting
   if (gfd >= 0 && (gfd >> 8) == FS_PIPE_NR) return pipe_ready (gfd);
   if (gfd == DEV_STDIN) return (tty_key_ready () ? 1 : 0) | 4;  // the terminal: readable when a key is waiting (ncurses waits that way for the rest of an escape sequence)
@@ -2792,7 +2842,7 @@ static void linux_syscall_inner (context_t *r) {
     case L_getrlimit: ret = linux_getrlimit (a0, (struct rlim *) a1); break;
     case L_prlimit64: ret = linux_prlimit64 (a0, a1, (const struct rlim *) a2, (struct rlim *) a3); break;
     case L_mremap:   ret = -LE_ENOMEM; break;                 // musl then allocates, copies and frees
-    case L_madvise:  ret = 0; break;                          // advice only
+    case L_madvise:  ret = a2 == 4 ? linux_dontneed (a0, a1) : 0; break;      // MADV_DONTNEED; the others are only advice
 
     // time
     case L_clock_gettime:   ret = linux_clock_gettime (a0, (struct ts *) a1); break;
@@ -3927,6 +3977,10 @@ int main (int argc, char **argv) {
   CHECK (select (p[0] + 1, &rs, 0, 0, &tv) == 1 && FD_ISSET (p[0], &rs), "select: after a write the read end of the pipe is ready");
   struct pollfd two[2] = { { p[0], POLLIN, 0 }, { p[1], POLLOUT, 0 } };
   CHECK (poll (two, 2, 0) == 2 && (two[0].revents & POLLIN) && (two[1].revents & POLLOUT), "poll on both ends of a pipe: readable and writable");
+  static char big[10000], one;
+  CHECK (fcntl (p[0], F_SETFL, O_NONBLOCK) == 0 && fcntl (p[1], F_SETFL, O_NONBLOCK) == 0 && (fcntl (p[1], F_GETFL) & O_NONBLOCK), "O_NONBLOCK on both ends of a pipe");
+  CHECK (read (p[0], &one, 1) == 1 && read (p[0], &one, 1) == -1 && errno == EAGAIN, "reading the empty pipe: EAGAIN");
+  CHECK (write (p[1], big, sizeof big) == 4096 && write (p[1], big, 1) == -1 && errno == EAGAIN, "writing more than fits: what fits, then EAGAIN");
   close (p[0]);  close (p[1]);
 
   // getaddrinfo with the names in /etc/hosts (and numbers)

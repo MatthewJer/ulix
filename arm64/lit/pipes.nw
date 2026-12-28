@@ -149,8 +149,8 @@ does not know them), but \texttt{open} finds them.
 
 <<pipes.c: virtual devices>>=
 #define FS_VDEV   5                           // /dev/null, /dev/zero, /dev/random and /dev/urandom
-static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg", "/dev/input", "/dev/fb0", "/dev/audio" };
-enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEV_INPUT, VDEV_FB, VDEV_AUDIO, VDEVS };
+static const char *vdev_names[] = { "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/cpustat", "/dev/kmsg", "/dev/input", "/dev/fb0", "/dev/audio", "/dev/bt0" };
+enum { VDEV_NULL, VDEV_ZERO, VDEV_RANDOM, VDEV_URANDOM, VDEV_CPUSTAT, VDEV_KMSG, VDEV_INPUT, VDEV_FB, VDEV_AUDIO, VDEV_BT, VDEVS };
 #define VDEV_NONBLOCK 0x80                    // a bit in the number: /dev/input opened non-blocking (chapter "Input Events")
 
 // /dev/kmsg: the kernel log, the last 16 KByte that the console showed, from the oldest on. Opening it starts at the beginning, a read returns what is there and 0 at the end
@@ -188,6 +188,10 @@ static int input_read (int gfd, void *buf, int n) {
   return k * sizeof *e;
 }
 
+// /dev/bt0 (chapter "Bluetooth"): one packet per read and per write; a read never waits, the program asks poll first
+extern int bt_open (void), bt_read (void *buf, int n), bt_write (const void *buf, int n);
+int is_bt (int gfd) { return is_vdev (gfd) && (gfd & 0x7f) == VDEV_BT; }
+
 // is gfd /dev/input? (for poll, select and fcntl)
 int is_input (int gfd) { return is_vdev (gfd) && (gfd & 0x7f) == VDEV_INPUT; }
 void input_set_nonblock (int pfd, int on) {   // the flag is part of the descriptor in the process table
@@ -200,6 +204,7 @@ static int vdev_read (int gfd, void *buf, int n) {
     case VDEV_AUDIO:                                                   // (there is no recording)
     case VDEV_NULL: return 0;                                            // end of file
     case VDEV_INPUT: return input_read (gfd, buf, n);
+    case VDEV_BT: { int k = bt_read (buf, n);  if (k < 0) { set_errno (-k);  return -1; }  return k; }
     case VDEV_FB: return 0;                                              // the pixels are reached with mmap, not read
     case VDEV_ZERO: memset (buf, 0, n);  return n;
     case VDEV_KMSG: {
@@ -248,6 +253,7 @@ long audio_ioctl (int gfd, unsigned long req, void *arg) {               // for 
 }
 
 static int vdev_write (int gfd, void *buf, int n) {
+  if (is_bt (gfd)) { int k = bt_write (buf, n);  if (k < 0) { set_errno (-k);  return -1; }  return k; }
   if ((gfd & 0xff) != VDEV_AUDIO) return n;                              // everything is accepted (a write to /dev/random adds nothing)
   for (int done = 0; ; ) {
     int k = audio_write ((char *) buf + done, n - done);
@@ -261,7 +267,7 @@ static int vdev_write (int gfd, void *buf, int n) {
 int u_open (char *path, int oflag, int open_link) {
   char kp0[FS_PATH];  path = (char *) kpath (path, kp0);
   for (int k = 0; k < VDEVS; k++)
-    if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_FB && !fb_present ()) break;  if (k == VDEV_KMSG) kmsg_pos = 0;  if (k == VDEV_INPUT) input_flush ();  if (k == VDEV_AUDIO) audio_open ();  return (FS_VDEV << 8) | k; }
+    if (strequal (path, (char *) vdev_names[k])) { if (k == VDEV_FB && !fb_present ()) break;  if (k == VDEV_KMSG) kmsg_pos = 0;  if (k == VDEV_INPUT) input_flush ();  if (k == VDEV_AUDIO) audio_open ();  if (k == VDEV_BT) { int e = thread_table[current_task].euid ? -13 : bt_open ();  if (e < 0) { set_errno (-e);  return -1; } }   /* EACCES: only root */  return (FS_VDEV << 8) | k; }
   if (strequal (path, "/dev/dri/renderD128")) return v3d_open ();
   char name[FS_PATH];
   fs_enter ();
@@ -292,6 +298,7 @@ a wake-up; for 64 pipes that is fast enough.
 struct pipe {
   int  used;
   int  readers, writers;                      // descriptors that refer to the read end / the write end
+  int  nonblock[2];                           // O_NONBLOCK of the read end and of the write end
   int  start, count;                          // the bytes are buf[start ...], count of them (modulo PIPE_SIZE)
   char buf[PIPE_SIZE];
 };
@@ -300,6 +307,8 @@ static struct pipe pipes[MAX_PIPES];
 static blocked_queue pipe_queue;              // everybody who waits for any pipe
 
 static int is_pipe (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_PIPE; }
+int  pipe_is_nonblock (int gfd) { return pipes[(gfd & 0xff) / 2].nonblock[gfd & 1]; }
+void pipe_set_nonblock (int gfd, int on) { pipes[(gfd & 0xff) / 2].nonblock[gfd & 1] = on; }
 
 static void pipe_wake_all (void) {            // something changed: the sleepers look again
   while (pipe_queue.next != 0) deblock (pipe_queue.next, &pipe_queue);
@@ -315,6 +324,10 @@ static int can_sleep (void) { return current_task > 1 && scheduler_is_active; }
 returns it at once; it does \emph{not} wait for the buffer to fill, which is what a reader on a terminal expects, too. A read
 from the write end is an error.
 
+An end can be switched to \texttt{O\_NONBLOCK} (with \texttt{fcntl} or \texttt{pipe2}): then nothing sleeps. A read from an empty pipe fails with \texttt{EAGAIN}; a write puts in what fits and returns that number, or
+fails with \texttt{EAGAIN} if nothing fits. A program that writes into a pipe which it reads itself (the browser of chapter~\ref{ch:links} does that) would wait for ever otherwise. The flag belongs to the end, not to the
+descriptor, so copies made with \texttt{dup} and \texttt{fork} share it, as in Unix.
+
 <<pipes.c: read>>=
 extern int signal_interrupts (void);          // linux_abi.c: a signal can be delivered to the calling thread now
 static int pipe_read (int gfd, void *buf, int n) {
@@ -322,6 +335,7 @@ static int pipe_read (int gfd, void *buf, int n) {
   if (gfd & 1) return -1;                                   // that is the write end
   while (p->count == 0) {
     if (p->writers == 0) return 0;                          // nobody can write any more: end of file
+    if (p->nonblock[0]) { set_errno (EAGAIN);  return -1; }
     if (!can_sleep ()) return -1;
     if (signal_interrupts ()) { set_errno (4);  return -1; }  // a signal ends the wait: EINTR (the sleeper left the queue, see pipes_before_kill)
     block (&pipe_queue, TSTATE_WAITPIPE);
@@ -353,6 +367,7 @@ static int pipe_write (int gfd, void *buf, int n) {
       return done > 0 ? done : -1;
     }
     if (p->count == PIPE_SIZE) {
+      if (p->nonblock[1]) { if (done > 0) return done;  set_errno (EAGAIN);  return -1; }
       if (!can_sleep ()) return done > 0 ? done : -1;
       if (signal_interrupts ()) { if (done > 0) return done;  set_errno (4);  return -1; }      // EINTR (or what was written so far)
       block (&pipe_queue, TSTATE_WAITPIPE);
@@ -453,6 +468,7 @@ void syscall_pipe (context_t *r) {
   while (n < MAX_PIPES && pipes[n].used) n++;
   if (n == MAX_PIPES || rfd < 0 || wfd < 0) { eax_return (-1); }
   pipes[n].used = 1;  pipes[n].readers = pipes[n].writers = 1;  pipes[n].start = pipes[n].count = 0;
+  pipes[n].nonblock[0] = pipes[n].nonblock[1] = 0;
   t->files[rfd] = (FS_PIPE @<< 8) | (n * 2);                // the read end
   t->files[wfd] = (FS_PIPE @<< 8) | (n * 2 + 1);            // the write end
   fds[0] = rfd;

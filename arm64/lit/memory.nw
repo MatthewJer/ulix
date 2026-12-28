@@ -41,6 +41,7 @@ typedef unsigned long u64;
 #define PTE_COW     (1UL @<< 55)             // software bit (ignored by the hardware): copy-on-write page
 #define PTE_SWAPPED (1UL @<< 56)             // software bit: the page is in the swap file (valid bit clear)
 #define PTE_SHARED  (1UL @<< 58)             // software bit: a MAP_SHARED mapping: fork gives the child the same writable frame (no copy-on-write)
+#define PTE_LAZY    (1UL @<< 59)             // software bit: the page has no frame yet, the first access gets a zeroed one (valid bit clear, the other bits are those the page will have)
 #define PTE_EVICTING (1UL @<< 57)            // software bit: page_out is just writing the page to the swap file (valid bit clear, PTE_SWAPPED set)
 #define PTE_ADDR    0x0000FFFFFFFFF000UL
 
@@ -467,6 +468,7 @@ int cow_fault (u64 l0_pa, u64 va) {
   dbg_cows++;                                                                            // DBG-HTTP
   if (va < USER_MIN || va >= USER_MAX) return 0;
   u64 *e = walk (KVA (l0_pa), va & ~(PAGE_SIZE - 1), 0);
+  if (e && !(*e & PTE_AP_USER)) return 0;                  // PROT_NONE: no access at all (repeating the access would never end)
   if (e && (*e & PTE_VALID) && !(*e & PTE_RO)) return 1;   // writable already: a thread on another CPU copied the page first
   if (!e || !(*e & PTE_VALID) || !(*e & PTE_COW)) return 0;
   u64 old = *e & PTE_ADDR, flags = *e & ~(PTE_ADDR | PTE_RO | PTE_COW);
@@ -874,8 +876,23 @@ int arch_perm_retry (u64 va) {
   u64 *e = pte_of (l0, va);
   if (!e) return 0;
   if (!(*e & PTE_VALID)) return (*e & PTE_SWAPPED) ? page_in (current_as, va >> 12) == 0 : 0;
+  if (!(*e & PTE_AP_USER)) return 0;                                         // PROT_NONE: no access at all (repeating it would never end)
   if (!(*e & PTE_RO)) { flush_page (current_as, va);  return 1; }
   return 0;
+}
+
+@
+\paragraph{Pages without memory.} A program may reserve far more addresses than it uses: the JavaScript engine of a browser does it, with \texttt{mmap} and \texttt{PROT\_NONE}, and later asks for the access
+to the parts that it needs. Such a page gets no frame, only an entry that is not valid and has the bit [[PTE_LAZY]] and the flags that the page will have. [[page_fill]] gives it a frame:
+\texttt{mprotect} calls it when the program asks for the access (so that a lack of memory is an ordinary error there), and the fault handler does for a page that \texttt{madvise} has emptied.
+
+<<arch_swap.c: USER_STACK_TOP>>=
+int page_fill (u64 l0, u64 va) {                            // 1: the page has its frame now
+  u64 pa = alloc_frame_try ();                              // zeroed; may wait for the disk, so look at the entry only after it
+  u64 *e = pte_of (l0, va);
+  if (pa && e && (*e & PTE_LAZY)) { *e = pa | (*e & ~(PTE_ADDR | PTE_LAZY)) | PTE_VALID | PTE_AF;  __asm__ volatile ("dsb ishst; isb");  return 1; }
+  if (pa) free_frame (pa);
+  return e && (*e & PTE_VALID);                             // (another thread was faster, or there is no memory)
 }
 
 static int arch_user_fault_inner (u64 va);                                                  // DBG-HTTP
@@ -894,6 +911,7 @@ static int arch_user_fault_inner (u64 va) {                                     
   u64 l0 = arch_as_l0 (current_as);
   if (!l0) return 0;
   u64 *e = pte_of (l0, va);
+  if (e && (*e & PTE_LAZY)) return (*e & PTE_AP_USER) ? page_fill (l0, va) : 0;
   if (!e || (!(*e & PTE_VALID) && !(*e & PTE_SWAPPED))) return grow_stack (l0, va);
   if (!(*e & PTE_VALID)) return page_in (current_as, va >> 12) == 0;
   if (!(*e & PTE_AF)) *e |= PTE_AF;
@@ -910,6 +928,7 @@ void release_page (unsigned int pageno) {
   u64 l0 = arch_as_l0 (current_as), va = (u64)pageno @<< 12;
   if (!l0 || va < USER_LO || va >= USER_HI) return;
   u64 *e = pte_of (l0, va);
+  if (e && (*e & PTE_LAZY)) { *e = 0;  return; }                           // it never had a frame
   if (!e || !(*e & (PTE_VALID | PTE_SWAPPED))) return;                     // no such page
   if (*e & PTE_EVICTING) arch_swap_wait_evicting (current_as);             // (page_out is writing it: it must finish first)
   if (*e & PTE_SWAPPED) swap_release (swap_index (current_as, pageno));

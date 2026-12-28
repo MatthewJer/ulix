@@ -533,6 +533,10 @@ static int clone_level (u64 old_pa, u64 new_l0, int lvl, u64 va_prefix) {
       if (page_in (current_as, va >> 12) != 0) return -1;
       e = t[i];
     }
+    if (lvl == 3 && (e & PTE_LAZY)) {                             // no frame yet: the child gets the same empty entry
+      if (map_page_in (new_l0, va, 0, e) != 0) return -1;
+      continue;
+    }
     if (!(e & PTE_VALID)) continue;
     if (lvl < 3) {
       if (clone_level (e & PTE_ADDR, new_l0, lvl + 1, va) < 0) return -1;
@@ -1436,6 +1440,8 @@ static void fp_load (struct sigframe *sf) {
   __asm__ volatile ("msr fpsr, %0" :: "r" (sf->fpsr));
 }
 
+static u64 fault_code, fault_addr;                                   // si_code and si_addr of the SIGSEGV that arch_fault_signal delivers, else 0 (under the kernel lock)
+
 // linux_abi.c: the signal numbers, the mask and the restorer function of a program for musl
 extern int linux_signal_number (int signo);
 extern u64 linux_signal_restorer (void);
@@ -1485,7 +1491,9 @@ void arch_signal_check (context_t *f) {
     fp_save (sf);
     int no = linux_signal_number (signo);                           // (the number the program knows)
     for (int i = 0; i < 16; i++) sf->siginfo[i] = 0;
-    sf->siginfo[0] = no;                                            // si_signo; si_code and the rest stay 0
+    sf->siginfo[0] = no;                                            // si_signo; the rest stays 0, except for a memory fault:
+    sf->siginfo[1] = fault_code;                                    // si_code
+    sf->siginfo[2] = fault_addr;                                    // si_addr
     f->elr    = (u64)h;
     f->eax    = no;                                                 // x0: argument of the handler
     f->x1     = (u64)sf->siginfo;                                   // x1, x2: for handlers of musl with SA_SIGINFO
@@ -1494,6 +1502,23 @@ void arch_signal_check (context_t *f) {
     f->sp_el0 = sp;
     return;                                                         // one signal at a time
   }
+}
+
+@
+A program for musl can catch its own memory faults: with a handler for \texttt{SIGSEGV} the fault becomes a signal, whose \texttt{siginfo} says where it happened, and when the handler returns the access is repeated. A JavaScript engine works like that:
+it lets a read beyond the end of an array fault instead of checking every index. Without a handler (or if the handler itself faults, because the signal is blocked then) the process ends, as before.
+
+<<arch_thread.c: arch_signal_check>>=
+int arch_fault_signal (context_t *f, u64 va, int mapped) {           // 1: the handler runs next; 0: there is none
+  TCB *t = &thread_table[current_task];
+  sighandler_t h = t->sighandlers[SIGSEGV];
+  if (!linux_abi_as[current_as] || h == SIG_DFL || h == SIG_IGN || (t->sig_blocked & (1U @<< SIGSEGV))) return 0;
+  unsigned long others = __atomic_exchange_n (&t->sig_pending, 1UL @<< SIGSEGV, __ATOMIC_SEQ_CST);        // this signal first: it belongs to the instruction at f->elr
+  fault_code = mapped ? 2 : 1;  fault_addr = va;                     // SEGV_ACCERR, SEGV_MAPERR
+  arch_signal_check (f);
+  fault_code = fault_addr = 0;
+  __atomic_fetch_or (&t->sig_pending, others, __ATOMIC_SEQ_CST);
+  return 1;
 }
 
 @

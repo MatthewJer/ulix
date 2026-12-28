@@ -56,6 +56,10 @@ JOBLIST=(
   "winterm|the terminal window winterm: text read off the screen dump, ls, Ctrl+C, history, resize to 100x30, nano, scroll-back, two windows, closing ends the shell (TCP ports 47840, 47841)|winterm|virt||256"
   "files|the file manager /musl/files: operations on the host, then in qemu with a USB mouse, keyboard and stick: listing, folders, new folder, copy, paste, delete, rename, menu, move to a stick, eject, pulled stick (TCP ports 47860, 47861)|files|virt||256"
   "gl|3D graphics: Mesa with the CPU, the V3D driver and Vulkan with a model of the GPU, windows and the whole screen; needs the programs of MESA=1 (TCP ports 47920 to 47925)|gl|virt||256"
+  "bt|Bluetooth: arithmetic and report maps on the host, then btsetup and btd on raspi4b with a model of the chip and its devices, three machines (TCP ports 47560 to 47565)|bt|raspi4b||128"
+  "video|the film player video: every picture of an H.264 clip, window with sound and keys, http and https (TCP ports 47960 to 47965)|video|virt||256"
+  "links|the text browser links: http, https, redirection, form, against servers of the host (TCP ports 47970 and 47971)|links|virt||256"
+  "ffneeds|what Firefox needs from the system: what works today must go on working (TCP port 47980)|ffneeds|virt||256"
   "guikernel|kernel parts of the window server: shared memory, 64 sockets, owner of keyboard and screen, keymap (virt and raspi4b)|guikernel|virt||128"
   "dtram|memory banks of the device trees of 1 to 8 GByte Pis (on the host)|dtram|host||128"
   "daemon|services: service and daemon, /etc/rc.d, pid file, a daemon on its own terminal, started at boot by rc.conf|daemon|virt||128"
@@ -110,8 +114,10 @@ if [ "$1" = "--job" ]; then
       QEMU_BOARD=rpi4 HAVE_DISK2=1 HAVE_DISK3=1 QEMU_PORT=$port python3 tools/$script.py $img sd.img > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
       [ $rc -eq 0 ] && grep -q "all passed" <<< "$sum" && st=ok || st=FAILED ;;
-    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|gui|winterm|guikernel|desktop|files|gl)
+    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|gui|winterm|guikernel|desktop|files|gl|bt|video|links|ffneeds)
       case $kind in
+        bt) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/bt_test tools/bt_test.c && gen/bt_test && python3 tools/bt_test.py kernel8-shell.img; } > "$log" 2>&1 ;;
+        video|links|ffneeds) python3 tools/${kind}_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbaudio) python3 tools/usbaudio_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         input) python3 tools/input_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;

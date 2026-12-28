@@ -721,8 +721,10 @@ static int  rows = 24, cols = 80;
 static struct termios saved_tio;
 static int  tio_saved = 0, we_hold_lock = 0;
 
-<<libc/wifisetup.c: output>>
-<<libc/wifisetup.c: keys>>
+<<setup programs: output>>
+<<libc/wifisetup.c: texts>>
+<<setup programs: keys>>
+<<libc/wifisetup.c: a line>>
 <<libc/wifisetup.c: join>>
 <<libc/wifisetup.c: list>>
 <<libc/wifisetup.c: modes>>
@@ -730,9 +732,9 @@ static int  tio_saved = 0, we_hold_lock = 0;
 @
 
 \paragraph{Output.} Every text goes through [[say]]. It collects the text (the terminal driver turns each line feed into carriage return and line feed even in the raw mode). The text is written
-with one [[write]] when the program is about to wait (for a key, for the driver) or ends: the serial port is slow, and many small writes make a list flicker.
+with one [[write]] when the program is about to wait (for a key, for the driver) or ends: the serial port is slow, and many small writes make a list flicker. (The program [[btsetup]] of chapter~\ref{ch:bluetooth} uses this piece and the next one, too: the chunks named ``setup programs''.)
 
-<<libc/wifisetup.c: output>>=
+<<setup programs: output>>=
 static char outbuf[8192];
 static int  outn = 0;
 
@@ -762,7 +764,9 @@ static void get_size (void) {                                    // the window m
   struct winsize ws;
   if (ioctl (1, TIOCGWINSZ, &ws) == 0 && ws.ws_row >= 8 && ws.ws_col >= 40) { rows = ws.ws_row;  cols = ws.ws_col; }
 }
+@
 
+<<libc/wifisetup.c: texts>>=
 static const char *why (int rc) {
   switch (rc) {
     case WIFI_E_ROOT:   return "only root may set up Wi-Fi (use su)";
@@ -778,7 +782,7 @@ static const char *kind (int security) { return security == WIFI_OPEN ? "open" :
 
 \paragraph{Keys.} A key comes from [[read]]. Esc is the start of an arrow key ([[ESC [ A]]) or a lone Esc; the second byte of an arrow key is there at once, a lone Esc has nothing behind it.
 
-<<libc/wifisetup.c: keys>>=
+<<setup programs: keys>>=
 static void raw_on (void) {
   struct termios t;
   if (tcgetattr (0, &saved_tio) != 0) return;
@@ -804,6 +808,9 @@ static int get_key (void) {                                      // a character,
   return seq[1] == 'A' ? K_UP : seq[1] == 'B' ? K_DOWN : 0;     // (other keys with an escape sequence: ignored)
 }
 
+@
+
+<<libc/wifisetup.c: a line>>=
 static int ask_line (const char *prompt, char *out, int max, int show_it) {    // a line; 1 = Enter, 0 = cancelled with Esc
   int n = 0;
   say ("%s", prompt);
@@ -818,6 +825,9 @@ static int ask_line (const char *prompt, char *out, int max, int show_it) {    /
   say ("\n");
   return 1;
 }
+@
+
+<<setup programs: keys>>=
 
 static void wait_for_key (void) { say ("Press a key. "); get_key (); }
 @

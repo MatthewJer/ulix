@@ -2708,7 +2708,7 @@ static int vc_ready (void) { return plat.mbox == PERI + 0x00b880; }      // the 
 
 // one mailbox message: a tag with n values; the values are returned in place
 static u32 msg[16] __attribute__ ((aligned (16)));
-static int vc_tag (u32 tag, int n, const u32 *in, u32 *out) {
+int vc_tag (u32 tag, int n, const u32 *in, u32 *out) {         // (bt.c uses these two as well)
   msg[0] = (6 + n) * 4;  msg[1] = 0;  msg[2] = tag;  msg[3] = 4 * n;  msg[4] = 0;
   for (int i = 0; i < n; i++) msg[5 + i] = in[i];
   msg[5 + n] = 0;
@@ -2718,7 +2718,7 @@ static int vc_tag (u32 tag, int n, const u32 *in, u32 *out) {
 }
 
 // switch a line of the expansion GPIO: configure as output, then set. In the answer the first value 0 means "done" (the fact is from Linux's driver, unchecked).
-static int expgpio (int line, int on) {
+int expgpio (int line, int on) {
   u32 cfg[6] = { line, 1, 1, 0, 0, on }, out[6], set[2] = { line, on };
   if (vc_tag (0x00038043, 6, cfg, out) != 0 || out[0] != 0) return -1;
   if (vc_tag (0x00038041, 2, set, out) != 0 || out[0] != 0) return -1;

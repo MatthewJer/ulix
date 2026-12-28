@@ -13,7 +13,7 @@ SYSROOT = $(abspath $(B)/sysroot)
 # the flags of the kernel's user space: no PIC, no outlined atomics (they need a run-time check of the CPU features)
 CFLAGS = -O1 -g0 -fno-pic -mno-outline-atomics -std=gnu11 -Wall
 
-PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid shmtest gktest ptypool winsrv startx winterm
+PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid btsetup btd shmtest gktest ptypool winsrv startx winterm ffneeds
 ARCHIVE ?= 1
 ifeq ($(ARCHIVE),1)
 PROGS += bsdtar bsdunzip
@@ -34,6 +34,18 @@ BOOTSTRAP_ICONS = $(abspath ../../third_party/bootstrap-icons)
 GUI ?= $(if $(wildcard $(LVGL)/lvgl.h),1,0)
 ifeq ($(GUI),1)
 PROGS += lvtest wintest desktop panel files
+endif
+
+# FFmpeg (third_party/ffmpeg, chapter "Playing Video" of lit/film.nw) and the player /musl/video. VIDEO=1 is the default when the submodule is checked out.
+VIDEO ?= $(if $(wildcard ../../third_party/ffmpeg/configure),1,0)
+ifeq ($(VIDEO),1)
+PROGS += video
+endif
+
+# Links (third_party/links, chapter "A Text Browser: Links" of lit/links.nw): the text browser. It needs OpenSSL, zlib, bzip2 and xz below. make LINKS=0 leaves it out.
+LINKS ?= $(if $(wildcard ../../third_party/openssl/Configure),1,0)
+ifeq ($(LINKS),1)
+PROGS += links
 endif
 
 # CPython (third_party/cpython, issue #59): make PYTHON=1 also builds build/python.elf. It is configured out of the tree for
@@ -73,6 +85,7 @@ $(B)/%.o: %.c $(SYSROOT)/lib/libc.a
 $(B)/play.o $(B)/mixd.o $(B)/mixctl.o $(B)/mixtest.o: mixer.h mixcore.h
 $(B)/ptypool.o: ulixpty.h
 $(B)/wifisetup.o $(B)/wifid.o: ulixwifi.h wificonf.h ../wifiabi.h
+$(B)/btd.o: btconf.h wificonf.h ulixwifi.h hidmap.h btcrypto.h ../btabi.h
 $(B)/shmtest.o $(B)/gktest.o: ushm.h ../input.h ../keymap.h
 # the window server (chapter "The Window Server", lit/winsrv.nw): the title font is made from the BDF file of Terminus at build time
 $(B)/winfont.h: ../tools/winfont.py ../../third_party/terminus/ter-u16n.bdf
@@ -183,6 +196,18 @@ $(B)/bsdtar.elf: $(SYSROOT)/lib/libz.a $(SYSROOT)/lib/libbz2.a $(SYSROOT)/lib/li
 	python3 ../tools/mark_musl.py $(B)/bsdunzip.elf
 $(B)/bsdunzip.elf: $(B)/bsdtar.elf
 
+# Links: the archive of the release is unpacked in the build directory; the wrapper finds the headers and libraries in the sysroot
+LINKS_ARCHIVE = $(THIRD)/links/links-2.30.tar.bz2
+LINKS_SUM = c4631c6b5a11527cdc3cb7872fc23b7f2b25c2b021d596be410dadb40315f166
+$(B)/links.elf: $(LINKS_ARCHIVE) $(SYSROOT)/lib/libssl.a $(SYSROOT)/lib/libz.a $(SYSROOT)/lib/libbz2.a $(SYSROOT)/lib/liblzma.a musl.ld ../tools/mark_musl.py
+	test "$$(shasum -a 256 $(LINKS_ARCHIVE) | cut -d' ' -f1)" = $(LINKS_SUM)
+	mkdir -p $(B)/links && tar xjf $(LINKS_ARCHIVE) -C $(B)/links --strip-components 1
+	cd $(B)/links && MUSL_LDSCRIPT=$(abspath musl.ld) CC=$(abspath musl-cc) AR=$(CROSS)ar RANLIB=$(CROSS)ranlib CFLAGS=-Os ./configure --host=aarch64-linux-musl --prefix=/usr \
+	  --with-ssl=$(SYSROOT) --disable-ssl-pkgconfig --without-libevent --without-gpm --without-brotli --without-zstd --without-lzip --without-openmp --without-x > configure.log 2>&1
+	cd $(B)/links && MUSL_LDSCRIPT=$(abspath musl.ld) $(MAKE) -j4 > make.log 2>&1
+	$(CROSS)strip -o $@ $(B)/links/links
+	python3 ../tools/mark_musl.py $@
+
 # nano: configure out of tree (the sources are the unmodified release tarball; the generated files come with it, so aclocal, autoconf and automake are switched
 # off (ACLOCAL=: ...): after a git checkout all files have the same time and make would think that Makefile.in is out of date and call automake); no translations, no libmagic (file type by contents), no spell checker
 # (it starts another program). Colours, nanorc files and several buffers are on. /etc/nanorc and the syntax files in /usr/share/nano are on the disk.
@@ -275,6 +300,24 @@ $(B)/python.elf: $(B)/python/Makefile $(B)/dl/dlshim.o $(B)/dl/semshim.o FORCE .
 ifeq ($(MESA),1)
 include mesa/mesa.mk
 endif
+
+# --- FFmpeg (unmodified submodule, configured out of tree; chapter "Playing Video") ---
+# Only the formats that are named here. Its licence is the LGPL, version 3 because of OpenSSL (Apache-2.0); no part under the GPL is switched on.
+FFMPEG_PARTS = --enable-decoder=h264,hevc,vp8,vp9,mpeg4,aac,mp3,opus,vorbis,flac,pcm_s16le --enable-demuxer=mov,matroska,mpegts,hls,aac,mp3,ogg,flac,wav \
+  --enable-parser=h264,hevc,vp8,vp9,mpeg4video,aac,mpegaudio,opus,vorbis,flac --enable-bsf=vp9_superframe_split,aac_adtstoasc --enable-protocol=file,async,http,https,tcp,udp,tls,crypto
+FFMPEG_LIBS = $(addprefix $(SYSROOT)/lib/,libavformat.a libavcodec.a libswresample.a libswscale.a libavutil.a libssl.a libcrypto.a)
+$(SYSROOT)/lib/libavcodec.a: $(SYSROOT)/lib/libssl.a
+	mkdir -p $(B)/ffmpeg
+	cd $(B)/ffmpeg && MUSL_LDSCRIPT=$(abspath musl.ld) $(THIRD)/ffmpeg/configure --prefix=$(SYSROOT) --enable-cross-compile --target-os=linux --arch=aarch64 --cpu=cortex-a72 \
+	  --cc=$(abspath musl-cc) --ar=$(CROSS)ar --ranlib=$(CROSS)ranlib --nm=$(CROSS)nm --strip=$(CROSS)strip --host-cc=cc --pkg-config=false --enable-version3 --disable-autodetect \
+	  --disable-everything --disable-programs --disable-doc --disable-avdevice --disable-avfilter --disable-debug --enable-openssl $(FFMPEG_PARTS) > configure.log 2>&1
+	cd $(B)/ffmpeg && $(MAKE) -j4 > make.log 2>&1 && $(MAKE) install > install.log 2>&1
+$(B)/video.o: video.c win.h winproto.h mixer.h mesa/screen.h $(SYSROOT)/lib/libavcodec.a
+	./musl-cc -O2 -std=gnu11 -Wall -c $< -o $@
+$(B)/video.elf: $(B)/video.o $(B)/win.o $(SYSROOT)/lib/libavcodec.a musl.ld ../tools/mark_musl.py
+	MUSL_LDSCRIPT=musl.ld ./musl-cc -o $(@:.elf=.debug) $(B)/video.o $(B)/win.o $(FFMPEG_LIBS)
+	$(CROSS)strip -o $@ $(@:.elf=.debug)
+	python3 ../tools/mark_musl.py $@
 
 # --- LVGL (unmodified submodule, built out of tree, file by file; chapter "The GUI Toolkit") ---
 # Only the directories of the core, the software renderer, the widgets of lv_conf.h and tiny_ttf are compiled: not src/libs (decoders with other licences), not src/drivers,

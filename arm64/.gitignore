@@ -264,3 +264,14 @@ etc/startx.conf
 libc/winterm.c
 libc/files.c
 libc/files_ops.h
+btabi.h
+bt.c
+libc/btconf.h
+libc/hidmap.h
+libc/btcrypto.h
+libc/btd.c
+libc/btsetup.c
+etc/rc.d/btd
+firmware-bt/
+libc/video.c
+libc/ffneeds.c

@@ -2022,3 +2022,108 @@ qemu has no V3D, and its device tree of the Pi has no node for one. So on a Rasp
 Order on the board: `/musl/v3dtest`, `/musl/gltest clear`, `/musl/gltest`, `/musl/vktest`, `/musl/vktest screen`, `/musl/cube gl`, `/musl/cube vk` (the last two in windows, after `startx`).
 
 For the PSP emulator later: the Vulkan backend is prepared (standard functions, `VK_KHR_display`, swapchain). Not there: a port of SDL or of PPSSPP itself, MSAA was not tried, and compute shaders and the texture unit were never run by the model.
+
+## 96. Bluetooth: `btsetup`, `btd` and the driver of the serial port (branch `m5-bluetooth`; chapter `lit/bluetooth.nw`; milestone M5)
+
+Operated like Wi-Fi: `btsetup` (list, choose, pair, forget; options `-l -s -i -d -f`), the service `btd` (switch `bt_enable` in `/etc/rc.conf`) and the file `/etc/bt.conf` (mode 0600, it holds the keys). Keyboards and mice, classic and Low Energy.
+
+### 96.1 Decisions
+
+- **The protocols are in user space.** Unlike the Wi-Fi chip, a Bluetooth chip leaves almost everything to the computer. The kernel has only `/dev/bt0` (whole packets, power, "this report came from a keyboard"); `btd` does the rest. A mistake there costs the wireless keyboard and not the machine. The reports go the way of the USB keyboard, so console, `/dev/input` and the window server need no change.
+- **The mini UART for Bluetooth, the PL011 stays the console.** The speed of the mini UART follows the clock of the GPU core, so `config.txt` now has `core_freq_min=500`. 115200 baud; the firmware takes about six seconds.
+- **Pairing:** a keyboard has to prove itself with six digits that are typed on it; a mouse cannot. LE uses the older method ("legacy pairing"): somebody who records the radio during the pairing itself can find out the key. The newer one (Secure Connections) needs elliptic curves and is not there.
+- **Random numbers for the keys come from the chip** (`LE_Rand`); if it gives none, there is no pairing.
+- A caller without the right key gets no key press through, even with the address of a known keyboard.
+- Sockets have `SO_PEERCRED` now: `btd` lets everybody ask for the state, and only root search, pair and forget.
+- The firmware is not shipped (`third_party/LICENCE-CHECK-bluetooth.md`); `make bt-firmware` fetches it. Without it the program in the chip's ROM runs, which may or may not be enough.
+
+### 96.2 Tests
+
+`make bt-test` (job `bt` of `parallel_check.sh`; about 90 s). On the host: AES, `c1`, `s1` with the values of the standards, `bt.conf`, report maps, 200000 random maps. In qemu's `raspi4b`: three machines with a model of the chip on the second serial port (`tools/btmodel.py`, its own implementation of the protocol). All passed.
+
+It found one mistake that a board would have shown late: when a second LE device fell asleep while `btd` already waited for another one, `btd` did not listen for it any more.
+
+Run after the changes to shared code, all passed: sdio, wifi, wifisetup, input, daemon, socket, shell, pty, usbhot, guikernel, and on `raspi4b` kernel tests, shell and console. `make pcheck` was not run.
+
+### 96.3 Missing
+
+Sound (A2DP needs an encoder and a clock that follows the headset), game pads, the lamps of a wireless keyboard, LE devices that change their address, Secure Connections, classic devices without the boot protocol.
+
+### 96.4 Open: only the board can show it
+
+The power line, pins, interrupt and clock of the serial port, the real firmware, the radio, and real devices. Order on the board:
+
+1. on the Mac: `make bt-firmware`, `make sd-pi.img`, write the card (with the new `config.txt`);
+2. `su`, then `/musl/btsetup -i`: an address after `chip:` means that power, pins, speed and firmware work. If not: `service btd stop`, then `/musl/btd` in the foreground prints what fails;
+3. `/musl/btsetup -l` with a mouse in pairing mode: the radio works;
+4. `/musl/btsetup`, choose the mouse; `/musl/evtest poll` shows its movements;
+5. the same with a keyboard: type the six digits on it and Enter;
+6. switch the devices off and on: they come back by themselves (`btsetup -i`);
+7. `reboot`: they come back after the boot;
+8. Wi-Fi at the same time (one chip, one antenna): `ping` while the mouse moves.
+
+If a device is refused, the message of `btsetup` and the lines of `btsetup -i` ("last problem") are what is needed to find out why.
+
+## 97. Towards Firefox (branch `m5-bluetooth`; chapters `lit/firefox.nw`, `lit/film.nw`, `lit/links.nw`; milestone M9)
+
+The goal is the full Firefox, with add-ons and films from YouTube. **It does not run, and it is not close.** This section says what is missing, in the order in which it is needed, and what exists now.
+
+### 97.1 What Firefox needs
+
+`/musl/ffneeds` asks the running system. Now 7 of 17 checks say yes; before the changes of this section it was 4 (and with 256 MByte of RAM the machine only swapped, because reserved addresses cost memory).
+
+| needed | state | size of the work |
+|---|---|---|
+| reserve addresses without memory, `madvise`, catch memory faults, code made at run time, 60 threads | **works** (97.2) | done |
+| `memfd`, `eventfd`, close-on-exec, `/proc/self/maps`, registers (`ucontext`) for a fault handler | missing | small, one after the other |
+| `epoll`, descriptors through sockets (`SCM_RIGHTS`), 1024 descriptors in a process | missing | medium |
+| an address space larger than 2 GByte | missing: the page numbers of the book, `USER_HI` and the exception handler all assume 2 GByte | large, touches swapping |
+| dynamic linking (`dlopen`): Firefox is one huge library, a static build is not supported upstream | missing | large |
+| Rust with its standard library for Ulix (#108). A tool chain for `aarch64-unknown-linux-musl` might do, because Ulix has the system calls of Linux; not installed, not tried | missing | medium |
+| musl: upstream supports glibc only; distributions with musl carry patches | missing | medium |
+| a window back end ("widget") for `winsrv`, fonts (fontconfig, FreeType, HarfBuzz), clipboard, input | missing | very large. The other way, GTK with Wayland, needs all of GTK and a compositor |
+| the build itself: Firefox configured for a system it does not know | not started | very large |
+| memory: a Pi 4B with less than 4 GByte, several processes | open | the page of YouTube alone may need more than 1 GByte |
+
+Add-ons are JavaScript programs that use the inside of Firefox (WebExtensions). They work in Firefox and nowhere else, so they come at the very end and no smaller browser is a step towards them.
+
+### 97.2 New in the kernel
+
+- **Addresses without memory.** `mmap` with `PROT_NONE` or `MAP_NORESERVE` makes entries without a frame (`PTE_LAZY`); `mprotect` or the first access gives the page its frame.
+- **`madvise (MADV_DONTNEED)`** gives the frames back. A private mapping of a *file* reads as zeros afterwards, not as the file again.
+- **`SIGSEGV` with a handler** (programs of musl): the handler gets `si_addr` and `si_code`, and the access is repeated when it returns.
+- **Mistake found:** a write to a `PROT_NONE` page repeated for ever, and the process could not even be killed. It ends now, or its handler runs.
+- **`O_NONBLOCK` for pipes** (`fcntl`, `pipe2`). It was ignored; a program that filled its own pipe slept for ever.
+- **Raw mode of the terminal** ends with the program that asked for it, and no longer with any helper process that it started.
+
+### 97.3 The film player `/musl/video`
+
+FFmpeg with a small player of our own: `video [-b] FILE [SOUNDFILE]`, from the disk, a stick, `http` or `https`; in a window or on the whole screen. Space, arrows, `f`, `q`. The file manager opens mp4, mkv, webm and mov with it. Firefox uses FFmpeg for its films, too, so the library is needed anyway.
+
+Decoding is done by the CPU. The hardware decoder of the Pi is not used, and there is no AV1.
+
+### 97.4 The text browser `links`
+
+Shows pages as text in the terminal, no pictures, no JavaScript. It was a test of network, TLS and terminal with a real program, and is no substitute for Firefox. `make LINKS=0` leaves it out.
+
+### 97.5 YouTube without Firefox
+
+`/musl/video` could play the address of a stream. Finding this address is the hard part: `yt-dlp` (Python, which Ulix has) does it, and needs a JavaScript engine for it nowadays. It breaks whenever YouTube changes something, and YouTube's terms do not allow it. Not built; that is a decision for the user.
+
+### 97.6 Tests
+
+- `make ffneeds-test`: with 256 MByte of RAM; what works today must go on working.
+- `make video-test`: every picture of an H.264 clip compared by checksum, window, sound, keys, http, https with good and bad certificates.
+- `make links-test`: http, https, redirection, keys, a form.
+- `make socket-test` has three more checks for `O_NONBLOCK`.
+
+Also run after the kernel changes (jobs of `parallel_check.sh`): el1, m-v3-2, ram64, verify, rpi4, rpi4shell, shell, console, libc, python, httpd, archive, nano, socket, pty, telnet, ssh, daemon, usbhot, mixer, guikernel, winterm, desktop, files, gl, bt. `make pcheck` was not run.
+
+By hand, on the Mac's own CPU (hvf): 1080p with 30 pictures a second plays to the end over http. This says **nothing** about the speed of the Pi. Not tested: VP9, VP8, HEVC, live streams, a separate sound file.
+
+### 97.7 On the board
+
+1. `/musl/video -b /musl/testclip.mp4`: decodes as fast as it can and prints the speed;
+2. `startx`, then the same file by double click: window and sound;
+3. a real film with 720p from a stick, first with `-b`: below about 30 pictures a second it cannot be played smoothly;
+4. `/musl/ffneeds`.

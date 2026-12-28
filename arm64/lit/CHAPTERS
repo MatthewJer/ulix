@@ -26,6 +26,7 @@ sound
 mixer
 wifi
 wifisetup
+bluetooth
 gui
 guikernel
 winsrv
@@ -34,3 +35,6 @@ winterm
 files
 v3d
 mesa
+film
+links
+firefox

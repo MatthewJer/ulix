@@ -224,3 +224,13 @@ libc/cube.c
 libc/gltest.c
 libc/vktest.c
 libc/v3dtest.c
+btabi.h
+bt.c
+libc/btconf.h
+libc/hidmap.h
+libc/btcrypto.h
+libc/btd.c
+libc/btsetup.c
+etc/rc.d/btd
+libc/video.c
+libc/ffneeds.c

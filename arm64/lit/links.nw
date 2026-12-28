@@ -1,0 +1,23 @@
+\chapter{A Text Browser: Links}
+\label{ch:links}
+
+\texttt{links} \emph{address} shows a page of the World Wide Web in the terminal: text, tables, forms and links, no pictures and no JavaScript. It is the first program that uses the network, TLS, the name service and the terminal at the same time, and that
+is what it is here for. Many documentation pages, Wikipedia, and most pages that are made of text can be read with it. Pages that are programs, like YouTube, cannot: they need a browser with a JavaScript engine (section 97 of \texttt{ARM64-PORT.md} says why Ulix has none).
+
+The arrow keys go from link to link, Enter follows one, the left arrow goes back, \texttt{g} asks for an address, \texttt{/} searches, Escape opens the menu, \texttt{q} ends. \texttt{links -dump} \emph{address} prints a page as text.
+
+\section{Where the program comes from}
+
+Links 2.30 is under the GPL with a permission to link OpenSSL ([[third_party/LICENCE-CHECK-links.md]]). There is no official git repository, so [[third_party/links]] holds the release archive as it was published; the build checks its SHA-256 and unpacks it into the build directory.
+Nothing is changed. The rule in [[libc/Makefile]] uses \texttt{configure} with the compiler wrapper \texttt{musl-cc}. Links has its own library for the terminal, so it does not even need ncurses. It did find a gap in the kernel: Links sends messages to itself through a pipe that is set to \texttt{O\_NONBLOCK}, and Ulix ignored this flag for pipes, so the program slept for ever (chapter~\ref{ch:pipes}). And the end of its helper process that looks up names took the terminal out of raw mode, in the middle of the page (now only the end of the program that made the settings does). \texttt{make LINKS=0} leaves it out.
+
+Links can also show pictures if it gets a graphics system. Ours would be a new driver in its table of drivers, and libraries for PNG and JPEG. That is a possible next step, with one exception to the rule that foreign code stays unchanged.
+
+\section{Certificates}
+
+OpenSSL looks for the certificate authorities in \texttt{/etc/ssl/cert.pem}, a second name of \texttt{cacert.pem}, the list that Python and the film player use. If the certificate of a server cannot be checked, Links asks the person whether to go on. \texttt{links -dump} has nobody to ask, and refuses.
+
+\section{Tests}
+
+[[make links-test]] ([[tools/links_test.py]]) starts a web server on the host and looks at its pages with and without TLS, with a certificate that nobody has signed, compressed, with a redirection, with a table; then it follows a link and fills in a form with the keyboard.
+@

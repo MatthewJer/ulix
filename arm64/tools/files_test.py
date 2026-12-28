@@ -158,7 +158,7 @@ try:
 
     # ---- 1. layout and listing
     wait_flog(r'dir /tmp/ft 5', 'files shows /tmp/ft: 5 entries (folders first)')
-    check('openwith 9 rules' in flog(), 'the program read /etc/openwith.conf (9 rules)')
+    check('openwith 13 rules' in flog(), 'the program read /etc/openwith.conf (13 rules)')
     time.sleep(2)
     d = dump('1-window')
     check(near(at(d, CX + 400, CY + 22), PANEL, 4) and near(at(d, CX + 10, CY + 300), PANEL, 4), 'toolbar and sidebar are dark flat panels')
