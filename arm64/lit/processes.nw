@@ -141,6 +141,7 @@ extern int elf_linux, elf_phnum;                 // set by elf_load (see elf.c)
 extern u64 elf_entry, elf_interp_base;
 extern u64 elf_phdr_va;
 extern void linux_abi_fork (int old_as, int new_as), linux_forked (int parent, int child);
+extern char as_program[][256];                   // linux_abi.c: the file of the program in an address space
 extern unsigned char linux_abi_as[];             // linux_abi.c: 1 = the address space belongs to a program for musl
 extern unsigned minix_lookup (const char *path);
 extern int  minix_is_file (unsigned ino);
@@ -927,7 +928,7 @@ int u_fork (context_t *r) {
   TCB *t_new = &thread_table[new_tid];
   t_new->state = TSTATE_FORK;             // own_files may wait for the disk, and others run meanwhile. The entry must not look like the process that had
   t_new->pid   = new_tid;                 // this number before: the parent of that one would find a child in wait () that is not its own
-  t_new->ppid  = old_tid;
+  t_new->ppid  = thread_table[old_tid].pid;      // (the process is the parent, whichever of its threads calls fork)
   if (!own_files (t_new)) { t_new->used = false;  destroy_address_space (new_as);  return -1; }
   int *files = t_new->files;
   *t_new = *t_old;                        // copy the complete TCB, then fix it up (like the book)
@@ -937,7 +938,7 @@ int u_fork (context_t *r) {
   t_new->tid        = new_tid;
   t_new->addr_space = new_as;
   t_new->pid        = new_tid;
-  t_new->ppid       = old_tid;
+  t_new->ppid       = t_old->pid;
   for (int pfd = 0; pfd < MAX_PFD; pfd++) {
     int gfd = t_old->files[pfd];
     t_new->files[pfd] = (gfd >= 0) ? u_share (gfd) : gfd;       // (shares the position of files, see pipes.c)
@@ -995,10 +996,11 @@ static int u_execv_loading (char *filename, char *const argv[], memaddress *news
     kargv[argc] = kargs + pos;
     pos += len;
   }
+  static char real[256];                                 // the whole name, without symbolic links
+  int known = fs_real_name (filename, real) == 0;
   unsigned ino = minix_lookup (filename);
   if (!ino || !minix_is_file (ino)) {                    // a symbolic link, a link in the name, or a name relative to the working directory
-    static char real[256];
-    if (fs_real_name (filename, real) != 0) return -1;
+    if (!known) return -1;
     ino = minix_lookup (real);
     if (!ino || !minix_is_file (ino)) return -1;
   }
@@ -1013,6 +1015,7 @@ static int u_execv_loading (char *filename, char *const argv[], memaddress *news
   u64 old = as_l0[current_as];                           // from here on there is no way back
   as_l0[current_as] = nl0;
   linux_abi_as[current_as] = elf_linux;                  // the new program may speak the other system call interface
+  strcpy (as_program[current_as], known ? real : "");    // (/proc/self/exe)
   address_spaces[current_as].stacksize = stacksize;      // a new program starts with a small stack
   address_spaces[current_as].memstart = 0x400000;
   address_spaces[current_as].memend   = image_end;      // the program break starts behind the image

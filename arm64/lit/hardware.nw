@@ -617,6 +617,7 @@ extern void book_user_fault (void *frame);
 extern int  book_current_pid (void);
 extern void arch_signal_check (void *frame);
 extern int  arch_fault_signal (struct frame *f, int signo, int code, u64 va);
+extern void linux_fault_trace (u64 pc, u64 frame, u64 lr);        // linux_abi.c
 extern void arch_note_user_state (void *frame, int from_user);   // DBG-HTTP arch_thread.c: remember where the interrupted program was (for [[ps]] of the kernel shell)
 extern void dbg_tick (int from_user, unsigned long elr);          // DBG-HTTP dbg_http.c: the heartbeat on the console
 extern void uart_rx_irq (void);
@@ -785,6 +786,7 @@ static void exc_handler_locked (struct frame *f, int kind) {
   if (from_user && kind == 0) {             // user mistake: kill the process, not the kernel
     printf ("[kernel] process %d killed on CPU %d: EC=0x%x ESR=0x%lx FAR=0x%lx ELR=0x%lx\n",
             book_current_pid (), smp_cpu (), ec, esr, far, f->elr);
+    if (kind == 0) linux_fault_trace (f->elr, f->x[29], f->x[30]);       // where that is, for a program with libraries
     procs_killed++;
     book_user_fault (f);                            // exit(-1) through the book's syscall_exit
   }

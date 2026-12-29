@@ -119,6 +119,18 @@ static int nameless_memory (void) {                      // memory with a descri
   return b[5000] == 7;
 }
 
+static int read_only_view (void) {                       // a second descriptor for the same memory that can only read
+  char name[40];
+  int fd = memfd_create ("test", MFD_CLOEXEC | MFD_ALLOW_SEALING), ro;
+  if (fd < 0 || ftruncate (fd, 8192)) return 0;
+  snprintf (name, sizeof name, "/proc/self/fd/%d", fd);
+  if ((ro = open (name, O_RDONLY | O_CLOEXEC)) < 0) return 0;
+  char *a = mmap (0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), *b = mmap (0, 8192, PROT_READ, MAP_SHARED, ro, 0);
+  if (a == MAP_FAILED || b == MAP_FAILED) return 0;
+  a[5000] = 7;
+  return b[5000] == 7 && mmap (0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) == MAP_FAILED && mprotect (b, 8192, PROT_READ | PROT_WRITE) != 0 && write (ro, "x", 1) < 0;
+}
+
 static int pass_descriptor (void) {                      // one end of a pipe goes through a socket
   int s[2], p[2], got = -1;
   char c = 'x', space[CMSG_SPACE (sizeof (int))] = { 0 };
@@ -174,6 +186,10 @@ static int load_library (void) {                         // a library with a con
   int (*add) (int) = (int (*) (int)) dlsym (l, "needs_add"), *ready = dlsym (l, "needs_ready");
   return add && ready && *ready == 1 && add (40) == 40 && add (2) == 42 && !dlsym (l, "no_such_name");
 }
+static int own_name (void) {                             // Firefox looks for its libraries where the program itself is
+  char b[256] = "";
+  return readlink ("/proc/self/exe", b, sizeof b - 1) > 0 && strcmp (b, "/musl/ffneeds") == 0;
+}
 static int own_maps (void) { char b[64];  int fd = open ("/proc/self/maps", O_RDONLY);  return fd >= 0 && read (fd, b, sizeof b) > 0; }
 static int random_numbers (void) { char b[16];  return getentropy (b, sizeof b) == 0; }
 
@@ -218,6 +234,7 @@ static const struct { const char *what;  int (*check) (void); } needs[] = {
   { "catch an undefined instruction",        stop_with_error },
   { "60 threads at once",                    threads },
   { "shared memory without a name (memfd)",  nameless_memory },
+  { "a view of it that can only read",       read_only_view },
   { "pass a descriptor through a socket",    pass_descriptor },
   { "close-on-exec",                         close_on_exec },
   { "epoll",                                 epoll_works },
@@ -225,6 +242,7 @@ static const struct { const char *what;  int (*check) (void); } needs[] = {
   { "1024 descriptors in a process",         descriptors },
   { "load a shared library (dlopen)",        load_library },
   { "/proc/self/maps",                       own_maps },
+  { "/proc/self/exe",                        own_name },
   { "random numbers",                        random_numbers },
   { "600 arguments and variables",           many_arguments },
 };

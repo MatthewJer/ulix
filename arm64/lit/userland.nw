@@ -2171,7 +2171,7 @@ void resign (void);
 void idle (void);
 word *memsetw (word *dest, word val, size_t count);
 
-// users: the kernel of the book keeps the ids (musl's getuid and friends are fixed at 0); the password file is read by the program
+// users: the kernel of the book keeps the ids (musl's getuid and friends give the same numbers); the password file is read by the program
 #define getuid ulix_getuid
 #define geteuid ulix_geteuid
 #define getgid ulix_getgid

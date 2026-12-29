@@ -6,8 +6,8 @@ usage: ffneeds_test.py ulix-shell.bin disk.img"""
 import os, re, socket, subprocess, sys, time
 
 HAVE = ['reserve 256 MByte of addresses', 'reserve 2 GByte of addresses', 'reserve 8 GByte of addresses', 'give memory back (madvise)', 'both of them together with fork',
-        'machine code made at run time', 'catch and repair a memory fault', 'go on elsewhere after a fault', '60 threads at once', 'shared memory without a name (memfd)', 'pass a descriptor through a socket',
-        'close-on-exec', 'epoll', 'eventfd', '1024 descriptors in a process', 'load a shared library (dlopen)', '/proc/self/maps', 'random numbers', '600 arguments and variables', 'catch an undefined instruction']
+        'machine code made at run time', 'catch and repair a memory fault', 'go on elsewhere after a fault', '60 threads at once', 'shared memory without a name (memfd)', 'a view of it that can only read', 'pass a descriptor through a socket',
+        'close-on-exec', 'epoll', 'eventfd', '1024 descriptors in a process', 'load a shared library (dlopen)', '/proc/self/maps', '/proc/self/exe', 'random numbers', '600 arguments and variables', 'catch an undefined instruction']
 kernel, disk = sys.argv[1:3]
 port = int(os.environ.get('QEMU_PORT', 47980))
 qemu = subprocess.Popen(['qemu-system-aarch64', '-M', 'virt', '-cpu', 'cortex-a72', '-m', '256', '-smp', '2', '-display', 'none', '-monitor', 'none', '-kernel', kernel, '-snapshot',

@@ -127,6 +127,7 @@ change('layout/style/nsMediaFeatures.cpp', '#elif defined(MOZ_WIDGET_GTK)', '#el
 everywhere('netwerk/base/nsNetUtil.cpp', [('#ifndef XP_IOS', '#if !defined(XP_IOS) && !defined(MOZ_WIDGET_ULIX)')])      # no pictures for the types of files
 change('uriloader/exthandler/moz.build', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":\n    UNIFIED_SOURCES += [', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "ulix"):\n    UNIFIED_SOURCES += [')
 change('netwerk/dns/GetAddrInfo.cpp', '#if defined(XP_WIN) || defined(XP_LINUX) || defined(XP_MACOSX)\n  return StaticPrefs', '#if (defined(XP_WIN) || defined(XP_LINUX) || defined(XP_MACOSX)) && !defined(MOZ_WIDGET_ULIX)\n  return StaticPrefs')
+change('toolkit/xre/nsAppRunner.cpp', '#if defined(XP_WIN) || defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX)', '#if defined(XP_WIN) || defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ULIX) || defined(XP_MACOSX)', 2)     # --headless
 # (the version of GCC's C++ library, for statistics. We have LLVM's - and on a Mac <link.h> would find dom/base/Link.h)
 everywhere('xpcom/base/nsSystemInfo.cpp', [('#if defined(XP_LINUX) && !defined(ANDROID)', '#if defined(XP_LINUX) && !defined(ANDROID) && !defined(MOZ_WIDGET_ULIX)')])
 
@@ -136,6 +137,20 @@ change('ipc/glue/GeckoChildProcessHost.cpp', '#  elif defined(MOZ_WIDGET_UIKIT)\
 
 # --- Rust: the types of LLVM's C++ library are too much for bindgen, and Rust needs only their size ---------------------------------------------------------
 change('tools/profiler/rust-api/build.rs', '        .opaque_type("std::vector")', '        .opaque_type("std::vector")\n        .opaque_type("std::.*")')
+
+# --- a crash in Rust code says why (the reason is otherwise only in the crash report, which we do not have) -------------------------------------------------
+f = 'mozglue/static/rust/wrappers.cpp'
+change(f, '#include "js-confdefs.h"\n', '#include "js-confdefs.h"\n#include <stdio.h>\n')
+change(f, '  MOZ_Crash(aFilename, aLine, aReason);', '  fprintf(stderr, "Rust panic: %s (%s:%d)\\n", aReason, aFilename, aLine);\n  MOZ_Crash(aFilename, aLine, aReason);')
+
+# --- without a window nobody sees a message box, and Firefox waits for the answer for ever: say at least what it wants ---------------------------------------
+change('toolkit/components/prompts/src/CommonDialog.sys.mjs', '    commonDialogEl.setAttribute("windowtype", "prompt:" + this.args.promptType);\n',
+       '    commonDialogEl.setAttribute("windowtype", "prompt:" + this.args.promptType);\n    if (Cc["@mozilla.org/gfx/info;1"].getService(Ci.nsIGfxInfo).isHeadless) {\n      console.error("message box:", this.args.title, "-", this.args.text);\n    }\n')
+
+# --- settings ----------------------------------------------------------------------------------------------------------------------------------------------
+# Ulix has no memory that is writable and executable at once. The process of a web page asks for some by default (the main process does not).
+f = 'modules/libpref/init/all.js'
+texts[f] = open(os.path.join(ORIG, f)).read() + '\n#ifdef MOZ_WIDGET_ULIX\npref("javascript.options.content_process_write_protect_code", true);\n#endif\n'
 
 for name, text in texts.items():
     put(name, text)

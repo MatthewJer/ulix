@@ -24332,9 +24332,12 @@ int mx_mkdir (int device, const char *path, int mode) {
 
   splitpath (path, dir, base);                     // split path into dir and base
   dir_inodenr = mx_pathname_to_ino (device, dir);
+  if (dir_inodenr == -1)  return -1;               // error: no directory to put it in
 
   // create new file
-  int fd = mx_open (device, path, O_CREAT | O_WRONLY); mx_close (fd);
+  int fd = mx_open (device, path, O_CREAT | O_WRONLY);
+  if (fd == -1)  return -1;                        // error: cannot create it
+  mx_close (fd);
   new_inodenr = mx_pathname_to_ino (device, path);
 
   // enter "." and ".." inode numbers

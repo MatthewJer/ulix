@@ -2085,7 +2085,7 @@ The goal is the full Firefox, with add-ons and films from YouTube. **It does not
 | the JavaScript engine | **works** as a program of its own (97.8) | done in qemu |
 | musl: upstream supports glibc only; distributions with musl carry patches | missing | medium |
 | a window back end ("widget") for `winsrv`, fonts (fontconfig, FreeType, HarfBuzz), clipboard, input | missing | very large. The other way, GTK with Wayland, needs all of GTK and a compositor |
-| the build itself: Firefox configured for a system it does not know | the JavaScript engine is built (97.8), the browser is not started | very large |
+| the build itself: Firefox configured for a system it does not know | the browser is built and draws a page without a window (97.9) | the window, the network and everything after it |
 | memory: a Pi 4B with less than 4 GByte, several processes | open | the page of YouTube alone may need more than 1 GByte |
 
 Add-ons are JavaScript programs that use the inside of Firefox (WebExtensions). They work in Firefox and nowhere else, so they come at the very end and no smaller browser is a step towards them.
@@ -2190,23 +2190,40 @@ The whole collection has been run once (qemu, 9 machines): 8618 tests, 8319 pass
 - Two tests expect something else than Ulix: `math-fdlibm-sincostan` wants the C library to compute differently from Mozilla's fdlibm (musl is fdlibm), `check-splay` depends on the speed of the machine. Two tests need the time zone of Mozilla's runner (`TZ=PST8PDT`), which `jitrun` now sets. `bug690933` and `bug-1263355-33` are not explained.
 - Several machines reported a processor that waited more than 2 s for the kernel lock. Not explained; the host was heavily loaded.
 
-### 97.9 The browser around the engine (work in progress: Firefox does not run yet)
+### 97.9 The browser around the engine (work in progress: a first page without a window)
 
 Firefox knows GTK as its only window system on Unix, and GTK needs about a dozen libraries and an X or Wayland server. Ulix has a window server of its own, so Firefox gets a window system of its own, `ulix`. The submodule is not touched: `tools/firefox/prepare-source.sh` copies it to `host-tools/firefox-src` (5 GByte) and `patch-source.py` changes the copy. Every change names the text it replaces, so a new version of Firefox stops the script instead of building something half right. Our own files are in `tools/firefox/widget-ulix`: the event loop (a pipe, the socket of the window server and `poll`), the windows, colours and sizes, and the graphics platform (fonts are files in `/usr/share/fonts`, read by Firefox' FreeType as on Android; everything is drawn by the processor). `tools/firefox/configure-browser.sh` configures (default) or builds (`configure-browser.sh build -j4`).
 
 | step | state |
 | --- | --- |
 | `configure` of the whole browser, without GTK | done: 1494 `moz.build` files |
-| compile C++ and Rust | done: the last run showed no error up to the point where it was stopped |
-| link `libxul.so` and the program `firefox` | not finished: the last attempt was stopped while the linker ran |
-| start without a screen (`--headless`) | never tried; `make-disk.py` (a root disk with Firefox) and `start_test.py` (a picture of a page, in qemu) are written, but have never run |
+| compile and link the whole browser | done; the package has 276 MByte |
+| start without a screen (`--headless`) | done in qemu, with 3 GByte: a page from the disk with a script is loaded in a process of its own, drawn, and saved as a picture (`start_test.py`) |
 | windows, menus, keyboard and mouse through `winsrv` | written (`widget-ulix/nsWindow.cpp`), compiled, never run |
 | sound, clipboard of the desktop, file dialogs | not written |
+| pages from the network | not tried: the test machine had no network card; the service that tells Firefox about the network is missing |
+| end of the program | the shell reports `Killed`; not looked into |
 | add-ons, YouTube | need all of the above |
 
 The browser is the second program here with shared libraries: `ulix-clang` links them (`-shared`, or `ULIX_DYNAMIC=1` for a program), against musl's `libc.so`; each library contains the C++ library.
 
 New in the window server for this: a client learns where its window is (`x`, `y` in `wp_configure`, and the event `WP_E_MOVED` after the user has moved it), because Firefox places its menus itself. \
-The sources are changed; no disk image has been built and no test run with it yet.
+The desktop test passes with the changed server; the event itself has no test yet.
+
+What the start needed, found one after the other; each of these was wrong or missing in Ulix, not in Firefox:
+
+| Firefox did | Ulix |
+| --- | --- |
+| read the link `/proc/self/exe` to find its directory | the kernel remembers the file of each program |
+| `getsockopt (SO_SNDBUF)` | said 0; says 4096 now |
+| `mkdir` of `a/b/c` without `a/b` | the book's `mx_mkdir` went on with inode -1 and reported success; now `ENOENT` |
+| `getuid` | was 0 for every program with musl; now the user's number |
+| open `/proc/self/fd/N` for reading, to get a view of shared memory that cannot write | missing, so Firefox took files in `/dev/shm`, which are not shared here: every font name arrived as zeros. Now a second kind of descriptor (`FS_SHM_RO`) |
+| `waitid` | missing |
+| `fork` in a thread, wait in another | the thread was the parent, not the process |
+| ask for memory that is writable and executable (the process of a page) | refused, and stays refused: the setting `javascript.options.content_process_write_protect_code` makes Firefox switch between the two |
+
+`/musl/firefox` (`launch.c`) sets `HOME` from `/etc/passwd` and starts the browser. When a program with libraries dies, the kernel prints where the code of the library begins and the chain of callers, which `addr2line` or `nm` turn into names. \
+Without a window nobody sees a message box; its text goes to the console.
 
 Left out on purpose: WebRTC, crash reporter, sandbox, updater, accessibility, joysticks (`udev`), netlink, DMA buffers.

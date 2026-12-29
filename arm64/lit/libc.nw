@@ -177,6 +177,7 @@ typedef unsigned long u64;
 typedef unsigned char u8;
 
 unsigned char linux_abi_as[MAX_ADDR_SPACES];           // 1: the program of this address space uses the Linux system call interface
+char as_program[MAX_ADDR_SPACES][256];                 // the file it was loaded from (empty: unknown), for a program that reads the link /proc/self/exe
 u64 linux_sig_restorer[MAX_ADDR_SPACES];               // the function musl gave to sigaction: a handler returns to it
 static unsigned sa_onstack[MAX_ADDR_SPACES];           // bit n: the handler of signal n (book's number) runs on the alternate stack
 static unsigned sa_restart[MAX_ADDR_SPACES];           // bit n: SA_RESTART for the handler of signal n (a call that a signal interrupts starts again)
@@ -187,6 +188,7 @@ static unsigned sa_mask[MAX_ADDR_SPACES][32];          // the signals (book's ma
 // fork: the child speaks the same interface and has the same signal restorer
 void linux_abi_fork (int old_as, int new_as) {
   linux_abi_as[new_as] = linux_abi_as[old_as];
+  strcpy (as_program[new_as], as_program[old_as]);
   linux_sig_restorer[new_as] = linux_sig_restorer[old_as];
   sa_onstack[new_as] = sa_onstack[old_as];
   sa_restart[new_as] = sa_restart[old_as];  sa_nodefer[new_as] = sa_nodefer[old_as];  sa_nocldwait[new_as] = sa_nocldwait[old_as];
@@ -285,6 +287,11 @@ void linux_abi_fork (int old_as, int new_as) {
 #define L_mmap          222
 #define L_mprotect      226
 #define L_madvise       233
+#define L_setpriority   140
+#define L_getpriority   141
+#define L_readahead     213
+#define L_fadvise64     223
+#define L_waitid         95
 #define L_wait4         260
 #define L_renameat2     276
 #define L_statfs        43
@@ -621,6 +628,7 @@ extern long ushm_open (const char *name, long size, int flags), ushm_unlink (con
 extern int  is_v3d (int gfd), v3d_ioctl_size (int nr);                       // v3d.c: the GPU
 extern long v3d_ioctl (int gfd, int nr, void *args);
 extern u64  v3d_frame (int gfd, u64 off);
+extern int  ushm_readonly (int gfd), ushm_reopen_readonly (int gfd);
 extern int  is_ushm (int gfd), ushm_seals (int gfd), ushm_seal (int gfd, int seals);
 extern long memfd_new (int sealing), ushm_io (int gfd, void *buf, u64 n, u64 pos, int write), ushm_lseek (int gfd, long off, int whence);
 extern unsigned ushm_pages (int gfd);
@@ -669,8 +677,8 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
   }
   if (gfd >= 0 && is_ushm (gfd)) {                                // named shared memory: the frames of the region (chapter "Kernel Support for a Window Server")
     if ((off >> 12) + (len >> 12) > ushm_pages (gfd)) return -LE_EINVAL;
-    if ((flags & MAP_SHARED_) && (ushm_seals (gfd) & (8 | 16))) {  // sealed against writing: now, and with mprotect later
-      if (prot & PROT_WRITE) return -LE_EPERM;
+    if ((flags & MAP_SHARED_) && (ushm_readonly (gfd) || (ushm_seals (gfd) & (8 | 16)))) {  // nobody may write through this mapping: now, and with mprotect later
+      if (prot & PROT_WRITE) return ushm_readonly (gfd) ? -LE_EACCES : -LE_EPERM;
       flagbits |= PTE_SEALED;
     }
     if (!(flags & MAP_SHARED_) && (prot & PROT_WRITE)) flagbits |= PTE_COW | PTE_RO;       // a private mapping: the first write makes a copy of the page
@@ -1563,6 +1571,21 @@ open file that did not come through \texttt{linux\_openat} has an empty name and
 
 <<linux_abi.c: file status, directories and descriptors>>=
 #define FD_PATH 256
+
+// Is there a directory in which name (a new file or directory) could be made?
+static int parent_exists (const char *name) {
+  char up[FD_PATH];
+  struct stat st;
+  int n = strlen (name);
+  while (n > 0 && name[n-1] == '/') n--;                          // "a/b/" is "a/b"
+  while (n > 0 && name[n-1] != '/') n--;                          // without the last part
+  while (n > 1 && name[n-1] == '/') n--;
+  if (n == 0) return 1;                                           // only a name: the current directory
+  if (n >= FD_PATH) return 0;
+  memcpy (up, name, n);  up[n] = 0;
+  return u_stat_follow (up, &st) == 0;
+}
+
 static char fd_path[256 + 16][FD_PATH];                      // (the book's table of open files has MX_MAX_FILES = 256 entries; behind them the 16 files of a FAT stick)
 extern int fatfs_readdir (int fd, int index, char *name, int size, unsigned *ino, int *is_dir), fatfs_fstat (int fd, struct stat *st), fatfs_ftruncate (int fd, int length), fatfs_rename (const char *from, const char *to);
 extern int fatfs_space (const char *path, unsigned long *bsize, unsigned long *blocks, unsigned long *bfree);
@@ -1628,9 +1651,25 @@ static long linux_statfs (const char *path, int fd, void *buf) {      // path is
 
 static long open_maps (int flags);                            // (the section on /proc/self/maps)
 
+// /proc/self/fd/N: a descriptor of the program itself, opened again. Only for shared memory, where it makes a descriptor for reading (see ushm.c)
+static long open_own_fd (const char *number, int flags) {
+  int fd = 0;
+  if (!*number) return -LE_ENOENT;
+  for (; *number; number++) {
+    if (*number < '0' || *number > '9' || fd >= MAX_PFD) return -LE_ENOENT;
+    fd = 10 * fd + *number - '0';
+  }
+  int gfd = fd < MAX_PFD ? pfd2gfd (fd) : -1;
+  if (!is_ushm (gfd)) return -LE_ENOENT;
+  if ((flags & 3) != 0 && ushm_readonly (gfd)) return -LE_EACCES;
+  int again = (flags & 3) == 0 ? ushm_reopen_readonly (gfd) : u_share (gfd);
+  return new_pfd (again, flags & LO_CLOEXEC);
+}
+
 static long linux_openat (int dirfd, const char *path, int flags) {
   if (!user_string_ok ((u64) path)) return -LE_EFAULT;
   if (strcmp (path, "/proc/self/maps") == 0) return open_maps (flags);
+  if (strncmp (path, "/proc/self/fd/", 14) == 0) return open_own_fd (path + 14, flags);
   char nbuf[FD_PATH];  long err = 0;
   const char *name = at_name (dirfd, path, nbuf, &err);
   if (!name) return err;
@@ -1914,7 +1953,14 @@ static void exec_reset_signals (void) {
   altstack[current_task].size = 0;
 }
 
-static long linux_wait4 (context_t *r, int pid, int *status, int options) {
+// The entry of a child that has ended becomes free, as the scheduler does it for the book's waitpid. (That one lets only the thread wait that is the
+// parent; here every thread of the parent may ask.)
+static void collect_child (int t) {
+  thread_table[t].state = TSTATE_EXIT;
+  thread_table[t].used = false;
+}
+
+static long linux_wait4 (int pid, int *status, int options) {
   if (status && !user_ok ((u64) status, 4, 1)) return -LE_EFAULT;
   int me = thread_table[current_task].pid;
   int named_seen = 0;                                        // a named child was there and running before
@@ -1924,7 +1970,7 @@ static long linux_wait4 (context_t *r, int pid, int *status, int options) {
     for (int t = 2; t < MAX_THREADS; t++) {                  // (the children of this process: the main threads whose parent we are)
       if (!thread_table[t].used || thread_table[t].ppid != me || thread_table[t].pid != t) continue;
       if (pid > 0 && t != pid) continue;
-      if (thread_table[t].state == TSTATE_ZOMBIE && ignoring) { ulix_call (r, syscall_waitpid, t, 0, 0, 0, 0);  continue; }
+      if (thread_table[t].state == TSTATE_ZOMBIE && ignoring) { collect_child (t);  continue; }
       children++;
       if (thread_table[t].state == TSTATE_ZOMBIE && !zombie) zombie = t;
     }
@@ -1934,15 +1980,45 @@ static long linux_wait4 (context_t *r, int pid, int *status, int options) {
       return pid;
     }
     if (zombie) {
-      long k = ulix_call (r, syscall_waitpid, zombie, 0, options & ~LW_NOHANG, 0, 0);
-      if (k < 0) return -LE_ECHILD;
-      if (status) *status = wait_status (thread_table[zombie].exitcode);   // (the table entry is free but still holds the value)
-      return k;
+      int code = thread_table[zombie].exitcode;
+      collect_child (zombie);
+      if (status) *status = wait_status (code);
+      return zombie;
     }
     if (options & LW_NOHANG) return 0;                       // nobody has ended yet
     if (pid > 0) named_seen = 1;
     if (futex_nap () == -LE_EINTR) return -LE_EINTR;         // look again after a tick of sleep (a signal ends the sleep)
   }
+}
+
+// waitid: as wait4, but it tells the news in a siginfo, and with WNOWAIT it only looks: the zombie stays for the next call (Firefox watches its processes so)
+#define LW_NOWAIT 0x01000000
+static long linux_waitid (int which, int pid, int *info, int options) {       // which: 0 any child, 1 the child pid
+  if (which != 0 && which != 1) return -LE_EINVAL;
+  if (info && !user_ok ((u64) info, 128, 1)) return -LE_EFAULT;
+  int me = thread_table[current_task].pid, zombie = 0, children = 0;
+  for (;;) {
+    zombie = children = 0;
+    for (int t = 2; t < MAX_THREADS; t++) {
+      if (!thread_table[t].used || thread_table[t].ppid != me || thread_table[t].pid != t || (which == 1 && t != pid)) continue;
+      children++;
+      if (thread_table[t].state == TSTATE_ZOMBIE && !zombie) zombie = t;
+    }
+    if (!children) return -LE_ECHILD;
+    if (zombie || (options & LW_NOHANG)) break;
+    if (futex_nap () == -LE_EINTR) return -LE_EINTR;
+  }
+  if (info) memset (info, 0, 128);                                  // (si_pid 0: no news)
+  if (!zombie) return 0;
+  int status = wait_status (thread_table[zombie].exitcode);
+  if (info) {
+    info[0] = 17;                                                   // si_signo: SIGCHLD
+    info[2] = (status & 0x7f) ? 2 : 1;                              // si_code: CLD_KILLED or CLD_EXITED
+    info[4] = zombie;  info[5] = thread_table[zombie].uid;          // si_pid, si_uid
+    info[6] = (status & 0x7f) ? status & 0x7f : status >> 8;        // si_status: the signal or the exit code
+  }
+  if (!(options & LW_NOWAIT)) collect_child (zombie);
+  return 0;
 }
 
 @
@@ -2154,6 +2230,7 @@ static long linux_fcntl (int fd, int cmd, long arg) {
                   if (is_eventfd (gfd)) eventfd_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);
                   return 0;                                      // (files and terminals: accepted, but they are never non-blocking)
     case F_GETFL: {                                              // the access mode (and append) that the file was opened with
+      if (ushm_readonly (gfd)) return 0;
       if (is_sock (gfd)) return 2 | (sock_is_nonblock (gfd) ? LO_NONBLOCK : 0);
       if (is_eventfd (gfd)) return 2 | (eventfd_is_nonblock (gfd) ? LO_NONBLOCK : 0);
       if (is_input (gfd)) return (gfd & 0x80) ? LO_NONBLOCK : 0;
@@ -2255,6 +2332,14 @@ static long linux_fallocate (int fd, int mode, long off, long len) {
 
 static long linux_readlinkat (int dirfd, const char *path, char *buf, u64 size) {
   if (!user_string_ok ((u64) path) || !user_ok ((u64) buf, size, 1)) return -LE_EFAULT;
+  if (strcmp (path, "/proc/self/exe") == 0) {                  // programs find their other files next to themselves this way (there is no /proc, see below)
+    const char *name = as_program[current_as];
+    if (!name[0]) return -LE_ENOENT;
+    u64 len = strlen (name);
+    if (len > size) len = size;
+    memcpy (buf, name, len);
+    return len;
+  }
   char nbuf[FD_PATH];  long err = 0;
   if (!(path = at_name (dirfd, path, nbuf, &err))) return err;
   struct stat st = { 0 };
@@ -2290,6 +2375,22 @@ their own stack or the start of a library. There is no \texttt{/proc} here; [[li
 name (chapter~\ref{ch:guikernel}), which can be read like a file. The kernel does not know which file a page came from, so only the heap and the stack have names.
 
 <<linux_abi.c: file status, directories and descriptors>>=
+// A program has died at pc: from which address on there is code around it (an address of a library minus that is a place in the library's code), and who called
+// whom. Compilers keep a chain of frames in x29: each is the address of the next one and a return address.
+void linux_fault_trace (u64 pc, u64 frame, u64 lr) {
+  if (!linux_abi_as[current_as] || pc >= USER_END) return;
+  u64 l0 = arch_as_l0 (current_as), size, start = pc & ~4095UL, e;
+  while (start >= 4096 && (e = *entry_of (l0, start - 4096, &size)) && size == 4096 && !(e & PTE_UXN)) start -= 4096;
+  printf ("[kernel]   code from 0x%lx on; called from 0x%lx", start, lr);
+  for (int i = 0; i < 24 && frame && !(frame & 7) && user_ok (frame, 16, 0); i++) {
+    u64 *f = (u64 *) frame;
+    printf (" 0x%lx", f[1]);
+    if (f[0] <= frame) break;
+    frame = f[0];
+  }
+  printf ("\n");
+}
+
 static long open_maps (int flags) {
   long gfd = memfd_new (0), err = 0;
   if (gfd < 0) return gfd;
@@ -2554,6 +2655,8 @@ static long linux_getname (int fd, void *addr, unsigned *alen, int peer) {
 #define SOL_SOCKET  1
 #define SO_TYPE     3
 #define SO_ERROR    4
+#define SO_SNDBUF   7
+#define SO_RCVBUF   8
 #define SO_SNDTIMEO 21
 #define SO_PEERCRED 17                 // AF_UNIX: who is at the other end (struct ucred: pid, uid, gid)
 #define SO_RCVTIMEO 20                 // (the one with a 64-bit struct timeval, which is what musl uses on AArch64)
@@ -2584,6 +2687,7 @@ static long linux_getsockopt (int fd, int level, int opt, void *val, unsigned *l
   int v = 0;
   if (level == SOL_SOCKET && opt == SO_TYPE) v = sock_type (gfd);
   if (level == SOL_SOCKET && opt == SO_ERROR) v = sock_error (gfd);
+  if (level == SOL_SOCKET && (opt == SO_SNDBUF || opt == SO_RCVBUF)) v = 4096;     // (LBUF of sockets.c; Firefox stops if there is no buffer at all)
   memcpy (val, &v, 4);  *len = 4;
   return 0;
 }
@@ -3241,6 +3345,7 @@ static void linux_syscall_inner (context_t *r) {
       if (!name) { ret = err; break; }
       struct stat have;
       if (nr == L_mkdirat && u_stat (name, &have) == 0) ret = -LE_EEXIST;
+      else if (nr == L_mkdirat && !parent_exists (name)) ret = -LE_ENOENT;       // (Firefox then makes the directory above first)
       else if (nr == L_mkdirat) ret = ulix_call (r, syscall_mkdir, (long) name, a2, 0, 0, 0) < 0 ? linux_error (LE_EACCES) : 0;
       else if (nr == L_unlinkat && u_stat (name, &have) != 0) ret = -LE_ENOENT;
       else if (nr == L_unlinkat) ret = ulix_call (r, (a2 & 0x200) ? syscall_rmdir : syscall_unlink, (long) name, 0, 0, 0, 0) < 0 ? linux_error (LE_ENOENT) : 0;
@@ -3264,6 +3369,9 @@ static void linux_syscall_inner (context_t *r) {
       ret = a0 < USER_END && *entry_of (arch_as_l0 (current_as), a0, &size) ? -LE_ENOMEM : -LE_EFAULT;
       break;
     }
+    case L_getpriority: ret = 20;  break;                                      // (the kernel answers 20 - nice) every program has the same priority here
+    case L_setpriority: ret = 0;  break;
+    case L_readahead: case L_fadvise64: ret = 0; break;                       // only advice, too: what will be read soon
     case L_madvise:  ret = a2 == 4 ? linux_dontneed (a0, a1) : 0; break;      // MADV_DONTNEED; the others are only advice
 
     // time
@@ -3299,9 +3407,13 @@ static void linux_syscall_inner (context_t *r) {
     case L_set_robust_list: ret = linux_set_robust_list (a0, a1); break;    // robust mutexes: see the futex section
     case L_futex:   ret = linux_futex ((int *) a0, a1, a2, (struct ts *) a3, (int *) a4, a5); break;
     case L_getppid: ret = thread_table[current_task].ppid; break;
-    case L_getuid: case L_geteuid: case L_getgid: case L_getegid: ret = 0; break;
+    case L_getuid:  ret = thread_table[current_task].uid;  break;             // (Firefox refuses to run for root in the home directory of somebody else)
+    case L_geteuid: ret = thread_table[current_task].euid; break;
+    case L_getgid:  ret = thread_table[current_task].gid;  break;
+    case L_getegid: ret = thread_table[current_task].egid; break;
     case L_clone: ret = linux_clone (r, a0, a1, (int *) a2, a3, (int *) a4); break;
-    case L_wait4: ret = linux_wait4 (r, a0, (int *) a1, a2); break;
+    case L_waitid: ret = linux_waitid (a0, a1, (int *) a2, a3); break;
+    case L_wait4: ret = linux_wait4 (a0, (int *) a1, a2); break;
     case L_uname: ret = linux_uname ((char *) a0); break;
     case L_sysinfo: ret = linux_sysinfo ((struct linux_sysinfo *) a0); break;
 

@@ -9,6 +9,8 @@ disk, package, result = sys.argv[1:4]
 
 def tool(name, *args): subprocess.run([sys.executable, os.path.join(TOOLS, name), *args], check=True, stdout=subprocess.DEVNULL)
 
+programs = [os.path.join(package, n) for n in ('firefox', 'firefox-bin', 'pingsender')]                    # they speak the system calls of Linux
+subprocess.run([sys.executable, os.path.join(TOOLS, 'mark_musl.py'), *programs], check=True)
 dirs, files = ['/firefox'], []
 for top, subs, names in os.walk(package, followlinks=True):
     there = '/firefox' + top[len(package.rstrip('/')):]
@@ -16,6 +18,13 @@ for top, subs, names in os.walk(package, followlinks=True):
     files += [(there + '/' + n, os.path.join(top, n)) for n in sorted(names)]
 dirs += ['/usr/share/fonts']
 files += [('/usr/share/fonts/' + n, os.path.join(FONTS, n)) for n in ('OpenSans-Regular.ttf', 'OpenSans-Bold.ttf')]
+paths = result + '.path'                                     # where musl's dynamic linker looks for libraries: Firefox loads its own by their names
+open(paths, 'w').write('/lib\n/firefox\n')
+starter = result + '.starter'                                # /musl/firefox
+subprocess.run([os.path.join(ARM64, 'libc/musl-cc'), '-O1', '-o', starter, os.path.join(HERE, 'launch.c')], check=True,
+               env=dict(os.environ, MUSL_LDSCRIPT=os.path.join(ARM64, 'libc/musl.ld')))
+subprocess.run([sys.executable, os.path.join(TOOLS, 'mark_musl.py'), starter], check=True)
+files += [('/etc/ld-musl-aarch64.path', paths), ('/musl/firefox', starter)]
 files += [tuple(a.split('=', 1)) for a in sys.argv[4:]]
 size = sum(os.path.getsize(f) for _, f in files)
 zones = (os.path.getsize(disk) + size * 101 // 100) // 1024 + 200 * 1024          # and 200 MByte for the profile and the cache
@@ -23,4 +32,6 @@ tool('minix_mkfs.py', result, str(zones), '--inodes=%d' % (8000 + len(files)))
 tool('minix_copy.py', disk, result)
 tool('minix_add.py', result, *['--mkdir=' + d for d in dirs], *['%s=%s' % f for f in files],
      *['--chmod=%s:755' % name for name, host in files if open(host, 'rb').read(4) == b'\x7fELF'])
+os.remove(paths)
+os.remove(starter)
 print('%s: %d MByte, %d files of Firefox with %d MByte' % (result, zones // 1024, len(files), size >> 20))

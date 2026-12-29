@@ -39,7 +39,9 @@ protection (the window server makes the names of its buffers, the clients get th
 The code of the table is in [[ushm.c]], the glue to the system calls in [[linux_abi.c]] (a chunk below). The descriptor is of file system number 7, like a socket is number 6;
 \paragraph{Memory without a name: \texttt{memfd\_create}.} Linux programs share memory differently: they make a region that never had a name and pass its \emph{descriptor} to the other process, through a socket
 (chapter~\ref{ch:sockets}). Here that is a region that lost its name at birth. The owner can \emph{seal} it (\texttt{fcntl} with \texttt{F\_ADD\_SEALS}): from then on nobody can write to it, or change its size, and the
-receiver can trust that. Seals cannot be taken off.
+receiver can trust that. Seals cannot be taken off. The other way is a second descriptor that can only read: a program gets it when it opens \texttt{/proc/self/fd/N} for reading, where \texttt{N} is its
+own descriptor. The owner can go on writing, and whoever receives the second one sees the changes but cannot make any. Firefox looks for this first; without it, it does not use \texttt{memfd\_create} at all.
+Here such a descriptor has the same number of the region but another file system number ([[FS_SHM_RO]]).
 
 [[u_close]], [[u_reopen]] (\texttt{dup}, \texttt{fork}) and the code for a killed process of chapter \ref{ch:pipes} call [[ushm_close]] and [[ushm_reopen]].
 
@@ -47,6 +49,7 @@ receiver can trust that. Seals cannot be taken off.
 #include "ulix.h"
 
 #define FS_SHM      7                              // the file system number of a shared region (Minix 1, devices 3, pipes 4, made-up files 5, sockets 6)
+#define FS_SHM_RO  11                              // the same regions, through a descriptor that can only read
 #define MAX_USHM    256
 #define PER_FRAME   512                            // physical addresses in one frame
 #define USHM_PAGES  (PER_FRAME * PER_FRAME)        // at most 1 GByte in a region
@@ -80,7 +83,8 @@ struct ushm {
 };
 static struct ushm regions[MAX_USHM];
 
-int is_ushm (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_SHM; }
+int ushm_readonly (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_SHM_RO; }
+int is_ushm (int gfd) { return (gfd >= 0 && (gfd >> 8) == FS_SHM) || ushm_readonly (gfd); }
 static struct ushm *region_of (int gfd) { return (is_ushm (gfd) && (gfd & 0xff) < MAX_USHM && regions[gfd & 0xff].used) ? &regions[gfd & 0xff] : 0; }
 
 static int same_name (const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
@@ -164,7 +168,7 @@ long ushm_open (const char *name, long size, int flags) {
 // ftruncate: a bigger region, never a smaller one
 long ushm_resize (int gfd, long size) {
   struct ushm *g = region_of (gfd);
-  if (!g || size < 0) return -E_INVAL;
+  if (!g || size < 0 || ushm_readonly (gfd)) return -E_INVAL;
   if ((unsigned long) size == g->size) return 0;
   if ((unsigned long) size < g->size) return -E_INVAL;
   return (g->seals & 4) ? -E_PERM : region_grow (g, size);
@@ -174,7 +178,7 @@ long ushm_resize (int gfd, long size) {
 long ushm_io (int gfd, void *buf, u64 n, u64 pos, int write) {
   struct ushm *g = region_of (gfd);
   if (!g) return -E_INVAL;
-  if (write && (g->seals & (8 | 16))) return -E_PERM;
+  if (write && (ushm_readonly (gfd) || (g->seals & (8 | 16)))) return -E_PERM;
   if (write && n && pos + n > g->size) { long r = ushm_resize (gfd, pos + n);  if (r < 0) return r; }
   if (pos >= g->size) return 0;
   if (n > g->size - pos) n = g->size - pos;
@@ -208,7 +212,7 @@ long ushm_lseek (int gfd, long off, int whence) {
 int ushm_seals (int gfd) { return region_of (gfd)->seals; }
 int ushm_seal (int gfd, int seals) {
   struct ushm *g = region_of (gfd);
-  if (g->seals & 1) return -E_PERM;
+  if (ushm_readonly (gfd) || (g->seals & 1)) return -E_PERM;
   if (seals & 8)                                    // F_SEAL_WRITE promises that nobody can write any more: not while a program has the region in its memory
     for (unsigned i = 0; i < g->pages; i++) if (frame_refcount (*region_slot (g, i, 0)) > 1) return -E_BUSY;
   g->seals |= seals & 31;
@@ -227,6 +231,10 @@ int ushm_reopen (int gfd) {                         // dup and fork: one more de
   struct ushm *g = region_of (gfd);
   if (g) g->refs++;
   return gfd;
+}
+
+int ushm_reopen_readonly (int gfd) {                // one more descriptor, for reading only
+  return (FS_SHM_RO << 8) | (ushm_reopen (gfd) & 0xff);
 }
 
 long ushm_unlink (const char *name) {
