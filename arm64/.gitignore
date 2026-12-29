@@ -118,6 +118,8 @@ lit/noweb.sty
 dns.c
 userland/host.c
 linux_abi.c
+events.h
+events.c
 tools/mark_musl.py
 libc/hello.c
 libc/build/
@@ -275,3 +277,8 @@ etc/rc.d/btd
 firmware-bt/
 libc/video.c
 libc/ffneeds.c
+libc/libneeds.c
+libc/ipctest.c
+libc/bigtest.c
+libc/sharetest.c
+libc/jstest.js

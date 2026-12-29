@@ -98,6 +98,8 @@ userland/tls/libc.c
 userland/tls/tlsglue.c
 userland/readelf64.c
 linux_abi.c
+events.h
+events.c
 tools/mark_musl.py
 libc/hello.c
 pipes.c
@@ -234,3 +236,8 @@ libc/btsetup.c
 etc/rc.d/btd
 libc/video.c
 libc/ffneeds.c
+libc/libneeds.c
+libc/ipctest.c
+libc/bigtest.c
+libc/sharetest.c
+libc/jstest.js

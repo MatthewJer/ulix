@@ -13,7 +13,7 @@ every program. Each one is small; this chapter has them in the order of the issu
 clients are not related that way: the clients are started by somebody else, and they find the server by a \emph{name}. The message channels of
 section~\ref{sec:libc:uchan} have a name; here is the same idea for memory.
 
-The kernel keeps a table of 32 \emph{regions}. A region has a name (up to 31 characters, by convention like \texttt{/winsrv/12.1}), a size and the list of its
+The kernel keeps a table of 256 \emph{regions}. A region has a name (up to 31 characters, by convention like \texttt{/winsrv/12.1}), a size and the list of its
 frames. A frame is the unit that the frame allocator hands out (4 KByte); the allocator counts how many page table entries use a frame (\texttt{frame\_refs}, chapter
 \ref{ch:memory}), and that count is all we need:
 
@@ -31,24 +31,31 @@ frames. A frame is the unit that the frame allocator hands out (4 KByte); the al
 \paragraph{The calls.} They are Ulix's own, like the semaphores and channels (651 and 652 outside the numbers of Linux).
 \texttt{ushm\_open (name, size, flags)} opens the region of that name; with \texttt{O\_CREAT} it makes it if it is not there (\texttt{O\_EXCL}: it must not be there).
 It returns a file descriptor; \texttt{size} is the size of a new region in bytes (0: make it later with \texttt{ftruncate}; a region that exists keeps its size). The
-size is rounded up to whole pages, at most 16 MByte, and not more than half of the free frames (a program cannot take all the RAM, the budget check). The frames are
+size is rounded up to whole pages, at most 1~GByte, and not more than half of the free frames (a program cannot take all the RAM, the budget check). The frames are
 zeroed. \texttt{ftruncate (fd, n)} makes an empty region \emph{bigger} (it cannot be made smaller: a mapped frame would disappear under a program). \texttt{ushm\_unlink (name)} removes the
-name. \texttt{fstat} shows the size. \texttt{mmap (0, n, prot, MAP\_SHARED, fd, 0)} maps it; \texttt{MAP\_PRIVATE} is refused. Access control: there is none; the name is the
+name. \texttt{fstat} shows the size. \texttt{mmap (0, n, prot, MAP\_SHARED, fd, 0)} maps it; \texttt{MAP\_PRIVATE} gives a copy of its own to a program that writes (copy-on-write, as after \texttt{fork}). \texttt{read}, \texttt{write} and \texttt{lseek} work as on a file. Access control: there is none; the name is the
 protection (the window server makes the names of its buffers, the clients get them in the protocol).
 
 The code of the table is in [[ushm.c]], the glue to the system calls in [[linux_abi.c]] (a chunk below). The descriptor is of file system number 7, like a socket is number 6;
+\paragraph{Memory without a name: \texttt{memfd\_create}.} Linux programs share memory differently: they make a region that never had a name and pass its \emph{descriptor} to the other process, through a socket
+(chapter~\ref{ch:sockets}). Here that is a region that lost its name at birth. The owner can \emph{seal} it (\texttt{fcntl} with \texttt{F\_ADD\_SEALS}): from then on nobody can write to it, or change its size, and the
+receiver can trust that. Seals cannot be taken off.
+
 [[u_close]], [[u_reopen]] (\texttt{dup}, \texttt{fork}) and the code for a killed process of chapter \ref{ch:pipes} call [[ushm_close]] and [[ushm_reopen]].
 
 <<ushm.c>>=
 #include "ulix.h"
 
 #define FS_SHM      7                              // the file system number of a shared region (Minix 1, devices 3, pipes 4, made-up files 5, sockets 6)
-#define MAX_USHM    32
-#define USHM_PAGES  4096                           // at most 16 MByte in a region
+#define MAX_USHM    256
+#define PER_FRAME   512                            // physical addresses in one frame
+#define USHM_PAGES  (PER_FRAME * PER_FRAME)        // at most 1 GByte in a region
 #define USHM_NAME   32
 
+#define E_PERM  1
 #define E_NOENT 2
 #define E_NOMEM 12
+#define E_BUSY  16
 #define E_EXIST 17
 #define E_INVAL 22
 #define E_NAMETOOLONG 36
@@ -57,15 +64,19 @@ The code of the table is in [[ushm.c]], the glue to the system calls in [[linux_
 
 extern u64  alloc_frame_try (void);                // zeroed, with one reference; swaps a page out if the RAM is full
 extern void free_frame (u64 pa), get_frame (u64 pa);
+extern int  frame_refcount (u64 pa);
 extern long frames_in_use;
 extern u64  arch_ram_frames (void);
+int ushm_close (int gfd);
 
 struct ushm {
   char name[USHM_NAME];
   int used, unlinked, refs;                        // refs: the descriptors that refer to the region (in all processes)
   unsigned pages;                                  // the size in pages (the region is as big as that, even if the program asked for 5000 bytes)
   unsigned long size;                              // the size that the program asked for (fstat tells it)
-  u32 pfn[USHM_PAGES];                             // the frames, as page numbers of the physical address (a pointer would need twice the room)
+  unsigned long pos;                               // where read and write go on
+  int seals;                                       // F_SEAL_SEAL 1, SHRINK 2, GROW 4, WRITE 8, FUTURE_WRITE 16
+  u64 **list;                                      // the frames of the region: a frame with pointers to frames with 512 physical addresses each
 };
 static struct ushm regions[MAX_USHM];
 
@@ -74,10 +85,29 @@ static struct ushm *region_of (int gfd) { return (is_ushm (gfd) && (gfd & 0xff) 
 
 static int same_name (const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
 
-// the frames of the region are given back (the mappings that exist keep theirs: they hold their own reference)
+// the place where the address of a page of the region is written down. make: with the frames of the list that are missing (0: no memory)
+static u64 *region_slot (struct ushm *g, unsigned page, int make) {
+  u64 pa;
+  if (!g->list) { if (!make || !(pa = alloc_frame_try ())) return 0;  g->list = KVA (pa); }
+  u64 **part = &g->list[page / PER_FRAME];
+  if (!*part) { if (!make || !(pa = alloc_frame_try ())) return 0;  *part = KVA (pa); }
+  return &(*part)[page % PER_FRAME];
+}
+
+// the pages from the number pages on are given back (the mappings that exist keep theirs: they hold their own reference)
+static void region_cut (struct ushm *g, unsigned pages) {
+  for (unsigned i = pages; i < USHM_PAGES; i++) {
+    u64 *p = region_slot (g, i, 0);
+    if (!p || !*p) break;                          // (the list has no holes)
+    free_frame (*p);  *p = 0;
+  }
+}
+
 static void region_free (struct ushm *g) {
-  for (unsigned i = 0; i < g->pages; i++) free_frame ((u64) g->pfn[i] << 12);
-  g->pages = 0;  g->used = 0;
+  region_cut (g, 0);
+  for (int i = 0; g->list && i < PER_FRAME; i++) if (g->list[i]) free_frame (PA (g->list[i]));
+  if (g->list) free_frame (PA (g->list));
+  g->list = 0;  g->pages = 0;  g->used = 0;
 }
 
 static void region_check (struct ushm *g) { if (g->unlinked && g->refs <= 0) region_free (g); }
@@ -87,14 +117,25 @@ static long region_grow (struct ushm *g, unsigned long size) {
   unsigned pages = (size + 4095) >> 12;
   if (size > (unsigned long) USHM_PAGES * 4096) return -E_INVAL;
   if (pages > g->pages && (long) (pages - g->pages) > ((long) arch_ram_frames () - frames_in_use) / 2) return -E_NOMEM;     // the budget: never more than half of what is free
-  unsigned done = g->pages;
-  for (; done < pages; done++) {
-    u64 pa = alloc_frame_try ();
-    if (!pa) { while (done > g->pages) free_frame ((u64) g->pfn[--done] << 12);  return -E_NOMEM; }
-    g->pfn[done] = pa >> 12;
+  for (unsigned i = g->pages; i < pages; i++) {
+    u64 *p = region_slot (g, i, 1);
+    if (!p || !(*p = alloc_frame_try ())) { region_cut (g, g->pages);  return -E_NOMEM; }
   }
   g->pages = pages;  g->size = size;
   return 0;
+}
+
+static struct ushm *region_new (void) {             // an empty region without a name (used is 1), 0: the table is full
+  for (int i = 0; i < MAX_USHM; i++)
+    if (!regions[i].used) { regions[i] = (struct ushm) { .used = 1, .refs = 1, .unlinked = 1 };  return &regions[i]; }
+  return 0;
+}
+
+long memfd_new (int sealing) {                      // memfd_create: the global descriptor, or minus an error number
+  struct ushm *g = region_new ();
+  if (!g) return -E_NOMEM;
+  g->seals = sealing ? 0 : 1;                       // (without MFD_ALLOW_SEALING: sealed against seals)
+  return (FS_SHM << 8) | (g - regions);
 }
 
 // open (and perhaps make) the region of that name: the global descriptor, or minus an error number
@@ -111,17 +152,13 @@ long ushm_open (const char *name, long size, int flags) {
     }
   if (!(flags & O_CREAT_)) return -E_NOENT;
   if (size < 0) return -E_INVAL;
-  for (int i = 0; i < MAX_USHM; i++)
-    if (!regions[i].used) {
-      struct ushm *g = &regions[i];
-      for (int k = 0; k < USHM_NAME; k++) g->name[k] = name[k];
-      g->unlinked = 0;  g->refs = 1;  g->pages = 0;  g->size = 0;
-      long r = size ? region_grow (g, size) : 0;
-      if (r < 0) return r;
-      g->used = 1;
-      return (FS_SHM << 8) | i;
-    }
-  return -E_NOMEM;                                  // the table is full
+  struct ushm *g = region_new ();
+  if (!g) return -E_NOMEM;
+  long r = size ? region_grow (g, size) : 0;
+  if (r < 0) { region_free (g);  return r; }
+  for (int k = 0; k <= n; k++) g->name[k] = name[k];
+  g->unlinked = 0;                                  // from now on others find it
+  return (FS_SHM << 8) | (g - regions);
 }
 
 // ftruncate: a bigger region, never a smaller one
@@ -130,7 +167,52 @@ long ushm_resize (int gfd, long size) {
   if (!g || size < 0) return -E_INVAL;
   if ((unsigned long) size == g->size) return 0;
   if ((unsigned long) size < g->size) return -E_INVAL;
-  return region_grow (g, size);
+  return (g->seals & 4) ? -E_PERM : region_grow (g, size);
+}
+
+// read and write at a position (at most up to the end; a write makes the region bigger). The bytes that were moved, or minus an error number
+long ushm_io (int gfd, void *buf, u64 n, u64 pos, int write) {
+  struct ushm *g = region_of (gfd);
+  if (!g) return -E_INVAL;
+  if (write && (g->seals & (8 | 16))) return -E_PERM;
+  if (write && n && pos + n > g->size) { long r = ushm_resize (gfd, pos + n);  if (r < 0) return r; }
+  if (pos >= g->size) return 0;
+  if (n > g->size - pos) n = g->size - pos;
+  g->refs++;                                        // (the copy can wait for a page of the program: the region must not go away meanwhile)
+  for (u64 done = 0, k; done < n; done += k) {
+    u64 off = (pos + done) & 4095;
+    u8 *page = (u8 *) KVA (*region_slot (g, (pos + done) >> 12, 0)) + off, *mine = (u8 *) buf + done;
+    k = n - done < 4096 - off ? n - done : 4096 - off;
+    for (u64 i = 0; i < k; i++) if (write) page[i] = mine[i];  else mine[i] = page[i];
+  }
+  ushm_close (gfd);
+  return n;
+}
+
+extern int set_errno (int e);
+int ushm_rw (int gfd, void *buf, int n, int write) {      // read () and write (): at the position of the region, and move it
+  struct ushm *g = region_of (gfd);
+  long k = ushm_io (gfd, buf, n, g ? g->pos : 0, write);
+  if (k < 0) { set_errno (-k);  return -1; }
+  g->pos += k;
+  return k;
+}
+
+long ushm_lseek (int gfd, long off, int whence) {
+  struct ushm *g = region_of (gfd);
+  long pos = off + (whence == 1 ? (long) g->pos : whence == 2 ? (long) g->size : 0);
+  if (whence < 0 || whence > 2 || pos < 0) return -E_INVAL;
+  return g->pos = pos;
+}
+
+int ushm_seals (int gfd) { return region_of (gfd)->seals; }
+int ushm_seal (int gfd, int seals) {
+  struct ushm *g = region_of (gfd);
+  if (g->seals & 1) return -E_PERM;
+  if (seals & 8)                                    // F_SEAL_WRITE promises that nobody can write any more: not while a program has the region in its memory
+    for (unsigned i = 0; i < g->pages; i++) if (frame_refcount (*region_slot (g, i, 0)) > 1) return -E_BUSY;
+  g->seals |= seals & 31;
+  return 0;
 }
 
 int ushm_close (int gfd) {
@@ -157,7 +239,7 @@ long ushm_size (int gfd) { struct ushm *g = region_of (gfd); return g ? (long) g
 unsigned ushm_pages (int gfd) { struct ushm *g = region_of (gfd); return g ? g->pages : 0; }
 u64 ushm_frame (int gfd, unsigned page) {           // the physical address of one page of the region (0: outside)
   struct ushm *g = region_of (gfd);
-  return g && page < g->pages ? (u64) g->pfn[page] << 12 : 0;
+  return g && page < g->pages ? *region_slot (g, page, 0) : 0;
 }
 @
 
@@ -168,14 +250,15 @@ The glue in [[linux_abi.c]]: the name is checked like every string of a program;
 <<linux_abi.c: shared memory>>=
 static long linux_ushm_open (const char *name, long size, int flags) {
   if (!user_string_ok ((u64) name)) return -LE_EFAULT;
-  TCB *t = &thread_table[thread_table[current_task].pid];
-  int pfd = 0;
-  while (pfd < MAX_PFD && t->files[pfd] != -1) pfd++;
-  if (pfd == MAX_PFD) return -LE_EMFILE;
   long gfd = ushm_open (name, size, flags);
-  if (gfd < 0) return gfd;
-  t->files[pfd] = gfd;
-  return pfd;
+  return gfd < 0 ? gfd : new_pfd (gfd, flags & LO_CLOEXEC);
+}
+
+static long linux_memfd_create (const char *name, unsigned flags) {       // (the name is only for people who look at a list of open files)
+  if (!user_string_ok ((u64) name)) return -LE_EFAULT;
+  if (flags & ~3u) return -LE_EINVAL;                                    // MFD_CLOEXEC 1, MFD_ALLOW_SEALING 2
+  long gfd = memfd_new (flags & 2);
+  return gfd < 0 ? gfd : new_pfd (gfd, flags & 1);
 }
 
 static long linux_ushm_unlink (const char *name) {
@@ -188,11 +271,11 @@ static long linux_ushm_unlink (const char *name) {
 \label{sec:guikernel:socks}
 
 A window server holds a listening socket and \emph{two} sockets for every client (the server end and, inside the kernel, the client end), so 16 sockets were enough for
-a handful of windows only. The table of chapter~\ref{ch:sockets} now has 64 entries ([[MAX_SOCKS]]); the datagram handlers of the UDP code, one small function per socket
-(a handler gets no argument that says which socket it serves), are made by the same macro up to number 63. The cost: a socket is about 4.7 KByte (the buffer of a socketpair is part of it), 64 of them
-take 300 KByte of the kernel's data. The loops that look for a free socket or a listener go over 64 entries instead of 16; the code of [[poll]] looks only at the sockets
+a handful of windows only. The table of chapter~\ref{ch:sockets} first got 64 entries, and has 256 now ([[MAX_SOCKS]]); the datagram handlers of the UDP code, one small function per socket
+(a handler gets no argument that says which socket it serves), are made by the same macro up to number 63, so datagram sockets use the first 64 entries only. The cost: a socket is about 4.8 KByte (the buffer of a socketpair is part of it), 256 of them
+take 1.2~MByte of the kernel's data. The queues of the datagram sockets are a table of their own (0.4~MByte), because only the first 64 entries can need one. The loops that look for a free socket or a listener go over all entries; the code of [[poll]] looks only at the sockets
 the program names, so a program with five sockets pays the same as before. The TCP table of the network stack (16 connections) is a limit of its own, and a local
-(\texttt{AF\_UNIX}) connection does not use it. [[make gui-kernel-test]] opens all 64 and checks that the 65th fails with \texttt{EMFILE}.
+(\texttt{AF\_UNIX}) connection does not use it. [[make gui-kernel-test]] opens all of them and checks that the next one fails with \texttt{EMFILE}.
 
 \section{Keys to characters: \texttt{keymap.h}}
 \label{src:keymap.h}
@@ -464,7 +547,8 @@ int main (int argc, char **argv) {
   int zero = 1;
   for (int i = 0; i < 8192; i++) if (p[i]) zero = 0;
   CHECK (zero, "a new region is filled with zeros");
-  CHECK (mmap (0, 8192, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EINVAL, "MAP_PRIVATE is refused");
+  char *own = mmap (0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0), first = 1;
+  CHECK (own != MAP_FAILED && (own[0] = 'p') && read (fd, &first, 1) == 1 && first == 0, "MAP_PRIVATE: a write changes only the copy of the program");
   CHECK (mmap (0, 12288, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED, "a mapping longer than the region is refused");
 
   for (int i = 0; i < 4096; i++) p[i] = (unsigned char) (i * 7 + 1);
@@ -493,7 +577,7 @@ int main (int argc, char **argv) {
   CHECK (mmap (0, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED, "an empty region cannot be mapped");
   CHECK (ftruncate (fd, 3 * 4096 - 5) == 0 && fstat (fd, &st) == 0 && st.st_size == 3 * 4096 - 5, "ftruncate gives it a size");
   CHECK (ftruncate (fd, 4096) < 0 && errno == EINVAL, "a region cannot be made smaller");
-  CHECK (ftruncate (fd, 17L * 1024 * 1024) < 0, "more than 16 MByte is refused");
+  CHECK (ftruncate (fd, 1025L * 1024 * 1024) < 0, "more than 1 GByte is refused");
   unsigned char *q = mmap (0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   CHECK (q != MAP_FAILED, "mmap after ftruncate");
   q[3 * 4096 - 1] = 0x5a;
@@ -521,11 +605,11 @@ int main (int argc, char **argv) {
   nap (300);
   CHECK (free_frames () >= f0 - 8, "the frames are back although a process died with the mapping");
 
-  // no more regions than 32, and none that is too big for the RAM
-  int n = 0, fds[40];
-  for (int i = 0; i < 40; i++) { char name[24];  sprintf (name, "/shmtest/n%d", i);  fds[i] = ushm_open (name, 4096, O_CREAT);  if (fds[i] >= 0) n++; }
-  CHECK (n == 32, "the table has 32 regions");
-  for (int i = 0; i < 40; i++) if (fds[i] >= 0) { char name[24];  sprintf (name, "/shmtest/n%d", i);  close (fds[i]);  ushm_unlink (name); }
+  // no more regions than 256, and none that is too big for the RAM
+  int n = 0, fds[270];
+  for (int i = 0; i < 270; i++) { char name[24];  sprintf (name, "/shmtest/n%d", i);  fds[i] = ushm_open (name, 4096, O_CREAT);  if (fds[i] >= 0) n++; }
+  CHECK (n > 200 && n <= 256, "the table has 256 regions (some may belong to others)");
+  for (int i = 0; i < 270; i++) if (fds[i] >= 0) { char name[24];  sprintf (name, "/shmtest/n%d", i);  close (fds[i]);  ushm_unlink (name); }
   int big = ushm_open ("/shmtest/big", 16L * 1024 * 1024, O_CREAT);
   CHECK (big >= 0 || errno == ENOMEM, "a region of 16 MByte is accepted, or refused with ENOMEM (RAM budget: at most half of the free frames)");
   if (big >= 0) close (big);
@@ -670,16 +754,16 @@ static int socks (void) {
   long us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
   printf ("gk: 200 polls of 20 sockets took %ld us\n", us);
   CHECK (ready == 20, "poll sees data on all 20 server ends");
-  CHECK (us < 2000000, "poll of 20 of 64 sockets is fast enough");
+  CHECK (us < 2000000, "poll of 20 sockets is fast enough");
   int got = 1;
   for (int i = 0; i < 20; i++) { char b = 0;  if (read (sv[i], &b, 1) != 1 || b != 'A' + i) got = 0; }
   CHECK (got, "every server end reads the byte of its own client");
-  int fds[80], n = 0;
-  for (; n < 80; n++) { fds[n] = socket (AF_UNIX, SOCK_STREAM, 0);  if (fds[n] < 0) break; }
+  int fds[300], n = 0;
+  for (; n < 300; n++) { fds[n] = socket (AF_UNIX, SOCK_STREAM, 0);  if (fds[n] < 0) break; }
   int e = errno;
   printf ("gk: %d more sockets could be made\n", n);
-  CHECK (n < 80 && e == EMFILE, "the table ends with EMFILE");
-  CHECK (n + 41 >= 55 && n + 41 <= 64, "the table has 64 entries (some belong to the system)");
+  CHECK (n < 300 && e == EMFILE, "the table ends with EMFILE");
+  CHECK (n + 41 >= 240 && n + 41 <= 256, "the table has 256 entries (some belong to the system)");
   for (int i = 0; i < n; i++) close (fds[i]);
   CHECK (socket (AF_UNIX, SOCK_STREAM, 0) >= 0, "a closed socket makes room");
   unlink (a.sun_path);

@@ -65,6 +65,23 @@ ok(m.lookup('/hi/high.txt') > 65535 and m.read(m.lookup('/hi/high.txt')) == b'in
    'a file and a directory with inode numbers above 65535: found through the directory entries (4-byte numbers), content reads back')
 ok(m.lookup('/a/b/c/d/e/' + 'z' * 57 + '.py') is not None, 'a deep path')
 
+img3 = os.path.join(tmp, 'huge.img')                     # more than 64 MByte: the triple indirect zone
+mkfs(img3, 140000, '--inodes=64')
+huge = b''.join(i.to_bytes(4, 'little') * 256 for i in range(70000)) + b'end'
+fs = Fs(img3)
+fs.add_file('/huge', huge)
+fs.save(img3)
+m = Minix(img3)
+problems, lz, li, inodes, zones = check(m)
+ok(m.read(m.lookup('/huge')) == huge and m.inode(m.lookup('/huge'))['zones'][9] != 0 and not problems and not lz, 'a file of 68 MByte through the triple indirect zone')
+ino = fs.get_inode(fs.lookup(1, 'huge')[1])
+ok(all(fs.zone_of(ino, n) == z for n, z in ((65798, m.zones_of(ino)[0][65798]), (65799, m.zones_of(ino)[0][65799]), (70000, m.zones_of(ino)[0][70000]))), 'the zones before and after the border are found one by one, too')
+fs.add_file('/huge', b'small now')
+fs.save(img3)
+problems, lz, li, inodes, zones = check(Minix(img3))
+ok(not problems and not lz and len(zones) == 2, 'replaced by a small file: all its zones are free again')
+del huge, fs, m
+
 img2 = os.path.join(tmp, 'v2.img')                       # the old format still works with the same tools
 mkfs(img2, 2000, '--v2')
 fs = Fs(img2)

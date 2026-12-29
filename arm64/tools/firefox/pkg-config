@@ -1,0 +1,4 @@
+#!/bin/sh
+# Firefox asks pkg-config for libraries of the system. There are none for Ulix that it could use yet; it takes its own copies.
+[ "$1" = --version ] && { echo 0.29.2; exit 0; }
+exit 1

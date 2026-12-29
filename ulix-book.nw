@@ -15071,7 +15071,7 @@ The \UlixI{} disk provides
 \index{swapping}\index{swap file}\index{paging!swap file (paging file)|see {swap file}}
 \index{paging file|see {swap file}}%
 \index{swap file!implementation in Ulix}%
-\UlixI{} uses a 64 MByte swap file which is stored on the hard disk. This is also just a little less than the maximum file size that our Minix filesystem implementation supports (see Chapter \ref{chap:ulix:fs}): With six direct block addresses, one single indirect block (leading to 256 blocks) and one double indirect block (leading to $256 \times 256$ blocks) as well as a block size of 1 KByte, files can be no larger than 65798 KByte $\approx$ 64.26 MByte.
+\UlixI{} uses a 64 MByte swap file which is stored on the hard disk. This is also just a little less than what a file can have without triple indirection (see Chapter \ref{chap:ulix:fs}): seven direct block addresses, one single indirect block (leading to 256 blocks) and one double indirect block (leading to $256 \times 256$ blocks) with a block size of 1 KByte are 65799 KByte $\approx$ 64.26 MByte.
 
 The swap file stores only the contents of pages, all administrative data is kept in memory. 64 MByte allow \UlixI{} to double the available RAM (since it works with a fixed amount of 64 MByte of RAM as well), providing up to 128 MByte of virtual memory to the system and processes.
 
@@ -15163,7 +15163,7 @@ int write_swap_page (int as, int pageno, int frameno) {
   debug_printf ("DEBUG: [%d] write_swap_page: going to seek & write\n",  // REMOVE_DEBUGGING_CODE
           current_task);                                                 // REMOVE_DEBUGGING_CODE
   u_lseek (swap_fd, index*PAGE_SIZE, SEEK_SET);
-  u_write (swap_fd, (char*)PHYSICAL(frameno*PAGE_SIZE), PAGE_SIZE);
+  u_write (swap_fd, (char*)PHYSICAL((unsigned long)frameno*PAGE_SIZE), PAGE_SIZE);  // (unsigned: a frame above 2 GByte)
   debug_printf ("DEBUG: [%d] write_swap_page: finished seek & write\n",  // REMOVE_DEBUGGING_CODE
           current_task);                                                 // REMOVE_DEBUGGING_CODE
   return 0;                                        // success
@@ -15188,7 +15188,7 @@ int read_swap_page (int as, int pageno, int frameno) {
   }
 
   u_lseek (swap_fd, index*PAGE_SIZE, SEEK_SET);              // read from disk
-  u_read (swap_fd, (char*)PHYSICAL(frameno*PAGE_SIZE), PAGE_SIZE);
+  u_read (swap_fd, (char*)PHYSICAL((unsigned long)frameno*PAGE_SIZE), PAGE_SIZE);
   return 0;                           // success
 }
 @ %def read_swap_page
@@ -20825,6 +20825,17 @@ extern unsigned int arch_readchar (void);
 #endif
 @ %def READCHAR_SYSCALL
 
+A port may keep pages of files in memory (the ARM64 port shares them between programs). The Minix code tells it when the blocks [[first]] to [[last]] of a
+file have changed or are gone. The x86 kernel keeps none, so there is nothing to do.
+
+<<macro definitions>>=
+#if defined(__i386__)
+#define mx_file_changed(device, ino, first, last)
+#else
+extern void mx_file_changed (int device, int ino, int first, int last);
+#endif
+@ %def mx_file_changed
+
 <<read: standard I/O and pipes>>=
 byte c = 0;
 unsigned int u;
@@ -23436,7 +23447,9 @@ while (nbyte > 0) {
     return -1;
   };
 
-  byte block[BLOCK_SIZE];  readblock (device, zone, (byte*) block);
+  byte block[BLOCK_SIZE];
+  if (zone > 0)  readblock (device, zone, (byte*) block);
+  else           memset (block, 0, BLOCK_SIZE);       // a hole: a block that was never written reads as zeros
   int offset, length;
   if (curblock == startblock) {
     offset = startbyte % BLOCK_SIZE;
@@ -23465,7 +23478,7 @@ This code uses the [[MIN]] macro that we have not defined yet:
 
 Now we need to show how to translate a logical block number to
 a physical block number (or zone number). This may require looking at
-single and double indirection\marginnote{indirection}\index{indirection} blocks.
+single, double and triple indirection\marginnote{indirection}\index{indirection} blocks.
 The Minix V2 filesystem uses four byte long integers as zone addresses,
 so one indirection block has space for
 [[BLOCK_SIZE / 4]] = 256 such addresses. We'll define this number as
@@ -23480,11 +23493,11 @@ a constant:
 %\hspace{-2mm}% for right page placement
 \hspace{-0.22\textwidth}% for left page placement
 \includegraphics[width=1.235\textwidth]{pics/indirection-minix-double.pdf}
-\caption[Single and double indirection in Minix inodes.]{A Minix inode stores seven direct block numbers and two block numbers for single and double indirection blocks; \texttt{i\_zone[9]} is unused.}
+\caption[Single and double indirection in Minix inodes.]{A Minix inode stores seven direct block numbers and two block numbers for single and double indirection blocks; \texttt{i\_zone[9]} (not shown) is for triple indirection.}
 \label{img:disk-indirection-repeat}
 \end{figure}
 
-Writing [[fileblocktozone]] is straightforward if we know how single and double indirection blocks are organized. Figure~\ref{img:disk-indirection-repeat} once more shows how Minix uses indirect blocks. You have already seen a bigger version of that figure on page~\pageref{img:disk-indirection}, here we only show the single and double indirection that we implement for \UlixI{}; triple indirection was not part of the original implementation in Minix either, but the inode entry [[i_zone[9]]] is reserved for triple indirection.
+Writing [[fileblocktozone]] is straightforward if we know how single and double indirection blocks are organized. Figure~\ref{img:disk-indirection-repeat} once more shows how Minix uses indirect blocks. You have already seen a bigger version of that figure on page~\pageref{img:disk-indirection}, here we only show single and double indirection. The inode entry [[i_zone[9]]] is for triple indirection: it holds the address of a block with the addresses of up to 256 further double indirection blocks. Files of more than 64 MByte need it.
 
 Thus, the physical block numbers of the first seven logical blocks (number 0--6) can be found directly in the inode. For the 256 blocks with numbers 7--262 we must load the indirection block (whose address is in [[i_zone[7]]], and any block number beyond 262 requires us to first load the double indirection block (via [[i_zone[8]]]) and then search for the address of the right single indirection block, so locating such a block always requires reading two indirection blocks which is one of the reasons why it is so helpful to use a caching\marginnote{caching} mechanism: When reading consecutive blocks beyond block number 262, the indirection blocks will remain in the cache once the first of those blocks has been accessed.
 
@@ -23500,7 +23513,8 @@ int fileblocktozone (int device, int blockno, struct int_minix2_inode *inode) {
     // inode holds the address of an indirection block
     <<[[fileblocktozone]]: single indirect>>
   } else {
-    // inode holds the address of a double indirection block
+    // inode holds the address of a double (or triple) indirection block
+    <<[[fileblocktozone]]: triple indirect>>
     <<[[fileblocktozone]]: double indirect>>
   }
   return zone;
@@ -23542,7 +23556,6 @@ holds; the left side is the original formula, but [[n % n == 0]] for all [[n]].
 \end{itemize}
 
 <<[[fileblocktozone]]: double indirect>>=
-int double_indirect_zone = inode->i_zone[8];
 if (double_indirect_zone == 0) {
   return -2;  // no double indirection block found
 }
@@ -23550,7 +23563,7 @@ debug_printf ("\nINDIRECTIONS IN: %d, ",       // REMOVE_DEBUGGING_CODE
               double_indirect_zone);           // REMOVE_DEBUGGING_CODE
 readblock (device, double_indirect_zone, (byte *) indirect_block);
 zone_ptr = (int *) indirect_block;
-zone_ptr += (blockno - 7 - BLOCKADDRESSES_PER_BLOCK) / BLOCKADDRESSES_PER_BLOCK;
+zone_ptr += (blockno - 7 - BLOCKADDRESSES_PER_BLOCK) / BLOCKADDRESSES_PER_BLOCK % BLOCKADDRESSES_PER_BLOCK;
 int indirect_zone = *zone_ptr;
 if (indirect_zone == 0) {
   return -2;  // no indirection block in this place
@@ -23565,6 +23578,26 @@ debug_printf ("INDIRECT: zone(blockno=%d, "               // REMOVE_DEBUGGING_CO
               blockno, indirect_zone, (blockno - 7) %     // REMOVE_DEBUGGING_CODE
               BLOCKADDRESSES_PER_BLOCK, zone);            // REMOVE_DEBUGGING_CODE
 @
+
+The chunk uses a [[double_indirect_zone]] that was looked up before. For the first 256 * 256 blocks behind the single indirection it is [[i_zone[8]]]. For each further group of 256 * 256 blocks there is another double indirection block, and the triple indirection block knows where it is. [[group]] is the number of the group; group 0 is the one of [[i_zone[8]]]. (That is also why the index into the double indirection block is taken modulo 256.)
+
+\index{triple indirection}%
+<<constants>>=
+#define BLOCKS_PER_GROUP (BLOCKADDRESSES_PER_BLOCK * BLOCKADDRESSES_PER_BLOCK)
+@ %def BLOCKS_PER_GROUP
+
+<<[[fileblocktozone]]: triple indirect>>=
+int group = (blockno - 7 - BLOCKADDRESSES_PER_BLOCK) / BLOCKS_PER_GROUP;
+int double_indirect_zone = inode->i_zone[8];
+if (group > 0) {
+  if (inode->i_zone[9] == 0)  return -2;   // no triple indirection block found
+  readblock (device, inode->i_zone[9], (byte *) indirect_block);
+  zone_ptr = (int *) indirect_block;
+  double_indirect_zone = zone_ptr[group - 1];
+}
+@
+
+With 256 groups a file could have 16 GByte, but positions in a file are signed 32-bit integers in \UlixI{}, so the limit is 2 GByte.
 
 
 \subsubsection{\texttt{mx\_write}}
@@ -23592,6 +23625,7 @@ struct int_minix2_inode *inode = st->int_inode;
 short device = inode->device;
 if (inode == NULL)         return -1;            // no open file
 if (st->mode == O_RDONLY)  return -1;            // cannot write to read-only file
+if (nbyte > 0x7fffffff - st->pos)  return -1;    // positions end at 2 GByte
 @
 
 The calculation of start and end positions (and blocks) is the same as well, but without the checks: writing does not require the data to be available.
@@ -23614,7 +23648,8 @@ int written_bytes = 0;
 while (nbyte > 0) {
   int zone = fileblocktozone (device, curblock, inode);
   // printf ("DEBUG: mx_write, fileblocktozone (%d) = %d\n", curblock, zone);  // REMOVE_DEBUGGING_CODE
-  if (zone == -2 || zone == 0) {
+  boolean new_block = (zone == -2 || zone == 0);
+  if (new_block) {
     zone = mx_create_new_zone (device, curblock, inode); // block doesn't yet exist
   };
   if (zone == -1)  return -1;
@@ -23629,11 +23664,13 @@ while (nbyte > 0) {
   }
 
   if (offset != 0 || length != BLOCK_SIZE) {
-    // writing a partial block -- read_ first!
-    readblock (device, zone, (byte*) block);
+    // writing a partial block -- read_ first! (a new block has old data of another file: start with zeros)
+    if (new_block)  memset (block, 0, BLOCK_SIZE);
+    else            readblock (device, zone, (byte*) block);
   }
   memcpy (block+offset, buf, length);
   writeblock (device, zone, (byte*) block);
+  mx_file_changed (device, inode->ino, curblock, curblock);
   nbyte -= length;          buf   += length;
   written_bytes += length;  curblock++;
 
@@ -23677,7 +23714,7 @@ int mx_create_new_zone (int device, int blockno, struct int_minix2_inode *inode)
 
 \index{indirection}%
 \noindent
-with the following three cases for direct, indirect and double indirect blocks---they are similar to the three cases in the [[fileblocktozone]] function. If we deal with a direct zone, we can directly enter the zone number in the inode:
+with the following cases for direct, indirect and double (or triple) indirect blocks---they are similar to the cases in the [[fileblocktozone]] function. If we deal with a direct zone, we can directly enter the zone number in the inode:
 
 \pagebreak
 
@@ -23719,12 +23756,15 @@ debug_printf ("ADD INDIRECT: %d\n", zone);    // REMOVE_DEBUGGING_CODE
 @
 
 \index{double indirection}%
-Finally, in the case of double indirection, the worst that can happen is that we need to create both the first and the second indirection block. In both cases (single and double indirection) we use the same offset calculations as in [[fileblocktozone()]].
+Finally, in the case of double indirection, the worst that can happen is that we need to create both the first and the second indirection block (and the triple indirection block before them, see below). In both cases (single and double indirection) we use the same offset calculations as in [[fileblocktozone()]].
 
 \enlargethispage{3mm}
 
 <<create new zone: double indirect>>=
-double_indirect_zone = inode->i_zone[8];
+int group = (blockno - 7 - BLOCKADDRESSES_PER_BLOCK) / BLOCKS_PER_GROUP;
+unsigned int *zone_entry = &inode->i_zone[8];     // the place with the number of the double indirection block
+<<create new zone: triple indirect>>
+double_indirect_zone = *zone_entry;
 
 // if there is no double indirection block yet, create it
 if (double_indirect_zone == 0) {
@@ -23736,14 +23776,16 @@ if (double_indirect_zone == 0) {
     mx_clear_zmap_bit (device, mx_zone_bit (device, zone));    // undo reservation of data block
     return -1;
   }
-  inode->i_zone[8] = double_indirect_zone;
+  *zone_entry = double_indirect_zone;
+  if (group > 0)  writeblock (device, inode->i_zone[9], (byte *) triple_indirect_block);
+  writeblock (device, double_indirect_zone, (byte *) double_indirect_block);   // empty, in case the next step fails
 } else {
   // indirection block exists: read_ it
   readblock (device, double_indirect_zone, (byte *) double_indirect_block);
 }
 
 zone_ptr = (int *) double_indirect_block;
-zone_ptr += (blockno - 7 - BLOCKADDRESSES_PER_BLOCK) / BLOCKADDRESSES_PER_BLOCK;
+zone_ptr += (blockno - 7 - BLOCKADDRESSES_PER_BLOCK) / BLOCKADDRESSES_PER_BLOCK % BLOCKADDRESSES_PER_BLOCK;
 indirect_zone = *zone_ptr;
 
 // if there is no indirection block yet, create it
@@ -23772,6 +23814,27 @@ zone_ptr += (blockno - 7) % BLOCKADDRESSES_PER_BLOCK;
 // printf ("DEBUG: writeblock, indirect_zone = %d\n", indirect_zone);  // REMOVE_DEBUGGING_CODE
 writeblock (device, indirect_zone, (byte *) indirect_block);
 debug_printf ("ADD DOUBLE INDIRECT: %d\n", zone);    // REMOVE_DEBUGGING_CODE
+@
+
+For a block behind the first group, the number of the double indirection block does not belong into the inode but into the triple indirection block, which we may have to create, too:
+
+\index{triple indirection}%
+<<create new zone: triple indirect>>=
+unsigned int triple_indirect_block[BLOCKADDRESSES_PER_BLOCK] = { 0 };
+if (group > 0) {
+  if (inode->i_zone[9] == 0) {
+    int triple_indirect_zone = mx_request_block (device);
+    if (triple_indirect_zone == -1) {
+      mx_clear_zmap_bit (device, mx_zone_bit (device, zone));    // undo reservation of data block
+      return -1;
+    }
+    inode->i_zone[9] = triple_indirect_zone;
+    writeblock (device, triple_indirect_zone, (byte *) triple_indirect_block);   // empty
+  } else {
+    readblock (device, inode->i_zone[9], (byte *) triple_indirect_block);
+  }
+  zone_entry = &triple_indirect_block[group - 1];
+}
 @
 
 A name that is longer than a directory entry can hold must not be cut off silently (a file would be created under another name than the one that was asked for). [[splitpath]] cuts names at 60 characters, so the length of the last component is measured on the path itself:
@@ -23981,6 +24044,7 @@ and also mark the inode as free:
 \index{indirection}%
 <<free this inode>>=
 mx_free_zones (device, &inode, 0);     // all data blocks and indirection blocks
+mx_file_changed (device, inodenr, 0, inode.i_size / BLOCK_SIZE);
 mx_clear_imap_bit (device, inodenr);   // the inode itself
 @
 
@@ -23992,6 +24056,7 @@ Every zone is freed by the same two steps, clear the bit in the zone map and for
 %nouse
 <<function prototypes>>=
 void mx_free_zone (int device, unsigned int *zone);
+void mx_free_group (int device, unsigned int *zone, int first);
 void mx_free_zones (int device, struct minix2_inode *inode, int first);
 @
 
@@ -24003,18 +24068,17 @@ void mx_free_zone (int device, unsigned int *zone) {
 }
 @ %def mx_free_zone
 
-The three cases (direct blocks, single and double indirection) follow the three cases of [[fileblocktozone]]. The first seven logical blocks are in the inode:
+The cases (direct blocks, single, double and triple indirection) follow the cases of [[fileblocktozone]]. The first seven logical blocks are in the inode:
 
 <<minix filesystem implementation>>=
 void mx_free_zones (int device, struct minix2_inode *inode, int first) {
   unsigned int block[BLOCKADDRESSES_PER_BLOCK];       // an indirection block
-  unsigned int outer[BLOCKADDRESSES_PER_BLOCK];       // the double indirection block
-  int i, k;
+  int i;
 
   for (i = first;  i < 7;  i++)                       // direct blocks
     mx_free_zone (device, &inode->i_zone[i]);
   <<[[mx_free_zones]]: single indirect>>
-  <<[[mx_free_zones]]: double indirect>>
+  <<[[mx_free_zones]]: double and triple indirect>>
 }
 @ %def mx_free_zones
 
@@ -24030,24 +24094,42 @@ For single indirection we load the indirection block and free the entries from t
   }
 @
 
-Double indirection is the same thing twice: the double indirection block holds the numbers of 256 single indirection blocks, and entry [[k]] of it covers the logical blocks from [[7 + 256 + 256*k]] on.
+Double indirection is the same thing twice: the double indirection block holds the numbers of 256 single indirection blocks, and entry [[k]] of it covers 256 logical blocks from [[256*k]] on, counted from the beginning of its group. As a file can have several groups, this is a function of its own; its argument [[first]] is counted in the same way (0 or less: the whole group goes).
 
-<<[[mx_free_zones]]: double indirect>>=
-  if (inode->i_zone[8] != 0) {
-    int start = 7 + BLOCKADDRESSES_PER_BLOCK;         // first logical block behind the single indirection
-    readblock (device, inode->i_zone[8], (byte*) outer);
-    for (k = 0;  k < BLOCKADDRESSES_PER_BLOCK;  k++) {
-      if (outer[k] == 0)  continue;                   // (no block there)
-      int firstentry = MAX (first - (start + k * BLOCKADDRESSES_PER_BLOCK), 0);
-      if (firstentry >= BLOCKADDRESSES_PER_BLOCK)  continue;   // all of it stays
-      readblock (device, outer[k], (byte*) block);
-      for (i = firstentry;  i < BLOCKADDRESSES_PER_BLOCK;  i++)
-        mx_free_zone (device, &block[i]);
-      if (firstentry == 0)  mx_free_zone (device, &outer[k]);
-      else                  writeblock (device, outer[k], (byte*) block);
-    }
-    if (first <= start)  mx_free_zone (device, &inode->i_zone[8]);
-    else                 writeblock (device, inode->i_zone[8], (byte*) outer);
+<<minix filesystem implementation>>=
+void mx_free_group (int device, unsigned int *zone, int first) {
+  unsigned int block[BLOCKADDRESSES_PER_BLOCK];       // an indirection block
+  unsigned int outer[BLOCKADDRESSES_PER_BLOCK];       // the double indirection block
+  int i, k;
+  if (*zone == 0 || first >= BLOCKS_PER_GROUP)  return;      // no such group, or all of it stays
+  readblock (device, *zone, (byte*) outer);
+  for (k = 0;  k < BLOCKADDRESSES_PER_BLOCK;  k++) {
+    if (outer[k] == 0)  continue;                     // (no block there)
+    int firstentry = MAX (first - k * BLOCKADDRESSES_PER_BLOCK, 0);
+    if (firstentry >= BLOCKADDRESSES_PER_BLOCK)  continue;   // all of it stays
+    readblock (device, outer[k], (byte*) block);
+    for (i = firstentry;  i < BLOCKADDRESSES_PER_BLOCK;  i++)
+      mx_free_zone (device, &block[i]);
+    if (firstentry == 0)  mx_free_zone (device, &outer[k]);
+    else                  writeblock (device, outer[k], (byte*) block);
+  }
+  if (first <= 0)  mx_free_zone (device, zone);
+  else             writeblock (device, *zone, (byte*) outer);
+}
+@ %def mx_free_group
+
+The first group belongs to [[i_zone[8]]], the numbers of the others are in the triple indirection block:
+
+<<[[mx_free_zones]]: double and triple indirect>>=
+  int start = 7 + BLOCKADDRESSES_PER_BLOCK;           // first logical block behind the single indirection
+  mx_free_group (device, &inode->i_zone[8], first - start);
+  start += BLOCKS_PER_GROUP;                          // first logical block of the triple indirection
+  if (inode->i_zone[9] != 0) {
+    readblock (device, inode->i_zone[9], (byte*) block);
+    for (i = 0;  i < BLOCKADDRESSES_PER_BLOCK;  i++)
+      mx_free_group (device, &block[i], first - (start + i * BLOCKS_PER_GROUP));
+    if (first <= start)  mx_free_zone (device, &inode->i_zone[9]);
+    else                 writeblock (device, inode->i_zone[9], (byte*) block);
   }
 @
 
@@ -24146,9 +24228,11 @@ int mx_ftruncate (int mfd, int length) {
   
   if (length % BLOCK_SIZE != 0) {  <<[[mx_ftruncate]]: clear the end of the last block>>  }
   
-  // reset size; the changed inode is written by [[mx_close]] or [[mx_sync]]
+  mx_file_changed (device, inode->ino, length / BLOCK_SIZE, inode->i_size / BLOCK_SIZE);
+
+  // reset size; the inode goes to the disk at once, as in [[mx_write]]: a program that is started from this file is read with the inode on the disk
   inode->i_size = length;
-  inode->clean  = false;    // inode was changed
+  mx_write_inode (device, inode->ino, (struct minix2_inode*) inode);
   return 0;
 }
 @ %def mx_ftruncate

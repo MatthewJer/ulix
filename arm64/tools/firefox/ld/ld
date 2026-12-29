@@ -1,0 +1,4 @@
+#!/bin/sh
+# clang asks for the emulation "aarch64linux"; the linker of the kernel's tool chain calls the same format "aarch64elf"
+for a in "$@"; do shift; case "$a" in aarch64linux) a=aarch64elf ;; -EL) continue ;; esac; set -- "$@" "$a"; done
+exec aarch64-elf-ld "$@"

@@ -60,6 +60,8 @@ JOBLIST=(
   "video|the film player video: every picture of an H.264 clip, window with sound and keys, http and https (TCP ports 47960 to 47965)|video|virt||256"
   "links|the text browser links: http, https, redirection, form, against servers of the host (TCP ports 47970 and 47971)|links|virt||256"
   "ffneeds|what Firefox needs from the system: what works today must go on working (TCP port 47980)|ffneeds|virt||256"
+  "bigfile|files of more than 64 MByte: read, map, write, cut and delete, the disk examined by the host (TCP port 47990)|bigfile|virt||512"
+  "share|one copy of a file for all processes that map it, and nobody sees wrong contents (TCP port 48000)|share|virt||256"
   "guikernel|kernel parts of the window server: shared memory, 64 sockets, owner of keyboard and screen, keymap (virt and raspi4b)|guikernel|virt||128"
   "dtram|memory banks of the device trees of 1 to 8 GByte Pis (on the host)|dtram|host||128"
   "daemon|services: service and daemon, /etc/rc.d, pid file, a daemon on its own terminal, started at boot by rc.conf|daemon|virt||128"
@@ -114,10 +116,10 @@ if [ "$1" = "--job" ]; then
       QEMU_BOARD=rpi4 HAVE_DISK2=1 HAVE_DISK3=1 QEMU_PORT=$port python3 tools/$script.py $img sd.img > "$log" 2>&1
       rc=$?; sum=$(tail -1 "$log")
       [ $rc -eq 0 ] && grep -q "all passed" <<< "$sum" && st=ok || st=FAILED ;;
-    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|gui|winterm|guikernel|desktop|files|gl|bt|video|links|ffneeds)
+    usbhot|usbaudio|input|audio|mixer|pty|fbmap|dtram|ramfb|lvgl|gui|winterm|guikernel|desktop|files|gl|bt|video|links|ffneeds|bigfile|share)
       case $kind in
         bt) { mkdir -p gen && cc -Wall -Werror -Ilibc -o gen/bt_test tools/bt_test.c && gen/bt_test && python3 tools/bt_test.py kernel8-shell.img; } > "$log" 2>&1 ;;
-        video|links|ffneeds) python3 tools/${kind}_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
+        video|links|ffneeds|bigfile|share) python3 tools/${kind}_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbhot) python3 tools/usb_hotplug_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         usbaudio) python3 tools/usbaudio_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;
         input) python3 tools/input_test.py ulix-shell.bin $DISK > "$log" 2>&1 ;;

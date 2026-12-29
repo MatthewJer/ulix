@@ -134,12 +134,13 @@ extern u64  alloc_frame (void);
 extern u64  alloc_frame_try (void);
 extern u64  new_user_l0 (void);
 extern void free_user_space (u64 l0_pa);
-extern int  map_page_in (u64 l0_pa, u64 va, u64 pa, u64 flags);
+extern int  map_page_in (u64 l0_pa, u64 va, u64 pa, u64 flags), map_lazy (u64 l0_pa, u64 va, u64 end, u64 flags);
 extern void sync_icache (void *p, u64 len);
 extern int  elf_load (u64 l0, unsigned ino, u64 *entry, u64 *image_end);
 extern int elf_linux, elf_phnum;                 // set by elf_load (see elf.c)
+extern u64 elf_entry, elf_interp_base;
 extern u64 elf_phdr_va;
-extern void linux_abi_fork (int old_as, int new_as);
+extern void linux_abi_fork (int old_as, int new_as), linux_forked (int parent, int child);
 extern unsigned char linux_abi_as[];             // linux_abi.c: 1 = the address space belongs to a program for musl
 extern unsigned minix_lookup (const char *path);
 extern int  minix_is_file (unsigned ino);
@@ -327,8 +328,38 @@ void arch_buffer_init (void) {
 the boot thread becomes thread 1, the idle thread of the book
 
 <<arch_thread.c: arch_threads_init>>=
+// The descriptors of a process. In the book they are part of the TCB (16 for each). With 1024 a TCB would fill more than a page of memory, and the scheduler, which
+// looks at all TCBs for zombies whenever it runs, would touch a thousand pages every time: swapping took nearly twice as long. So a TCB has only a pointer (the
+// Makefile changes the declaration) to a frame with the 1024 numbers. A process gets its frame from fork, and arch_threads_reap gives it back
+// (the book hands out the numbers in turn: a frame that stayed with its number would mean 4 MByte after a thousand programs).
+// The threads of a process have the same pointer. Kernel threads have no descriptors.
+static int *pfd_row[MAX_THREADS], no_files[MAX_PFD];
+typedef char assert_row_size[(MAX_PFD * sizeof (int) <= PAGE) ? 1 : -1];
+
+static int own_files (TCB *t) {                        // 0: no memory
+  int tid = t - thread_table;
+  if (!pfd_row[tid]) {
+    u64 pa = alloc_frame_try ();
+    if (!pa) return 0;
+    pfd_row[tid] = KVA (pa);
+  }
+  t->files = pfd_row[tid];
+  return 1;
+}
+
+// the process has ended: give its frame back, unless one of its threads is still on the way out
+static void reap_files (thread_id tid) {
+  for (thread_id t = 2; t < MAX_THREADS; t++)
+    if (thread_table[t].files == pfd_row[tid] && (thread_table[t].used || smp_running_elsewhere (t))) return;
+  for (thread_id t = 2; t < MAX_THREADS; t++)
+    if (thread_table[t].files == pfd_row[tid]) thread_table[t].files = no_files;
+  free_frame ((u64) pfd_row[tid] - (u64) KVA (0));
+  pfd_row[tid] = 0;
+}
+
 void arch_threads_init (void) {
-  for (int i = 0; i < MAX_THREADS; i++) { thread_table[i].used = false; }
+  for (int i = 0; i < MAX_PFD; i++) no_files[i] = -1;
+  for (int i = 0; i < MAX_THREADS; i++) { thread_table[i].used = false;  thread_table[i].files = no_files; }
   thread_table[0].prev = 0;
   thread_table[0].next = 0;
   address_spaces[1].status = AS_USED;          // address space 1 = the kernel (no user pages)
@@ -424,12 +455,12 @@ static int create_thread (thread_id tid, void (*entry)(void *), void *arg, const
 
   TCB *t = &thread_table[tid];
   memset (t, 0, sizeof (TCB));
+  t->files = no_files;
   t->used = true;
   t->tid = t->pid = tid;
   t->ppid = 1;                                 // children of the idle thread are not waited for
   t->addr_space = 1;
   t->new = false;
-  for (int i = 0; i < MAX_PFD; i++) t->files[i] = -1;       // (0 would be a valid global descriptor, which exit () closes)
   for (int i = 0; name[i] && i < 10; i++) t->cmdline[i] = name[i];
   u64 flags = irq_save ();
   add_to_ready_queue (tid);
@@ -448,6 +479,7 @@ int arch_threads_reap (void) {
   arch_swap_shrink ();                         // (reap is called where the process may wait for the disk)
   u64 flags = irq_save ();
   for (thread_id tid = 2; tid < MAX_THREADS; tid++) {
+    if (pfd_row[tid] && !thread_table[tid].used) reap_files (tid);
     if (kstack_pa[tid] && !thread_table[tid].used && !smp_running_elsewhere (tid)) {
       // a process killed by another one (u_kill) never ran syscall_exit: free its address space here
       addr_space_id as = kstack_as[tid];
@@ -471,7 +503,7 @@ Processes: address spaces, fork, exec, first process, system calls
 =====================================================================================
 
 <<arch_thread.c: USER_STACK_TOP>>=
-#define USER_STACK_TOP    0x80000000UL
+#define USER_STACK_TOP    USER_LOW_END
 #define USER_STACK_PAGES  4
 typedef char assert_context_size[(sizeof (context_t) == 288) ? 1 : -1];   // must match vectors.S
 
@@ -533,8 +565,8 @@ static int clone_level (u64 old_pa, u64 new_l0, int lvl, u64 va_prefix) {
       if (page_in (current_as, va >> 12) != 0) return -1;
       e = t[i];
     }
-    if (lvl == 3 && (e & PTE_LAZY)) {                             // no frame yet: the child gets the same empty entry
-      if (map_page_in (new_l0, va, 0, e) != 0) return -1;
+    if (e & PTE_LAZY) {                                           // addresses without memory (one page, or a big range): the child gets the same
+      if (map_lazy (new_l0, va, va + (1UL @<< (39 - 9 * lvl)), e) != 0) return -1;
       continue;
     }
     if (!(e & PTE_VALID)) continue;
@@ -628,39 +660,50 @@ static int map_sigpage (u64 l0) {
 
 extern int random_get (void *buf, int n);             // random.c
 extern const char *linux_exec_env (int *count, int *len);        // linux_abi.c
+extern int linux_exec_env_copy (void);
 static u64 build_linux_stack (byte *page, u64 base, u64 sp, int argc, u64 *ptrs);
-static u64 build_user_stack (u64 l0, int argc, char **argv, int musl_abi) {
-  u64 top_pa = 0;
-  if (map_sigpage (l0) != 0) return 0;
-  for (int i = 1; i <= USER_STACK_PAGES; i++) {
-    u64 pa = alloc_frame_try ();
-    if (!pa) return 0;
-    if (i == 1) top_pa = pa;
-    if (map_page_in (l0, USER_STACK_TOP - i * PAGE, pa, PAGE_URW) != 0) return 0;
-  }
-  byte *page = KVA (top_pa);
+// The start of a program: its arguments, its environment and the pointers to them. They are put together in start_area, which looks like the top of the stack,
+// and copied into the pages of the new stack at the end. (Under exec_lock, so one area is enough.)
+#define START_BYTES (128 * 1024)
+#define START_COUNT 1024                                 // arguments, and as many variables of the environment
+#define START_TEXT  (48 * 1024)                          // bytes of arguments, and as many of the environment
+static byte start_area[START_BYTES];
+static u64 start_ptrs[START_COUNT + 1];
+
+static u64 build_user_stack (u64 l0, int argc, char **argv, int musl_abi, u64 *stacksize) {
+  byte *page = start_area;
+  memset (page, 0, START_BYTES);                         // (nothing of another program stays between the strings)
   // Leave some room above the strings: programs like ls append characters to their argv strings
   // (the x86 kernel puts the arguments 512 bytes below the top of the stack, too).
-  u64 base = USER_STACK_TOP - PAGE, sp = USER_STACK_TOP - 512, ptrs[16];
-  if (argc > 15) argc = 15;
+  u64 base = USER_STACK_TOP - START_BYTES, sp = USER_STACK_TOP - 512, *ptrs = start_ptrs;
   for (int i = argc - 1; i >= 0; i--) {
     int len = strlen (argv[i]) + 1;
     sp -= len;
-    if (sp < base + 512) return 0;                       // arguments too long
     memcpy (page + (sp - base), argv[i], len);
     ptrs[i] = sp;
   }
-  if (musl_abi) return build_linux_stack (page, base, sp, argc, ptrs);
-  sp &= ~15UL;
-  sp -= ((argc + 1) * 8 + 15) & ~15UL;
-  u64 *av = (u64 *)(page + (sp - base));
-  for (int i = 0; i < argc; i++) av[i] = ptrs[i];
-  av[argc] = 0;
-  u64 argv_va = sp;
-  sp -= 16;
-  u64 *top = (u64 *)(page + (sp - base));
-  top[0] = argc;
-  top[1] = argv_va;
+  if (musl_abi) sp = build_linux_stack (page, base, sp, argc, ptrs);
+  else {
+    sp &= ~15UL;
+    sp -= ((argc + 1) * 8 + 15) & ~15UL;
+    u64 *av = (u64 *)(page + (sp - base));
+    for (int i = 0; i < argc; i++) av[i] = ptrs[i];
+    av[argc] = 0;
+    u64 argv_va = sp;
+    sp -= 16;
+    u64 *top = (u64 *)(page + (sp - base));
+    top[0] = argc;
+    top[1] = argv_va;
+  }
+  if (map_sigpage (l0) != 0) return 0;
+  int used = (USER_STACK_TOP - sp + PAGE - 1) / PAGE;
+  for (int i = 1; i < used + USER_STACK_PAGES; i++) {    // the start is on one page as a rule, then the stack has USER_STACK_PAGES pages
+    u64 pa = alloc_frame_try ();
+    if (!pa) return 0;
+    if (i <= used) memcpy (KVA (pa), start_area + START_BYTES - i * PAGE, PAGE);
+    if (map_page_in (l0, USER_STACK_TOP - i * PAGE, pa, PAGE_URW) != 0) return 0;
+  }
+  *stacksize = (used + USER_STACK_PAGES - 1) * PAGE;
   return sp;
 }
 
@@ -672,13 +715,18 @@ reads it from there: at the stack pointer the number of arguments, then the [[ar
 [[environ]] pointers and a null pointer, and then the \emph{auxiliary vector}: pairs of (type, value) that end with a pair of type
 zero. musl needs from it the page size, the address of the program headers (to find the thread-local storage segment) and
 sixteen random bytes (for the stack protector canary). The random bytes come from the hardware generator (\texttt{random\_get}, issue \#45);
-on a machine without one the cycle counter is used, which is enough for a canary but not for cryptography. The environment holds one string, [[PATH]].
+on a machine without one the cycle counter is used, which is enough for a canary but not for cryptography. The environment is the one that was given to \texttt{execve}.
+
+A program may get 1024 arguments with 48~KByte of text, and an environment of the same size. More is an error (\texttt{E2BIG}). There was a time when a program got its first fifteen arguments
+and the others were dropped without a word; a test of Firefox' JavaScript engine, whose last argument was missing, showed it.
 
 <<arch_thread.c: build_linux_stack>>=
 #define AT_PHDR    3
 #define AT_PHENT   4
 #define AT_PHNUM   5
 #define AT_PAGESZ  6
+#define AT_BASE    7                                    // where the dynamic linker is, and where the program begins: for the dynamic linker
+#define AT_ENTRY   9
 #define AT_RANDOM 25
 
 static u64 build_linux_stack (byte *page, u64 base, u64 sp, int argc, u64 *ptrs) {
@@ -686,10 +734,10 @@ static u64 build_linux_stack (byte *page, u64 base, u64 sp, int argc, u64 *ptrs)
   int envn, envlen;
   const char *env = linux_exec_env (&envn, &envlen);       // the environment of execve; a program that the kernel starts gets PATH, TERM and HOME
   if (envn < 0) { env = env0;  envn = 3;  envlen = sizeof env0; }
-  if (envlen > 1200 || envn > 24) return 0;
   sp -= envlen;
   memcpy (page + (sp - base), env, envlen);
-  u64 envp[24], env_va = sp;
+  static u64 envp[START_COUNT];
+  u64 env_va = sp;
   for (int i = 0, off = 0; i < envn; i++) { envp[i] = env_va + off;  off += strlen (env + off) + 1; }
   sp -= 16;                                              // sixteen random bytes
   u64 rnd_va = sp, t;
@@ -697,10 +745,9 @@ static u64 build_linux_stack (byte *page, u64 base, u64 sp, int argc, u64 *ptrs)
     __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (t));
     for (int i = 0; i < 16; i++) { t = t * 6364136223846793005UL + 1442695040888963407UL; page[sp - base + i] = t >> 56; }
   }
-  u64 auxv[] = { AT_PHDR, elf_phdr_va, AT_PHENT, 56, AT_PHNUM, elf_phnum, AT_PAGESZ, PAGE, AT_RANDOM, rnd_va, 0, 0 };
+  u64 auxv[] = { AT_PHDR, elf_phdr_va, AT_PHENT, 56, AT_PHNUM, elf_phnum, AT_PAGESZ, PAGE, AT_RANDOM, rnd_va, AT_BASE, elf_interp_base, AT_ENTRY, elf_entry, 0, 0 };
   int words = 1 + (argc + 1) + (envn + 1) + sizeof auxv / 8;      // argc, argv and its null, environ and its null, auxv
   sp = (sp - words * 8) & ~15UL;
-  if (sp < base + 64) return 0;
   u64 *w = (u64 *)(page + (sp - base));
   *w++ = argc;
   for (int i = 0; i < argc; i++) *w++ = ptrs[i];
@@ -764,6 +811,7 @@ static int kstack_for_process (thread_id tid, const context_t *frame, int owns_a
 static void tcb_init_process (TCB *t, thread_id tid, thread_id ppid, const char *name) {
   addr_space_id as = t->addr_space;
   memset (t, 0, sizeof (TCB));
+  if (!own_files (t)) { printf ("out of memory (no frame for the descriptors of a process)\n"); for (;;) ; }
   t->used = true;
   t->addr_space = as;
   t->tid = t->pid = tid;
@@ -877,7 +925,13 @@ int u_fork (context_t *r) {
 
   TCB *t_old = &thread_table[old_tid];
   TCB *t_new = &thread_table[new_tid];
+  t_new->state = TSTATE_FORK;             // own_files may wait for the disk, and others run meanwhile. The entry must not look like the process that had
+  t_new->pid   = new_tid;                 // this number before: the parent of that one would find a child in wait () that is not its own
+  t_new->ppid  = old_tid;
+  if (!own_files (t_new)) { t_new->used = false;  destroy_address_space (new_as);  return -1; }
+  int *files = t_new->files;
   *t_new = *t_old;                        // copy the complete TCB, then fix it up (like the book)
+  t_new->files      = files;              // (its own descriptors: filled below)
   t_new->used       = true;
   t_new->state      = TSTATE_FORK;
   t_new->tid        = new_tid;
@@ -898,6 +952,7 @@ int u_fork (context_t *r) {
     destroy_address_space (new_as);
     return -1;
   }
+  linux_forked (t_old->pid, new_tid);
   linux_abi_fork (old_as, new_as);                       // the child speaks the same system call interface
   kctx_user_state_copy_live (&kctx[new_tid]);            // and starts with the thread pointer and FP registers of the parent
   add_to_ready_queue (new_tid);           // state becomes READY
@@ -920,6 +975,7 @@ static int exec_locked_enter (void) {
 static void exec_locked_leave (int locked) { if (locked) mutex_unlock (exec_lock); }
 
 static int u_execv_loading (char *filename, char *const argv[], memaddress *newstack);
+char exec_too_big[MAX_THREADS];                        // the reason of a failed execv: too many arguments, or they are too long (linux_abi.c reports E2BIG)
 int u_execv (char *filename, char *const argv[], memaddress *newstack) {
   int l = exec_locked_enter ();
   int r = u_execv_loading (filename, argv, newstack);
@@ -928,12 +984,13 @@ int u_execv (char *filename, char *const argv[], memaddress *newstack) {
 }
 
 static int u_execv_loading (char *filename, char *const argv[], memaddress *newstack) {
-  static char kargs[2048];
-  char *kargv[16];
+  static char kargs[START_TEXT];
+  static char *kargv[START_COUNT];
   int argc = 0, pos = 0;
-  for (; argv && argv[argc] && argc < 15; argc++) {      // argv lives in the old address space
+  if (linux_exec_env_copy () != 0) return -1;            // argv and the environment live in the old address space
+  for (; argv && argv[argc]; argc++) {
     int len = strlen (argv[argc]) + 1;
-    if (pos + len > (int)sizeof kargs) return -1;
+    if (argc == START_COUNT || pos + len > (int)sizeof kargs) { exec_too_big[current_task] = 1;  return -1; }
     memcpy (kargs + pos, argv[argc], len);
     kargv[argc] = kargs + pos;
     pos += len;
@@ -946,17 +1003,17 @@ static int u_execv_loading (char *filename, char *const argv[], memaddress *news
     if (!ino || !minix_is_file (ino)) return -1;
   }
 
-  u64 nl0 = new_user_l0 (), entry, image_end;
+  u64 nl0 = new_user_l0 (), entry, image_end, stacksize;
   if (!nl0) return -1;
   if (elf_load (nl0, ino, &entry, &image_end) != 0) { free_user_space (nl0); return -1; }
-  u64 sp = build_user_stack (nl0, argc, kargv, elf_linux);
+  u64 sp = build_user_stack (nl0, argc, kargv, elf_linux, &stacksize);
   if (!sp) { free_user_space (nl0); return -1; }
 
   arch_swap_wait_evicting (current_as);                  // (the swapper may be writing a page of the old program: its tables must stay until it is done)
   u64 old = as_l0[current_as];                           // from here on there is no way back
   as_l0[current_as] = nl0;
   linux_abi_as[current_as] = elf_linux;                  // the new program may speak the other system call interface
-  address_spaces[current_as].stacksize = USER_STACK_PAGES * PAGE;       // a new program starts with a small stack
+  address_spaces[current_as].stacksize = stacksize;      // a new program starts with a small stack
   address_spaces[current_as].memstart = 0x400000;
   address_spaces[current_as].memend   = image_end;      // the program break starts behind the image
   if (address_spaces[current_as].refcount > 1) smp_stop_others ();   // threads of this program on other CPUs must leave user mode first
@@ -983,13 +1040,15 @@ int arch_start_user (const char *path, int argc, char **argv) {
 static int arch_start_user_loading (const char *path, int argc, char **argv) {
   unsigned ino = minix_lookup (path);
   if (!ino || !minix_is_file (ino)) { printf ("exec: %s: no such file\n", path); return -1; }
+  linux_exec_env_copy ();                 // (no environment: the default one)
   int as = as_alloc ();
   if (as == -1) return -1;
-  u64 l0 = new_user_l0 (), entry, image_end = 0;
+  u64 l0 = new_user_l0 (), entry, image_end = 0, stacksize = USER_STACK_PAGES * PAGE;
   if (!l0) { destroy_address_space (as); return -1; }
   as_l0[as] = l0;
   u64 sp = 0;
-  if (elf_load (l0, ino, &entry, &image_end) == 0) sp = build_user_stack (l0, argc, argv, elf_linux);
+  if (elf_load (l0, ino, &entry, &image_end) == 0) sp = build_user_stack (l0, argc, argv, elf_linux, &stacksize);
+  address_spaces[as].stacksize = stacksize;
   address_spaces[as].memstart = 0x400000;
   address_spaces[as].memend   = image_end;
   linux_abi_as[as] = elf_linux;
@@ -1199,7 +1258,7 @@ void arch_linux_exit (context_t *r, int code, int group) {
 
 // called when a thread returns to user mode (arch_signal_check): if another thread called exit_group, this one ends too
 void arch_check_dying (context_t *f) {
-  if (!as_dying[current_as] || f->elr >= 0x80000000UL) return;
+  if (!as_dying[current_as] || f->elr >= USER_END) return;
   TCB *t = &thread_table[current_task];
   if (t->pid == current_task) main_thread_ends_process (f, as_exit_code[current_as]);
   thread_clear_tid ();
@@ -1284,6 +1343,7 @@ a user process did something illegal: end it like exit(-1) does
 <<arch_thread.c: book_user_fault>>=
 void book_user_fault (void *frame) {
   context_t *r = frame;
+  if (linux_abi_as[current_as] && address_spaces[current_as].refcount > 1) arch_linux_exit (r, -1, 1);   // one thread of several: the whole program ends (the others would wait for it for ever)
   r->ebx = (unsigned long)-1;                                       // (wait4 reports this exit code as SIGSEGV)
   if (thread_table[current_task].pid == current_task) linux_process_ended (current_task);
   syscall_exit (r);
@@ -1414,13 +1474,23 @@ small trampoline page that calls sigreturn, which restores the frame.
 <<arch_thread.c: arch_signal_check>>=
 extern u64 user_to_phys (u64 va, int write);
 
-// What is saved on the user stack for a signal: the interrupted registers, the floating point and SIMD registers (a
-// handler written for musl uses them, e.g. in memcpy and printf) and, for a program of musl, a small siginfo.
-struct sigframe { context_t ctx; u64 fpcr, fpsr, v[64]; u64 siginfo[16]; u64 oldmask; };    // (oldmask: the blocked signals that sigreturn brings back)
+// What is saved on the user stack for a signal: a siginfo, and the interrupted state in the layout of struct ucontext of Linux/AArch64. A handler of musl gets
+// the addresses of both. It may \emph{change} the saved state, and the program goes on with the changed registers: a JavaScript engine lets a bad access of WebAssembly
+// fault, and its handler sets the program counter to the code that reports the error.
+struct sigframe {
+  u64 siginfo[16];
+  u64 uc_flags, uc_link, ss_sp, ss_flags, ss_size, sigmask[16], pad1;         // struct ucontext starts here (sigmask: the blocked signals that sigreturn brings back)
+  u64 fault_address, regs[31], sp, pc, pstate, pad2;                          // its uc_mcontext
+  unsigned int fp_magic, fp_size, fpsr, fpcr;  u64 v[64];                            // the floating point and SIMD registers (a handler uses them, e.g. in memcpy and printf)
+  u64 end[2];                                                                 // no more records behind this one
+};
+#define FPSIMD_MAGIC 0x46508001
 
 static void fp_save (struct sigframe *sf) {
-  __asm__ volatile ("mrs %0, fpcr" : "=r" (sf->fpcr));
-  __asm__ volatile ("mrs %0, fpsr" : "=r" (sf->fpsr));
+  u64 r;
+  __asm__ volatile ("mrs %0, fpcr" : "=r" (r));  sf->fpcr = r;
+  __asm__ volatile ("mrs %0, fpsr" : "=r" (r));  sf->fpsr = r;
+  sf->fp_magic = FPSIMD_MAGIC;  sf->fp_size = 528;  sf->end[0] = sf->end[1] = 0;
   u64 *v = sf->v;
   __asm__ volatile ("stp q0, q1, [%0, #0]; stp q2, q3, [%0, #32]; stp q4, q5, [%0, #64]; stp q6, q7, [%0, #96]\n"
                     "stp q8, q9, [%0, #128]; stp q10, q11, [%0, #160]; stp q12, q13, [%0, #192]; stp q14, q15, [%0, #224]\n"
@@ -1436,8 +1506,8 @@ static void fp_load (struct sigframe *sf) {
                     "ldp q16, q17, [%0, #256]; ldp q18, q19, [%0, #288]; ldp q20, q21, [%0, #320]; ldp q22, q23, [%0, #352]\n"
                     "ldp q24, q25, [%0, #384]; ldp q26, q27, [%0, #416]; ldp q28, q29, [%0, #448]; ldp q30, q31, [%0, #480]"
                     :: "r" (v) : "memory");
-  __asm__ volatile ("msr fpcr, %0" :: "r" (sf->fpcr));
-  __asm__ volatile ("msr fpsr, %0" :: "r" (sf->fpsr));
+  __asm__ volatile ("msr fpcr, %0" :: "r" ((u64) sf->fpcr));
+  __asm__ volatile ("msr fpsr, %0" :: "r" ((u64) sf->fpsr));
 }
 
 static u64 fault_code, fault_addr;                                   // si_code and si_addr of the SIGSEGV that arch_fault_signal delivers, else 0 (under the kernel lock)
@@ -1447,6 +1517,8 @@ extern int linux_signal_number (int signo);
 extern u64 linux_signal_restorer (void);
 extern u64 linux_signal_altstack (int signo, u64 sp);
 extern unsigned long linux_signal_block_mask (int signo), linux_signal_old_mask (void);
+extern u64 linux_mask_out (unsigned long mask);                   // the book's mask as a program of musl knows it, and back
+extern unsigned long linux_mask_in (u64 mask);
 extern int signal_ends_process (TCB *t, int signo);               // pipes.c
 extern void arch_linux_exit (context_t *r, int code, int group);
 #define EXIT_SIGNALED 0x10000                                        // exitcode of a process that a signal ended: this value plus the Linux signal number (see wait4)
@@ -1464,7 +1536,7 @@ void arch_note_user_state (context_t *f, int from_user) {
 void arch_signal_check (context_t *f) {
   arch_check_dying (f);                                             // exit_group of another thread
   TCB *t = &thread_table[current_task];
-  if (!t->sig_pending || f->elr >= 0x80000000UL) return;            // nothing pending / not in user mode
+  if (!t->sig_pending || f->elr >= USER_END) return;            // nothing pending / not in user mode
   for (int signo = 0; signo < 32; signo++) {
     if (!(t->sig_pending & (1UL @<< signo))) continue;
     if (t->sig_blocked & (1U @<< signo)) continue;                  // blocked (sigprocmask): stays pending until unblocked
@@ -1485,19 +1557,20 @@ void arch_signal_check (context_t *f) {
       syscall_exit (f);                                             // does not return
     }
     struct sigframe *sf = (struct sigframe *)sp;
-    sf->ctx = *f;                                                   // save the interrupted state
-    sf->oldmask = linux_abi_as[current_as] ? linux_signal_old_mask () : t->sig_blocked;
+    memset (sf, 0, sizeof *sf);
+    memcpy (sf->regs, f, sizeof sf->regs);                          // save the interrupted state
+    sf->sp = f->sp_el0;  sf->pc = f->elr;  sf->pstate = f->spsr;
+    if (linux_abi_as[current_as]) sf->sigmask[0] = linux_mask_out (linux_signal_old_mask ());
     if (linux_abi_as[current_as]) t->sig_blocked |= linux_signal_block_mask (signo);     // the handler runs with its sa_mask and the signal itself blocked
     fp_save (sf);
     int no = linux_signal_number (signo);                           // (the number the program knows)
-    for (int i = 0; i < 16; i++) sf->siginfo[i] = 0;
     sf->siginfo[0] = no;                                            // si_signo; the rest stays 0, except for a memory fault:
     sf->siginfo[1] = fault_code;                                    // si_code
-    sf->siginfo[2] = fault_addr;                                    // si_addr
+    sf->siginfo[2] = sf->fault_address = fault_addr;                // si_addr
     f->elr    = (u64)h;
     f->eax    = no;                                                 // x0: argument of the handler
     f->x1     = (u64)sf->siginfo;                                   // x1, x2: for handlers of musl with SA_SIGINFO
-    f->x2     = 0;
+    f->x2     = (u64)&sf->uc_flags;
     f->x30    = ret;                                                // the handler returns to the trampoline
     f->sp_el0 = sp;
     return;                                                         // one signal at a time
@@ -1505,16 +1578,16 @@ void arch_signal_check (context_t *f) {
 }
 
 @
-A program for musl can catch its own memory faults: with a handler for \texttt{SIGSEGV} the fault becomes a signal, whose \texttt{siginfo} says where it happened, and when the handler returns the access is repeated. A JavaScript engine works like that:
-it lets a read beyond the end of an array fault instead of checking every index. Without a handler (or if the handler itself faults, because the signal is blocked then) the process ends, as before.
+A program for musl can catch its own mistakes: with a handler for \texttt{SIGSEGV} the fault becomes a signal, whose \texttt{siginfo} says where it happened, and when the handler returns the access is repeated. A JavaScript engine works like that:
+it lets a read beyond the end of an array fault instead of checking every index. An undefined instruction is the signal \texttt{SIGILL} in the same way; the code that the engine makes of a WebAssembly module ends with one when it finds an error. Without a handler (or if the handler itself faults, because the signal is blocked then) the process ends, as before.
 
 <<arch_thread.c: arch_signal_check>>=
-int arch_fault_signal (context_t *f, u64 va, int mapped) {           // 1: the handler runs next; 0: there is none
+int arch_fault_signal (context_t *f, int signo, int code, u64 va) {  // 1: the handler runs next; 0: there is none
   TCB *t = &thread_table[current_task];
-  sighandler_t h = t->sighandlers[SIGSEGV];
-  if (!linux_abi_as[current_as] || h == SIG_DFL || h == SIG_IGN || (t->sig_blocked & (1U @<< SIGSEGV))) return 0;
-  unsigned long others = __atomic_exchange_n (&t->sig_pending, 1UL @<< SIGSEGV, __ATOMIC_SEQ_CST);        // this signal first: it belongs to the instruction at f->elr
-  fault_code = mapped ? 2 : 1;  fault_addr = va;                     // SEGV_ACCERR, SEGV_MAPERR
+  sighandler_t h = t->sighandlers[signo];
+  if (!linux_abi_as[current_as] || h == SIG_DFL || h == SIG_IGN || (t->sig_blocked & (1U @<< signo))) return 0;
+  unsigned long others = __atomic_exchange_n (&t->sig_pending, 1UL @<< signo, __ATOMIC_SEQ_CST);          // this signal first: it belongs to the instruction at f->elr
+  fault_code = code;  fault_addr = va;
   arch_signal_check (f);
   fault_code = fault_addr = 0;
   __atomic_fetch_or (&t->sig_pending, others, __ATOMIC_SEQ_CST);
@@ -1532,11 +1605,13 @@ void syscall_sigreturn (context_t *r) {
     syscall_exit (r);
   }
   struct sigframe *sf = (struct sigframe *)sp;
-  context_t saved = sf->ctx;
-  fp_load (sf);
-  saved.spsr = r->spsr;                                             // the saved state must stay EL0t
-  if (linux_abi_as[current_as]) thread_table[current_task].sig_blocked = sf->oldmask & ~((1UL << 9) | (1UL << 17));   // (SIGKILL and SIGSTOP cannot be blocked)
-  if (saved.elr >= 0x80000000UL) saved.elr = 0, saved.ebx = (unsigned long)-1;
+  context_t saved = *r;
+  memcpy (&saved, sf->regs, sizeof sf->regs);
+  saved.sp_el0 = sf->sp;  saved.elr = sf->pc;
+  if (sf->fp_magic == FPSIMD_MAGIC) fp_load (sf);
+  saved.spsr = (r->spsr & ~0xf0000000UL) | (sf->pstate & 0xf0000000UL);       // only the condition flags: the state must stay EL0t
+  if (linux_abi_as[current_as]) thread_table[current_task].sig_blocked = linux_mask_in (sf->sigmask[0]);
+  if (saved.elr >= USER_END) saved.elr = 0, saved.ebx = (unsigned long)-1;
   *r = saved;
 }
 
@@ -1959,9 +2034,9 @@ void random_init (void);                       // random.c: called once at boot 
 
 // user address space layout (TTBR0)
 #define USER_CODE       0x00400000UL
-#define USER_STACK_TOP  0x80000000UL
+#define USER_STACK_TOP  USER_LOW_END
 #define USER_MIN        0x00400000UL
-#define USER_MAX        0x80000000UL
+#define USER_MAX        USER_END
 
 #include "arch_pte.h"
 
@@ -2066,10 +2141,18 @@ struct phdr {
 };
 
 #define PT_LOAD   1
+#define PT_INTERP 3
+#define INTERP_NAME 128                                // the longest name of a dynamic linker
 #define PF_X      1
 #define PF_W      2
 #define EM_AARCH64 183
 #define USER_LOAD_MAX (USER_STACK_TOP - 0x10000)       // keep 64 KByte of room for the stack
+
+#define DYN_BASE     USER_MIN                              // where a position independent program goes
+#define INTERP_BASE  0x7B000000UL                          // and its dynamic linker: between the mappings of mmap and the stack
+
+extern u32 minix_lookup (const char *path);
+extern int minix_is_file (u32 ino), fs_real_name (const char *path, char *out);
 
 static int fail (const char *why) { printf ("exec: %s\n", why); return -1; }
 
@@ -2083,6 +2166,7 @@ program headers are in memory (the auxiliary vector entry [[AT_PHDR]]).
 int elf_linux;                                         // 1: the program uses the Linux system call interface
 u64 elf_phdr_va;                                       // address of the program header table in the loaded image (0: unknown)
 int elf_phnum;
+u64 elf_entry, elf_interp_base;                        // the entry point of the program itself, and where its dynamic linker was loaded (0: there is none)
 
 @
 The loader copies a segment page by page into frames that are far apart in memory, so a request of the device cannot go
@@ -2110,12 +2194,33 @@ static long window_read (u32 ino, u32 offset, void *dst, u32 n) {
 }
 
 @
-returns 0 and the entry point on success; on failure the caller frees the address space
+\paragraph{Programs with shared libraries.} A program that is linked with shared libraries does not start by itself. Its header names an \emph{interpreter} ([[PT_INTERP]]), the dynamic linker. The kernel loads both into the
+address space and starts the dynamic linker, which finds the program through the auxiliary vector, loads the libraries with \texttt{mmap}, connects all the references and jumps to the entry point of the
+program. For musl the dynamic linker and the C library are the same file, [[/lib/ld-musl-aarch64.so.1]]. Shared libraries (and most programs today) are \emph{position independent} ([[ET_DYN]]): their addresses count from 0, and the
+loader adds the address where it puts them. That address is the same every time here; Linux chooses it at random, to make attacks harder.
+
+[[load_image]] loads one file. It returns 0, the entry point and the end of the image; on failure the caller frees the address space.
+
+Code and constants are never written, so all programs that run the same file use the same frames (section~\ref{sec:memory:filepages}). [[file_frame]] gets one page of them: the frame that another program
+has, or a new one that is read from the disk. A segment begins somewhere in a page; the bytes of the file before it and behind it in that page are mapped, too, which does no harm.
 
 <<elf.c: elf_load>>=
-int elf_load (u64 l0, u32 ino, u64 *entry, u64 *image_end) {
+extern u64 file_page_find (int device, unsigned ino, unsigned page), file_page_add (u64 pa, int device, unsigned ino, unsigned page, unsigned changes);      // mmu.c
+extern unsigned file_page_changes (unsigned ino);
+#define ROOT_DEVICE 0x300                              // DEV_HDA, the disk that minix_read reads
+
+static u64 file_frame (u32 ino, u32 offset, u32 size, unsigned changes) {
+  u64 pa = file_page_find (ROOT_DEVICE, ino, offset / PAGE_SIZE);
+  if (pa || !(pa = alloc_frame_try ())) return pa;
+  u32 n = size - offset < PAGE_SIZE ? size - offset : PAGE_SIZE;
+  if (window_read (ino, offset, KVA (pa), n) != (long) n) { free_frame (pa);  return 0; }
+  return file_page_add (pa, ROOT_DEVICE, ino, offset / PAGE_SIZE, changes);
+}
+
+static int load_image (u64 l0, u32 ino, u64 dyn_base, u64 *entry, u64 *image_end, char *interp) {
   static struct ehdr eh __attribute__ ((aligned (16)));
   static struct phdr ph __attribute__ ((aligned (16)));
+  unsigned changes = file_page_changes (ino);            // (before anything is read)
   u32 fsize = minix_size (ino);
   window_len = 0;
 
@@ -2124,22 +2229,27 @@ int elf_load (u64 l0, u32 ino, u64 *entry, u64 *image_end) {
                                                          return fail ("not an ELF file");
   if (eh.ident[4] != 2 || eh.ident[5] != 1)              return fail ("not a 64-bit little-endian ELF");
   if (eh.machine != EM_AARCH64)                          return fail ("not an AArch64 executable");
-  if (eh.type != 2)                                      return fail ("not a static executable (ET_EXEC)");
-  if (eh.phentsize != sizeof ph || eh.phnum == 0 || eh.phnum > 8)
+  if (eh.type != 2 && eh.type != 3)                      return fail ("not a program (ET_EXEC or ET_DYN)");
+  if (eh.phentsize != sizeof ph || eh.phnum == 0 || eh.phnum > 16)
                                                          return fail ("bad program header table");
 
   int entry_ok = 0;
-  u64 end = 0;
+  u64 end = 0, base = eh.type == 3 ? dyn_base : 0;
+  interp[0] = 0;
   elf_linux = (eh.ident[7] == ELFOSABI_LINUX);
   elf_phdr_va = 0;
   elf_phnum = eh.phnum;
   for (int i = 0; i < eh.phnum; i++) {
     if (minix_read (ino, eh.phoff + i * sizeof ph, &ph, sizeof ph) != sizeof ph)
                                                          return fail ("cannot read program header");
+    if (ph.type == PT_INTERP && (ph.filesz == 0 || ph.filesz > INTERP_NAME || minix_read (ino, ph.offset, interp, ph.filesz) != (long) ph.filesz || interp[ph.filesz - 1]))
+                                                         return fail ("bad name of the interpreter");
     if (ph.type != PT_LOAD) continue;
     if (ph.memsz == 0) continue;
     if (ph.filesz > ph.memsz || ph.offset + ph.filesz > fsize)
                                                          return fail ("segment exceeds the file");
+    if (ph.vaddr > USER_LOAD_MAX)                        return fail ("segment outside the user address range");
+    ph.vaddr += base;
     if (ph.vaddr < USER_MIN || ph.vaddr + ph.memsz > USER_LOAD_MAX || ph.vaddr + ph.memsz < ph.vaddr)
                                                          return fail ("segment outside the user address range");
     if ((ph.flags & PF_W) && (ph.flags & PF_X))          return fail ("segment is writable and executable");
@@ -2149,7 +2259,15 @@ int elf_load (u64 l0, u32 ino, u64 *entry, u64 *image_end) {
     u64 flags = (ph.flags & PF_X) ? PAGE_URX : (ph.flags & PF_W) ? PAGE_URW : PAGE_URO;
     u64 seg_end = ph.vaddr + ph.memsz, file_end = ph.vaddr + ph.filesz;
     if (seg_end > end) end = seg_end;
+    int whole_pages = !(ph.flags & PF_W) && ph.filesz == ph.memsz && ((ph.vaddr - ph.offset) & (PAGE_SIZE - 1)) == 0;
     for (u64 p = ph.vaddr & ~(PAGE_SIZE - 1); p < seg_end; p += PAGE_SIZE) {
+      if (whole_pages) {                                 // code and constants: the page of the file as it is, one copy for all programs
+        u64 pa = file_frame (ino, ph.offset + p - ph.vaddr, fsize, changes);
+        if (!pa) return fail ("no memory for a segment, or read error");
+        if (map_page_in (l0, p, pa, flags) != 0) { free_frame (pa); return fail ("segments overlap"); }
+        if (ph.flags & PF_X) sync_icache (KVA (pa), PAGE_SIZE);
+        continue;
+      }
       u64 pa = alloc_frame_try ();                       // comes zeroed: this is the .bss part
       if (!pa) return fail ("out of memory");
       u64 a = p > ph.vaddr ? p : ph.vaddr;               // file bytes that land in this page
@@ -2161,11 +2279,29 @@ int elf_load (u64 l0, u32 ino, u64 *entry, u64 *image_end) {
       if (map_page_in (l0, p, pa, flags) != 0) { free_frame (pa); return fail ("segments overlap"); }
       if (ph.flags & PF_X) sync_icache (KVA (pa), PAGE_SIZE);
     }
-    if ((ph.flags & PF_X) && eh.entry >= ph.vaddr && eh.entry < seg_end) entry_ok = 1;
+    if ((ph.flags & PF_X) && eh.entry + base >= ph.vaddr && eh.entry + base < seg_end) entry_ok = 1;
   }
   if (!entry_ok) return fail ("entry point is not in an executable segment");
-  *entry = eh.entry;
+  *entry = eh.entry + base;
   *image_end = end;
+  return 0;
+}
+
+
+int elf_load (u64 l0, u32 ino, u64 *entry, u64 *image_end) {      // the program, and its dynamic linker if it wants one
+  static char interp[INTERP_NAME], real[256], none[INTERP_NAME];
+  elf_interp_base = 0;
+  if (load_image (l0, ino, DYN_BASE, entry, image_end, interp) != 0) return -1;
+  elf_entry = *entry;
+  if (!interp[0]) return 0;
+  u64 phdr = elf_phdr_va, end;                         // (what belongs to the program must not be overwritten)
+  int phnum = elf_phnum, is_linux = elf_linux;
+  if (*image_end > INTERP_BASE || fs_real_name (interp, real) != 0) return fail ("the dynamic linker of the program is missing");
+  u32 lib = minix_lookup (real);
+  if (!lib || !minix_is_file (lib)) return fail ("the dynamic linker of the program is missing");
+  if (load_image (l0, lib, INTERP_BASE, entry, &end, none) != 0) return -1;
+  elf_interp_base = INTERP_BASE;
+  elf_phdr_va = phdr;  elf_phnum = phnum;  elf_linux = is_linux;
   return 0;
 }
 
@@ -2174,7 +2310,7 @@ int elf_load (u64 l0, u32 ino, u64 *entry, u64 *image_end) {
 \label{src:minixfs.c}
 
 The same on-disk format as the [[x86]] Ulix images (bin-build/[[minixdata.img]]):
-1 KByte zones, 64-byte v2 inodes, 7 direct + 1 indirect + 1 double indirect zone.
+1 KByte zones, 64-byte v2 inodes, 7 direct + 1 indirect + 1 double indirect + 1 triple indirect zone.
 
 @
 
@@ -2286,7 +2422,8 @@ above): one call, one reader, nothing shared between threads, nothing to invalid
 struct reader {
   struct inode ino;
   u32 ind1[ZONE_SIZE / 4], ind1_zone;      // the indirect zone ino.zone[7] (after the first use)
-  u32 dind[ZONE_SIZE / 4], dind_zone;      // the double indirect zone ino.zone[8]
+  u32 tind[ZONE_SIZE / 4], tind_zone;      // the triple indirect zone ino.zone[9]: the numbers of more double indirect zones (files of more than 64 MByte)
+  u32 dind[ZONE_SIZE / 4], dind_zone;      // the double indirect zone ino.zone[8], or the one that tind points to
   u32 ind2[ZONE_SIZE / 4], ind2_zone;      // the indirect zone that dind points to (the one that was needed last)
 };
 
@@ -2310,9 +2447,15 @@ static u32 file_zone (struct reader *rd, u32 n) {
     return rd->ind1[n];
   }
   n -= 256;
-  if (!ino->zone[8]) return 0;
-  load_indirect (ino->zone[8], rd->dind, &rd->dind_zone);
-  u32 l1 = rd->dind[n / 256];
+  u32 group = n / 65536, l2 = ino->zone[8];
+  if (group > 0) {
+    if (!ino->zone[9]) return 0;
+    load_indirect (ino->zone[9], rd->tind, &rd->tind_zone);
+    l2 = rd->tind[group - 1];
+  }
+  if (!l2) return 0;
+  load_indirect (l2, rd->dind, &rd->dind_zone);
+  u32 l1 = rd->dind[n / 256 % 256];
   if (!l1) return 0;
   load_indirect (l1, rd->ind2, &rd->ind2_zone);
   return rd->ind2[n % 256];
@@ -2334,7 +2477,7 @@ extern int readblocks (int device, int first, int count, char *dest);
 long minix_read (u32 ino_nr, u32 offset, void *buf, u32 len) {
   u8 z[ZONE_SIZE] __attribute__ ((aligned (16)));
   struct reader rd;
-  rd.ind1_zone = rd.dind_zone = rd.ind2_zone = 0;
+  rd.ind1_zone = rd.tind_zone = rd.dind_zone = rd.ind2_zone = 0;
   if (get_inode (ino_nr, &rd.ino)) return -1;
   if (offset >= rd.ino.size) return 0;
   if (len > rd.ino.size - offset) len = rd.ino.size - offset;

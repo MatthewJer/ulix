@@ -616,7 +616,7 @@ extern void book_syscall (void *frame);
 extern void book_user_fault (void *frame);
 extern int  book_current_pid (void);
 extern void arch_signal_check (void *frame);
-extern int  arch_fault_signal (void *frame, u64 va, int mapped);
+extern int  arch_fault_signal (struct frame *f, int signo, int code, u64 va);
 extern void arch_note_user_state (void *frame, int from_user);   // DBG-HTTP arch_thread.c: remember where the interrupted program was (for [[ps]] of the kernel shell)
 extern void dbg_tick (int from_user, unsigned long elr);          // DBG-HTTP dbg_http.c: the heartbeat on the console
 extern void uart_rx_irq (void);
@@ -702,6 +702,7 @@ static int repair_stale_icache (struct frame *f) {
   volatile u32 *k = (volatile u32 *) KVA (pa);               // the same frame through the kernel's mapping, read after the line has been dropped
   __asm__ volatile ("dsb ish; dc ivac, %0; dsb ish" :: "r" (k) : "memory");      // (a code page is clean: sync_icache wrote it back)
   u32 mem = *k;
+  if (mem >> 21 == 0xd4a00000U >> 21) return 0;              // an instruction that is never allowed (dcps): the program wants the error
   u64 ttbr0, tcr;
   __asm__ volatile ("mrs %0, ttbr0_el1" : "=r" (ttbr0));  __asm__ volatile ("mrs %0, tcr_el1" : "=r" (tcr));
   printf ("[kernel] CPU %d: undefined instruction at 0x%lx: frame 0x%lx, through the program %08x, in memory %08x, ttbr0 0x%lx, tcr 0x%lx\n",
@@ -751,19 +752,19 @@ static void exc_handler_locked (struct frame *f, int kind) {
   // write to a copy-on-write page (a permission fault on a write): from user mode, or from the kernel while
   // it writes into a user buffer during a system call. After the copy the instruction is simply repeated.
   if (kind == 0 && (ec == 0x24 || ec == 0x25) && (esr & (1 @<< 6)) && (esr & 0x3c) == 0x0c &&
-      far < 0x80000000UL && book_scheduler_on && arch_cow_fault (far))
+      far < USER_END && book_scheduler_on && arch_cow_fault (far))
     return;
 
   // A write that faulted on a page that is not what the fault said any more: between the fault and this handler (which waits for the lock) another
   // CPU paged the shared page out (its other owner had gone), or copied it, or the TLB of this CPU still had the old read-only entry. Then the
   // page is brought back, or the access simply repeated; only a page that is read-only and not shared is a real error.
   if (kind == 0 && (ec == 0x24 || ec == 0x25) && (esr & (1 @<< 6)) && (esr & 0x3c) == 0x0c &&
-      far < 0x80000000UL && book_scheduler_on && arch_perm_retry (far))
+      far < USER_END && book_scheduler_on && arch_perm_retry (far))
     return;
 
   // a page that was paged out (translation fault) or whose access flag was cleared for the page replacement
   // counters (access flag fault); from user mode, or from the kernel while it uses a user pointer
-  if (kind == 0 && (ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25) && far < 0x80000000UL && book_scheduler_on &&
+  if (kind == 0 && (ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25) && far < USER_END && book_scheduler_on &&
       (((esr & 0x3c) == 0x04) || ((esr & 0x3c) == 0x08)) && arch_user_fault (far))
     return;
 
@@ -778,7 +779,9 @@ static void exc_handler_locked (struct frame *f, int kind) {
     return;
   }
   if (from_user && kind == 0 && ec == 0 && repair_stale_icache (f)) return;      // (the instruction is fine in memory: try again)
-  if (from_user && kind == 0 && (ec == 0x20 || ec == 0x24) && arch_fault_signal (f, far, (esr & 0x3c) == 0x0c)) return;       // the program handles its memory faults itself
+  // the program handles its mistakes itself: SIGSEGV (code 1: nothing is there, 2: no permission), SIGILL (code 1)
+  if (from_user && kind == 0 && (ec == 0x20 || ec == 0x24) && arch_fault_signal (f, 11, (esr & 0x3c) == 0x0c ? 2 : 1, far)) return;
+  if (from_user && kind == 0 && ec == 0 && arch_fault_signal (f, 4, 1, f->elr)) return;
   if (from_user && kind == 0) {             // user mistake: kill the process, not the kernel
     printf ("[kernel] process %d killed on CPU %d: EC=0x%x ESR=0x%lx FAR=0x%lx ELR=0x%lx\n",
             book_current_pid (), smp_cpu (), ec, esr, far, f->elr);

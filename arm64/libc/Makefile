@@ -13,7 +13,7 @@ SYSROOT = $(abspath $(B)/sysroot)
 # the flags of the kernel's user space: no PIC, no outlined atomics (they need a run-time check of the CPU features)
 CFLAGS = -O1 -g0 -fno-pic -mno-outline-atomics -std=gnu11 -Wall
 
-PROGS = hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid btsetup btd shmtest gktest ptypool winsrv startx winterm ffneeds
+PROGS = ipctest bigtest sharetest hello cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid btsetup btd shmtest gktest ptypool winsrv startx winterm ffneeds
 ARCHIVE ?= 1
 ifeq ($(ARCHIVE),1)
 PROGS += bsdtar bsdunzip
@@ -124,6 +124,23 @@ $(B)/cxxtest2.o: cxxtest2.cc $(CXXINC)/__config_site
 $(B)/cxxtest2.elf: $(B)/cxxtest2.o musl.ld ../tools/mark_musl.py $(SYSROOT)/lib/libc++.a $(SYSROOT)/lib/libunwind.a
 	$(CROSS)g++ -static -nostdlib -nostartfiles -mno-outline-atomics -z max-page-size=4096 -z noexecstack -Wl,--eh-frame-hdr -T musl.ld -o $@ \
 	  $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(CRTBEGIN) $< $(SYSROOT)/lib/libc++.a $(SYSROOT)/lib/libunwind.a $(SYSROOT)/lib/libc.a -lgcc $(CRTEND) $(SYSROOT)/lib/crtn.o
+	python3 ../tools/mark_musl.py $@
+
+# Shared libraries (chapter "What Firefox Needs" of lit/firefox.nw): musl once more, as libc.so (which is the dynamic linker, too), a small library and the first
+# program that is linked with them. All of it is position independent; the linker's own script does (every segment on pages of its own: separate-code)
+SHLIBC = $(B)/musl-shared/lib/libc.so
+SHFLAGS = -O1 -g0 -mno-outline-atomics -std=gnu11 -Wall -nostdinc -isystem $(SYSROOT)/include -isystem $(shell $(CC) -print-file-name=include)
+SHLINK  = -nostdlib -nostartfiles -Wl,-z,max-page-size=4096 -Wl,-z,separate-code -Wl,-z,noexecstack
+$(SHLIBC):
+	mkdir -p $(B)/musl-shared
+	cd $(B)/musl-shared && CC=$(CROSS)gcc AR=$(CROSS)ar RANLIB=$(CROSS)ranlib CFLAGS="-O2 -mno-outline-atomics" LDFLAGS="-Wl,-z,max-page-size=4096" \
+	  $(abspath $(MUSL))/configure --target=aarch64 --disable-static --prefix=/usr --syslibdir=/lib > configure.log 2>&1
+	$(MAKE) -C $(B)/musl-shared lib/libc.so > $(B)/musl-shared/make.log 2>&1
+$(B)/libneeds.so: libneeds.c $(SHLIBC) $(SYSROOT)/lib/libc.a Makefile
+	$(CC) $(SHFLAGS) -fPIC -shared $(SHLINK) -Wl,-soname,libneeds.so -o $@ $< -L$(B)/musl-shared/lib -lc -lgcc
+$(B)/ffneeds.elf: ffneeds.c $(B)/libneeds.so $(SHLIBC) ../tools/mark_musl.py Makefile
+	$(CC) $(SHFLAGS) -fPIE -c -o $(B)/ffneeds.o $<
+	$(CC) $(SHLINK) -Wl,-pie -Wl,-dynamic-linker,/lib/ld-musl-aarch64.so.1 -o $@ $(SYSROOT)/lib/Scrt1.o $(SYSROOT)/lib/crti.o $(B)/ffneeds.o -L$(B)/musl-shared/lib -lc -lgcc $(SYSROOT)/lib/crtn.o
 	python3 ../tools/mark_musl.py $@
 
 $(B)/%.elf: $(B)/%.o musl.ld ../tools/mark_musl.py

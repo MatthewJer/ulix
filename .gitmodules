@@ -63,3 +63,11 @@
 	path = third_party/ffmpeg
 	url = https://github.com/FFmpeg/FFmpeg.git
 	shallow = true
+[submodule "third_party/firefox"]
+	path = third_party/firefox
+	url = https://github.com/mozilla-firefox/firefox.git
+	shallow = true
+[submodule "third_party/cbindgen"]
+	path = third_party/cbindgen
+	url = https://github.com/mozilla/cbindgen.git
+	shallow = true

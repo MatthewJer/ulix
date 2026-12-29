@@ -156,6 +156,7 @@ The complete file is put together from these parts:
 #include "ulix-api.h"
 #undef hash
 #include "arch_pte.h"
+#include "events.h"
 
 extern void syscall_read (context_t *r), syscall_write (context_t *r), syscall_close (context_t *r), syscall_lseek (context_t *r);
 extern void syscall_open (context_t *r), syscall_mkdir (context_t *r), syscall_rmdir (context_t *r), syscall_unlink (context_t *r);
@@ -197,6 +198,14 @@ void linux_abi_fork (int old_as, int new_as) {
 
 <<linux_abi.c: numbers>>=
 #define L_getcwd         17
+#define L_eventfd2       19
+#define L_epoll_create1  20
+#define L_epoll_ctl      21
+#define L_epoll_pwait    22
+#define L_fallocate      47
+#define L_pread64        67
+#define L_pwrite64       68
+#define L_memfd_create  279
 #define L_dup            23
 #define L_fcntl          25
 #define L_pselect6       72
@@ -223,6 +232,7 @@ void linux_abi_fork (int old_as, int new_as) {
 #define L_readlinkat     78
 #define L_newfstatat     79
 #define L_fstat          80
+#define L_sync           81
 #define L_fsync          82
 #define L_fdatasync      83
 #define L_exit           93
@@ -235,6 +245,8 @@ void linux_abi_fork (int old_as, int new_as) {
 #define L_clock_gettime 113
 #define L_clock_getres  114
 #define L_getrlimit     163
+#define L_getrusage     165
+#define L_prctl         167
 #define L_prlimit64     261
 #define L_clock_nanosleep 115
 #define L_sched_yield   124
@@ -325,6 +337,7 @@ the kernel gave no number, the call that failed names a default.
 <<linux_abi.c: errors, flags and signal numbers>>=
 #define LE_EPERM    1
 #define LE_ENOENT   2
+#define LE_E2BIG    7
 #define LE_ESRCH    3
 #define LE_EINTR    4
 #define LE_EIO      5
@@ -336,6 +349,7 @@ the kernel gave no number, the call that failed names a default.
 #define LE_ENODEV  19
 #define LE_ENOTDIR 20
 #define LE_EISDIR  21
+#define LE_ENFILE  23
 #define LE_EMFILE  24
 #define LE_EFAULT  14
 #define LE_EBADF    9
@@ -345,6 +359,7 @@ the kernel gave no number, the call that failed names a default.
 #define LE_ENOSYS  38
 #define LE_ELOOP   40
 #define LE_EXDEV   18
+#define LE_EOPNOTSUPP 95
 
 static long linux_error (int dflt) {
   int e = get_errno ();
@@ -361,6 +376,7 @@ extern int u_stat_follow (const char *path, struct stat *buf);     // pipes.c: o
 #define LO_DIRECTORY 040000
 #define LO_NOFOLLOW  0100000
 #define LO_NONBLOCK  04000
+#define LO_CLOEXEC   02000000           // (the same value in O_CLOEXEC, SOCK_CLOEXEC, EFD_CLOEXEC and EPOLL_CLOEXEC)
 
 @
 The book numbers its signals like BSD (\texttt{SIGUSR1} is 30, \texttt{SIGSTOP} 17), musl like Linux. \texttt{to\_ulix[n]} is the
@@ -468,8 +484,11 @@ static long linux_brk (u64 want) {
 Anonymous memory for \texttt{mmap} comes from a region of the address space between the heap (which grows up from the program)
 and the stack (which grows down): \texttt{MMAP\_LO} to \texttt{MMAP\_HI}. A mapping is placed at the highest free address of that
 region (top-down, like Linux), found by looking at the page table, so there is no separate list of mappings to keep consistent
-with \texttt{fork}, swapping and \texttt{munmap}: the page table is the list. The frames come zeroed, as the standard demands, and are
-taken immediately (there is no demand paging in the kernel yet). Mapping a file is not supported yet (\texttt{ENODEV}).
+with \texttt{fork}, swapping and \texttt{munmap}: the page table is the list. The frames come zeroed, as the standard demands, and
+at the first access (chapter~\ref{ch:memory}, ``Pages without memory''). A program can ask for more than there is; only a single request that is bigger than the whole RAM is refused at once.
+
+\paragraph{Two regions.} The first 2~GByte of the addresses hold everything that the book has, and 944~MByte of them are for \texttt{mmap}. A mapping that does not fit there gets a place in a second
+region between 4~GByte and 4~TByte. So small programs look as before, and a browser that reserves 8~GByte for a WebAssembly module gets them.
 
 \paragraph{W\textasciicircum{}X.} A page is writable or executable, never both, as in the program loader. \texttt{mmap} and
 \texttt{mprotect} refuse \texttt{PROT\_WRITE|PROT\_EXEC} with \texttt{EACCES}. A program that generates code (a JIT compiler, issue \#110) maps
@@ -485,7 +504,8 @@ extern void free_frame (u64 pa);
 extern int  map_page_in (u64 l0_pa, u64 va, u64 pa, u64 flags);
 extern void release_page (unsigned int pageno);
 extern int  page_in (int as, int pageno);
-extern int  page_fill (u64 l0, u64 va);
+extern u64 *entry_of (u64 l0, u64 va, u64 *size);
+extern int  map_lazy (u64 l0, u64 va, u64 end, u64 flags);
 extern void sync_icache (void *p, u64 len);
 extern long frames_in_use;
 extern u64  arch_ram_frames (void);
@@ -500,6 +520,7 @@ extern u64  arch_ram_frames (void);
 #define MAP_FIXED   0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_NORESERVE 0x4000
+#define MAP_FIXED_NOREPLACE 0x100000
 #define PAGE_UNONE  (PAGE_URW & ~PTE_AP_USER)           // PROT_NONE: no access from user mode
 
 // the page table entry bits for a protection, 0 if the combination is not allowed
@@ -513,24 +534,47 @@ static u64 prot_flags (int prot) {
 
 static void flush_tlb_all (void) { __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory"); }
 
-static int page_is_free (u64 l0, u64 va) {
-  u64 *e = pte_of (l0, va);
-  return !e || !(*e & (PTE_VALID | PTE_SWAPPED | PTE_LAZY));
+// are the addresses from va on (len bytes) in one of the two regions of mmap?
+static int mmap_area (u64 va, u64 len) {
+  return !(va & 4095) && ((va >= MMAP_LO && va <= MMAP_HI && len <= MMAP_HI - va) || (va >= USER_BIG && va <= USER_END && len <= USER_END - va));
 }
 
-// the lowest address of the highest run of n free pages in a row (the search goes downwards), 0 if there is none
-static u64 find_free (u64 l0, u64 n) {
-  u64 run = 0;
-  for (u64 va = MMAP_HI - 4096; va >= MMAP_LO; va -= 4096) {
-    run = page_is_free (l0, va) ? run + 1 : 0;
-    if (run == n) return va;
+// the entry that decides about va, and how much of [va, end) it covers. A big reserved range that reaches out of [va, end) is split first. 0: no memory for that
+static u64 *range_entry (u64 l0, u64 va, u64 end, u64 *step) {
+  u64 size, *e = entry_of (l0, va, &size);
+  if ((*e & PTE_LAZY) && ((va & (size - 1)) || end - va < size)) {
+    if (!pte_of (l0, va)) return 0;
+    e = entry_of (l0, va, &size);
+  }
+  *step = size - (va & (size - 1));
+  if (*step > end - va) *step = end - va;
+  return e;
+}
+
+// the highest free place for len bytes between lo and hi (the search goes downwards), 0 if there is none
+static u64 find_free (u64 l0, u64 len, u64 lo, u64 hi) {
+  u64 end = hi, va = hi, size;                                     // [va, end) is free
+  while (va > lo) {
+    u64 used = *entry_of (l0, va - 1, &size) != 0, start = (va - 1) & ~(size - 1);
+    va = start > lo ? start : lo;
+    if (used) end = va;
+    else if (end - va >= len) return end - len;
   }
   return 0;
 }
 
-static void unmap_range (u64 va, u64 len) {
-  for (u64 p = va; p < va + len; p += 4096) release_page (p >> 12);
+static int range_is_free (u64 l0, u64 va, u64 len) { return find_free (l0, len, va, va + len) == va; }
+
+static int unmap_range (u64 va, u64 len) {                         // 0, or -1: no memory to split a big range
+  u64 l0 = arch_as_l0 (current_as), step;
+  for (u64 p = va; p < va + len; p += step) {
+    u64 *e = range_entry (l0, p, va + len, &step);
+    if (!e) return -1;
+    if (*e & PTE_LAZY) *e = 0;                                     // (whatever its size: there is no memory to give back)
+    else if (*e) release_page (p >> 12);
+  }
   flush_tlb_all ();
+  return 0;
 }
 
 @
@@ -541,7 +585,9 @@ static void unmap_range (u64 va, u64 len) {
 \item \emph{A mapping that is shared} (\texttt{MAP\_SHARED}) marks its page table entries with \texttt{PTE\_SHARED}. \texttt{fork} (the copy of the tables, chapter \ref{ch:processes}) gives
   the child the same \emph{writable} frames for those entries, without copy-on-write, so that parent and child see each other's writes. That is all that
   \texttt{multiprocessing} needs, because the children of a pool are forked from the process that made the mapping. Unrelated processes do not share anything \emph{unless} the mapping is a region of named shared memory (chapter \ref{ch:guikernel}).
-\item \emph{A file mapping} reads the file into fresh pages when the mapping is made (copy in), as \texttt{MAP\_PRIVATE} does on every system. For a shared mapping that may be written,
+\item \emph{A file mapping} is read in when the mapping is made. Its pages are shared with every other program that has mapped the same file (section~\ref{sec:memory:filepages}): the libraries of a
+  program are in memory once. A private mapping that may be written gets its own copy of a page with the first write to it. A shared mapping that may only be read is the same thing without that right,
+  and \texttt{mprotect} does not add it ([[PTE_SEALED]]). For a shared mapping that may be written, every program has its own pages:
   the kernel remembers the file (a table of 16 entries: address range, a duplicate of the file descriptor, offset, size); \texttt{msync} and \texttt{munmap} write the
   pages back, nothing else does, and a program that ends without \texttt{munmap} loses its changes. So a file is not a way for two programs to talk to each other here.
 \end{itemize}
@@ -575,22 +621,40 @@ extern long ushm_open (const char *name, long size, int flags), ushm_unlink (con
 extern int  is_v3d (int gfd), v3d_ioctl_size (int nr);                       // v3d.c: the GPU
 extern long v3d_ioctl (int gfd, int nr, void *args);
 extern u64  v3d_frame (int gfd, u64 off);
-extern int  is_ushm (int gfd), ushm_close (int gfd);
+extern int  is_ushm (int gfd), ushm_seals (int gfd), ushm_seal (int gfd, int seals);
+extern long memfd_new (int sealing), ushm_io (int gfd, void *buf, u64 n, u64 pos, int write), ushm_lseek (int gfd, long off, int whence);
 extern unsigned ushm_pages (int gfd);
 extern u64  ushm_frame (int gfd, unsigned page);
 extern void get_frame (u64 pa);
+extern int  frame_refcount (u64 pa);
+
+extern u64  file_page_find (int device, unsigned ino, unsigned page), file_page_add (u64 pa, int device, unsigned ino, unsigned page, unsigned changes);      // mmu.c
+extern unsigned file_page_changes (unsigned ino);
+extern void file_page_forget (u64 pa);
+
+// a frame with the page of the file that begins at pos: the one that another program has already (if share is set), or a new one. 0: no memory, 1: the disk failed
+static u64 file_frame (int gfd, long pos, long size, int share) {
+  if (share && ((gfd >> 8) != FS_MINIX || !mx_status[gfd & 0xff].int_inode)) share = 0;
+  int device = share ? mx_status[gfd & 0xff].int_inode->device : 0;
+  unsigned ino = share ? mx_status[gfd & 0xff].int_inode->ino : 0, changes = file_page_changes (ino);
+  u64 pa = share ? file_page_find (device, ino, pos >> 12) : 0;
+  if (pa || !(pa = alloc_frame_try ())) return pa;
+  u_lseek (gfd, pos, 0);
+  if (u_read (gfd, KVA (pa), size - pos < 4096 ? size - pos : 4096) < 0) { free_frame (pa);  return 1; }
+  return share ? file_page_add (pa, device, ino, pos >> 12, changes) : pa;
+}
 
 static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off) {
   u64 l0 = arch_as_l0 (current_as), flagbits = prot_flags (prot);
   if (!len) return -LE_EINVAL;
-  if (len > MMAP_HI - MMAP_LO) return -LE_ENOMEM;                 // more than the whole range: Linux says ENOMEM (malloc of a huge size relies on it)
+  if (len > USER_END - USER_BIG) return -LE_ENOMEM;               // more than the whole range: Linux says ENOMEM (malloc of a huge size relies on it)
   len = (len + 4095) & ~4095UL;
   if (!flagbits) return -LE_EACCES;
   int gfd = -1;
-  if (!(flags & MAP_ANONYMOUS)) {                                 // a file: read it into the new pages below
+  if (!(flags & MAP_ANONYMOUS)) {
     gfd = pfd2gfd (fd);
     if (fd < 0 || gfd < 0) return -LE_EBADF;
-    if (off & 4095) return -LE_EINVAL;
+    if (off < 0 || (off & 4095)) return -LE_EINVAL;
   }
   u64 fbpa = 0;
   if (gfd >= 0 && is_fbdev (gfd)) {                               // the screen: the pages are the frame buffer itself
@@ -604,25 +668,43 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     v3d_gfd = gfd;  gfd = -1;
   }
   if (gfd >= 0 && is_ushm (gfd)) {                                // named shared memory: the frames of the region (chapter "Kernel Support for a Window Server")
-    if (!(flags & MAP_SHARED_) || (off >> 12) + (len >> 12) > ushm_pages (gfd)) return -LE_EINVAL;
+    if ((off >> 12) + (len >> 12) > ushm_pages (gfd)) return -LE_EINVAL;
+    if ((flags & MAP_SHARED_) && (ushm_seals (gfd) & (8 | 16))) {  // sealed against writing: now, and with mprotect later
+      if (prot & PROT_WRITE) return -LE_EPERM;
+      flagbits |= PTE_SEALED;
+    }
+    if (!(flags & MAP_SHARED_) && (prot & PROT_WRITE)) flagbits |= PTE_COW | PTE_RO;       // a private mapping: the first write makes a copy of the page
     shm = 1;  shm_gfd = gfd;  gfd = -1;
   }
+  int lazy = (flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED_);    // only addresses: the memory comes with the first access (page_fill)
+  if (lazy && (prot & 7) && !(flags & MAP_NORESERVE) && len >> 12 > arch_ram_frames ()) return -LE_ENOMEM;       // this can never work: say so now
   u64 base;
-  if (flags & MAP_FIXED) {
-    if ((addr & 4095) || addr < MMAP_LO || addr + len > MMAP_HI) return -LE_EINVAL;
+  if (flags & MAP_FIXED_NOREPLACE) {
+    if (!mmap_area (addr, len)) return -LE_EINVAL;
+    if (!range_is_free (l0, addr, len)) return -LE_EEXIST;
     base = addr;
-    unmap_range (base, len);                                      // MAP_FIXED replaces what was there
-  } else {
-    base = find_free (l0, len >> 12);
+  } else if (flags & MAP_FIXED) {
+    if (!mmap_area (addr, len)) return -LE_EINVAL;
+    base = addr;
+    if (unmap_range (base, len) != 0) return -LE_ENOMEM;          // MAP_FIXED replaces what was there
+  } else if (addr && mmap_area (addr, len) && range_is_free (l0, addr, len)) base = addr;      // (the program wishes for this place, and it is free)
+  else {
+    base = find_free (l0, len, MMAP_LO, MMAP_HI);
+    if (!base) base = find_free (l0, len, USER_BIG, USER_END);
     if (!base) { printf ("[kernel] mmap: no free address range of %lu pages\n", len >> 12); return -LE_ENOMEM; }
   }
-  u64 pageflags = (gfd >= 0 ? PAGE_URW : flagbits) | ((flags & MAP_SHARED_) ? PTE_SHARED : 0);   // (a file is read in first: writable for now)
-  int lazy = (flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED_) && (!(prot & 7) || (flags & MAP_NORESERVE));       // only addresses: no memory yet (page_fill)
+  u64 pageflags = flagbits | ((flags & MAP_SHARED_) ? PTE_SHARED : 0);
+  int write_back = gfd >= 0 && (flags & MAP_SHARED_) && (prot & PROT_WRITE);        // a file that msync and munmap write: pages of our own. The pages of all others are shared
+  if (gfd >= 0 && (flags & MAP_SHARED_) && !write_back) pageflags = flagbits | PTE_SEALED;
+  if (gfd >= 0 && !(flags & MAP_SHARED_) && (prot & PROT_WRITE)) pageflags |= PTE_COW | PTE_RO;
+  if (lazy) {
+    if (map_lazy (l0, base, base + len, pageflags) == 0) return base;
+    unmap_range (base, len);
+    return -LE_ENOMEM;
+  }
+  long here = 0, size = 0;
+  if (gfd >= 0) { here = u_lseek (gfd, 0, 1);  size = u_lseek (gfd, 0, 2);  u_lseek (gfd, here, 0); }       // (the position of the file belongs to the program: it is put back)
   for (u64 va = base; va < base + len; va += 4096) {
-    if (lazy) {
-      if (map_page_in (l0, va, 0, (pageflags & ~PTE_VALID) | PTE_LAZY) != 0) { unmap_range (base, va - base);  return -LE_ENOMEM; }
-      continue;
-    }
     if (fbpa) {                                                   // not cached: what the program writes is on the screen
       pageflags = (pageflags & ~PTE_ATTR (7)) | PTE_ATTR (2);
       if (map_page_in (l0, va, fbpa + (va - base), pageflags) != 0) { unmap_range (base, va - base);  return -LE_ENOMEM; }
@@ -641,7 +723,11 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
       if (map_page_in (l0, va, sp, pageflags) != 0) { free_frame (sp);  unmap_range (base, va - base);  return -LE_ENOMEM; }
       continue;
     }
-    u64 pa = alloc_frame_try ();                                  // zeroed; swaps a page out if the RAM is full
+    long pos = off + (long) (va - base);
+    u64 pa = gfd >= 0 && pos < size ? file_frame (gfd, pos, size, !write_back) : alloc_frame_try ();      // (zeroed; swaps a page out if the RAM is full)
+    if (gfd >= 0) u_lseek (gfd, here, 0);
+    if (pa == 1) { unmap_range (base, va - base);  return -LE_EIO; }
+    if (pa && (prot & PROT_EXEC)) sync_icache (KVA (pa), 4096);
     if (!pa || map_page_in (l0, va, pa, pageflags) != 0) {
       printf ("[kernel] mmap: %s at page %lu of %lu (frames in use: %ld)\n", pa ? "cannot map" : "no free frame", (va - base) >> 12, len >> 12, frames_in_use);
       if (pa) free_frame (pa);
@@ -649,19 +735,9 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
       return -LE_ENOMEM;
     }
   }
-  if (gfd >= 0) {
-    long here = u_lseek (gfd, 0, 1), size = u_lseek (gfd, 0, 2);   // (the position of the file belongs to the program: put it back)
-    for (u64 va = base; va < base + len && (long) (off + (va - base)) < size; va += 4096) {
-      long n = size - (off + (long) (va - base)); if (n > 4096) n = 4096;
-      u_lseek (gfd, off + (long) (va - base), 0);
-      if (!user_ok (va, 4096, 1) || u_read (gfd, (void *) va, n) < 0) { u_lseek (gfd, here, 0);  unmap_range (base, len);  return -LE_EIO; }
-    }
-    u_lseek (gfd, here, 0);
-    if (!(prot & PROT_WRITE) || (prot & PROT_EXEC)) linux_mprotect (base, len, prot);       // now the protection that was asked for
-    if ((flags & MAP_SHARED_) && (prot & PROT_WRITE))
-      for (int i = 0; i < 16; i++)
-        if (!fmaps[i].used) { fmaps[i] = (struct fmap) { 1, u_reopen (gfd), current_as, base, len, off, size };  break; }
-  }
+  if (write_back)
+    for (int i = 0; i < 16; i++)
+      if (!fmaps[i].used) { fmaps[i] = (struct fmap) { 1, u_reopen (gfd), current_as, base, len, off, size };  break; }
   return base;
 }
 
@@ -672,38 +748,38 @@ static long linux_msync (u64 addr, u64 len) {
 }
 
 static long linux_munmap (u64 addr, u64 len) {
-  if ((addr & 4095) || !len || addr < MMAP_LO || addr + len > MMAP_HI) return -LE_EINVAL;
   len = (len + 4095) & ~4095UL;
+  if (!len || !mmap_area (addr, len)) return -LE_EINVAL;
   for (int i = 0; i < 16; i++)
     if (fmaps[i].used && fmaps[i].as == current_as && addr < fmaps[i].base + fmaps[i].len && addr + len > fmaps[i].base) {
       fmap_writeback (&fmaps[i], addr, addr + len);
       if (addr <= fmaps[i].base && addr + len >= fmaps[i].base + fmaps[i].len) { u_close (fmaps[i].gfd);  fmaps[i].used = 0; }     // (all of it: the entry goes)
     }
-  unmap_range (addr, len);
-  return 0;
+  return unmap_range (addr, len) == 0 ? 0 : -LE_ENOMEM;
 }
 
 static long linux_mprotect (u64 addr, u64 len, int prot) {
   u64 l0 = arch_as_l0 (current_as), flagbits = prot_flags (prot);
   if ((addr & 4095) || !flagbits) return flagbits ? -LE_EINVAL : -LE_EACCES;
   len = (len + 4095) & ~4095UL;
-  for (u64 va = addr; va < addr + len; va += 4096) {              // first: is everything mapped?
-    u64 *e = pte_of (l0, va);
-    if (!e || !(*e & (PTE_VALID | PTE_SWAPPED | PTE_LAZY))) return -LE_ENOMEM;
+  if (addr + len < addr || addr + len > USER_END) return -LE_ENOMEM;
+  u64 step;
+  for (u64 va = addr; va < addr + len; va += step) {              // first: is everything mapped?
+    u64 *e = range_entry (l0, va, addr + len, &step);
+    if (!e || !*e) return -LE_ENOMEM;
+    if ((prot & PROT_WRITE) && (*e & PTE_SEALED)) return -LE_EACCES;
   }
-  for (u64 va = addr; va < addr + len; va += 4096) {
-    u64 *e = pte_of (l0, va);
-    if (*e & PTE_LAZY) {                                         // it has no frame: it gets one with the first access that is allowed
-      *e = (flagbits & ~PTE_VALID) | PTE_LAZY;
-      if (!(prot & 7)) continue;
-      if (!page_fill (l0, va)) return -LE_ENOMEM;
-    }
+  for (u64 va = addr; va < addr + len; va += step) {
+    u64 *e = range_entry (l0, va, addr + len, &step);
+    if (!e || !*e) return -LE_ENOMEM;                             // (another thread unmapped it meanwhile)
+    if (*e & PTE_LAZY) { *e = (flagbits & ~PTE_VALID) | PTE_LAZY;  continue; }        // no frame yet: it gets one with the first access that is allowed
     if (!(*e & PTE_VALID) && page_in (current_as, va >> 12) != 0) return -LE_ENOMEM;
     e = pte_of (l0, va);
-    u64 old = *e, pa = old & PTE_ADDR, ne = pa | flagbits | (old & PTE_SHARED);
+    u64 old = *e, pa = old & PTE_ADDR, ne = pa | flagbits | (old & (PTE_SHARED | PTE_SEALED));
     if ((old & PTE_ATTR (7)) == PTE_ATTR (2)) ne = (ne & ~PTE_ATTR (7)) | PTE_ATTR (2);    // a frame buffer stays uncached
-    if ((old & PTE_COW) && (ne & PTE_RO) == 0) ne |= PTE_RO | PTE_COW;   // a shared page stays shared until it is written
+    if (!(ne & (PTE_RO | PTE_SHARED)) && ((old & PTE_COW) || frame_refcount (pa) > 1)) ne |= PTE_RO | PTE_COW;   // a frame that somebody else uses, too (after fork, or a private mapping of a region), stays shared until it is written
     else if (old & PTE_COW) ne |= PTE_COW;
+    if (!(ne & PTE_RO)) file_page_forget (pa);                    // (its only user may write now)
     *e = ne;
     if (prot & PROT_EXEC) sync_icache (KVA (pa), 4096);          // the new code must be seen by the instruction fetch
   }
@@ -715,11 +791,13 @@ static long linux_mprotect (u64 addr, u64 len, int prot) {
 // file again; the kernel does not know any more that it was one, so there the program finds zeros, too.)
 static long linux_dontneed (u64 addr, u64 len) {
   u64 l0 = arch_as_l0 (current_as);
+  len = (len + 4095) & ~4095UL;
   if ((addr & 4095) || addr + len < addr) return -LE_EINVAL;
-  for (u64 va = addr; va < addr + len; va += 4096) {
-    if (va < MMAP_LO || va >= MMAP_HI) return 0;                   // (not made by mmap: it stays as it is)
-    u64 *e = pte_of (l0, va);
-    if (!e || !(*e & (PTE_VALID | PTE_SWAPPED)) || (*e & PTE_SHARED)) continue;
+  if (!mmap_area (addr, len)) return 0;                            // (not made by mmap: it stays as it is)
+  u64 size;
+  for (u64 va = addr; va < addr + len; va = (va & ~(size - 1)) + size) {
+    u64 *e = entry_of (l0, va, &size);
+    if (!(*e & (PTE_VALID | PTE_SWAPPED)) || (*e & (PTE_SHARED | PTE_SEALED))) continue;       // (a page that nobody can write has the right contents already)
     u64 fl = *e & ~(PTE_ADDR | PTE_VALID | PTE_SWAPPED | PTE_EVICTING);
     if (fl & PTE_COW) fl &= ~(PTE_COW | PTE_RO);                   // (nothing is shared any more)
     release_page (va >> 12);
@@ -1062,9 +1140,8 @@ The book's signals are the base (handlers per process, a pending set, a blocked 
 \item The numbers differ (see above), so every number is translated, in both directions.
 \item \texttt{sigaction} hands over a \emph{restorer}: the function a handler returns to, which calls \texttt{rt\_sigreturn}. On Ulix the
   trampoline page of the kernel does that for the old programs; for musl's programs the restorer of musl is used instead (its
-  \texttt{svc} has to be a Linux call). The register frame that \texttt{sigreturn} restores is Ulix's own layout, not Linux's
-  \texttt{ucontext}; a handler receives the signal number and, in \texttt{x1}, a \texttt{siginfo} that only has \texttt{si\_signo} filled in (after a memory fault also \texttt{si\_code} and \texttt{si\_addr}, see [[arch_fault_signal]]).
-  That is enough for \texttt{signal}, \texttt{raise}, \texttt{abort} and handlers that do not inspect the interrupted registers.
+  \texttt{svc} has to be a Linux call). A handler receives the signal number, a \texttt{siginfo} that only has \texttt{si\_signo} filled in (after a memory fault also \texttt{si\_code} and \texttt{si\_addr}, see [[arch_fault_signal]]),
+  and the interrupted registers as a \texttt{ucontext} in the layout of Linux; what it changes there is what the program goes on with.
 \item \texttt{sigprocmask} changes the set of blocked signals of the process. The book discards a signal that is blocked when it
   is sent (it does not stay pending); musl's \texttt{raise} blocks all signals around its \texttt{tkill} and needs the signal to be
   delivered when the mask is restored. So \texttt{linux\_kill} lets a signal that has a handler stay pending when it is blocked,
@@ -1162,6 +1239,9 @@ static unsigned long mask_to_ulix (u64 lm) {
   for (int l = 1; l < 32; l++) if ((lm >> (l - 1)) & 1 && to_ulix[l]) m |= 1UL @<< to_ulix[l];
   return m & ~((1UL @<< 9) | (1UL @<< 17));                     // SIGKILL and SIGSTOP cannot be blocked
 }
+
+u64 linux_mask_out (unsigned long mask) { return mask_to_linux (mask); }         // (for the frame of a handler, see arch_signal_check)
+unsigned long linux_mask_in (u64 mask) { return mask_to_ulix (mask); }
 
 static long linux_sigprocmask (int how, u64 *set, u64 *old, u64 size) {
   TCB *t = &thread_table[current_task];
@@ -1305,6 +1385,8 @@ struct kitimerval { long interval_sec, interval_usec, value_sec, value_usec; };
 static unsigned long long itimer_next[MAX_THREADS], itimer_interval[MAX_THREADS];     // per process (the number of its main thread), in nanoseconds of the monotonic clock; 0: off
 static int itimers_on;                                       // how many timers run: the tick looks at the table only if there is one
 
+extern void epoll_forget (int pid, int pfd);                 // events.c
+
 static void itimer_set (int pid, unsigned long long next, unsigned long long interval) {
   if (itimer_next[pid] && !next) itimers_on--;
   if (!itimer_next[pid] && next) itimers_on++;
@@ -1328,6 +1410,7 @@ static void itimers_tick (void) {
 void linux_process_ended (int pid) {
   if (pid < 2 || pid >= MAX_THREADS) return;
   if (itimer_next[pid]) itimer_set (pid, 0, 0);
+  epoll_forget (pid, -1);                                      // (its descriptors leave the epoll sets that a child or a parent still uses)
   int ppid = thread_table[pid].ppid;
   if (ppid > 1 && ppid < MAX_THREADS && thread_table[ppid].used && thread_table[ppid].pid == ppid && thread_table[pid].pid == pid)
     linux_signal_send (ppid, SIGCHLD);                         // (nothing happens if the parent ignores it, the handler runs if it has one)
@@ -1368,6 +1451,51 @@ named child; and the exit status that a Linux parent reads is the value shifted 
 
 <<linux_abi.c: files and processes>>=
 struct iovec { void *base; u64 len; };
+
+@
+\paragraph{Descriptors that do not survive \texttt{execve}.} A program can mark a descriptor \emph{close-on-exec}: a program that it starts then does not get it. The mark belongs to the descriptor, not to the
+open file. The book's process table has no room for it, so there is one bit for each descriptor of each process here ([[cloexec]]). Every call that makes a descriptor sets or clears
+the bit ([[new_pfd]]), \texttt{fork} copies the bits, and a successful \texttt{execve} closes what is marked.
+
+<<linux_abi.c: files and processes>>=
+extern void epoll_forget (int pid, int pfd);                  // events.c
+static u64 cloexec[MAX_THREADS][(MAX_PFD + 63) / 64];
+
+static int  get_cloexec (int pfd) { return (cloexec[thread_table[current_task].pid][pfd / 64] >> (pfd % 64)) & 1; }
+static void set_cloexec (int pfd, int on) {
+  u64 *w = &cloexec[thread_table[current_task].pid][pfd / 64];
+  if (on) *w |= 1UL @<< (pfd % 64);  else *w &= ~(1UL @<< (pfd % 64));
+}
+
+// the first free descriptor of the process (from the number from on) for the open file gfd. If there is none the file is closed: -EMFILE
+static long new_pfd_from (int gfd, int from, int close_on_exec) {
+  TCB *t = &thread_table[thread_table[current_task].pid];
+  for (int pfd = from; pfd < MAX_PFD; pfd++)
+    if (t->files[pfd] == -1) { t->files[pfd] = gfd;  set_cloexec (pfd, close_on_exec != 0);  return pfd; }
+  u_close (gfd);
+  return -LE_EMFILE;
+}
+static long new_pfd (int gfd, int close_on_exec) { return new_pfd_from (gfd, 0, close_on_exec); }
+
+static long linux_close (int pfd) {
+  TCB *t = &thread_table[thread_table[current_task].pid];
+  if (pfd < 0 || pfd >= MAX_PFD || t->files[pfd] == -1) return -LE_EBADF;
+  int gfd = t->files[pfd];
+  t->files[pfd] = -1;                                         // (first: closing a file can wait for the disk, and another thread may look)
+  set_cloexec (pfd, 0);
+  epoll_forget (t->pid, pfd);
+  if (gfd >= 0) u_close (gfd);
+  return 0;
+}
+
+static void exec_close_marked (void) {                        // a new program starts
+  for (int pfd = 0; pfd < MAX_PFD; pfd++) if (get_cloexec (pfd)) linux_close (pfd);
+}
+
+void linux_forked (int parent, int child) { memcpy (cloexec[child], cloexec[parent], sizeof cloexec[0]); }       // (called by u_fork)
+
+@
+<<linux_abi.c: files and processes>>=
 
 // calls a handler of the book: it finds its arguments in x1 to x5 (ebx, ecx, edx, esi, edi) and answers in x0 (a 32-bit value)
 static long ulix_call (context_t *r, void (*handler) (context_t *), long a, long b, long c, long d, long e) {
@@ -1470,24 +1598,39 @@ static const char *at_name (int dirfd, const char *path, char *buf, long *err) {
 
 @
 <<linux_abi.c: file status, directories and descriptors>>=
-// statfs and fstatfs (musl's statvfs, which tar asks for): the numbers of a Minix file system with 1 KByte blocks and 30-character names;
-// the counts of free blocks are not known here, so the file system is reported as half full
-static long linux_statfs (const char *path, void *buf) {      // path is 0 for fstatfs
+// statfs and fstatfs (musl's statvfs: tar asks for it, the file manager shows it, and a careful program looks before it writes a big file)
+static long linux_statfs (const char *path, int fd, void *buf) {      // path is 0 for fstatfs
   if (!user_ok ((u64) buf, 120, 1)) return -LE_EFAULT;
-  if (path) { struct stat st;  if (!user_string_ok ((u64) path)) return -LE_EFAULT;  char nb[FD_PATH];  long er = 0;  const char *name = at_name (AT_FDCWD, path, nb, &er);  if (!name || u_stat (name, &st) != 0 || strncmp (name, "/dev/", 5) == 0) return -LE_ENOENT; }   // (a name that does not exist: Python probes /dev/shm)
+  int device = 0;
+  if (path) { struct stat st;  if (!user_string_ok ((u64) path)) return -LE_EFAULT;  char nb[FD_PATH];  long er = 0;  const char *name = at_name (AT_FDCWD, path, nb, &er);  if (!name || u_stat (name, &st) != 0 || strncmp (name, "/dev/", 5) == 0) return -LE_ENOENT;  device = st.st_dev; }   // (a name that does not exist: Python probes /dev/shm)
   long *f = buf;
   memset (buf, 0, 120);
   if (path) {                                                  // a USB stick: its own numbers
     unsigned long bs, bl, bf;
     if (fatfs_space (path, &bs, &bl, &bf) == 0) { f[0] = 0x4d44;  f[1] = bs;  f[2] = bl;  f[3] = f[4] = bf;  f[8] = 255;  f[9] = bs;  return 0; }
   }
+  if (!path) {
+    int gfd = pfd2gfd (fd);
+    if (fd < 0 || gfd == -1) return -LE_EBADF;
+    if (gfd >= 0 && (gfd >> 8) == FS_MINIX) device = mx_status[gfd & 0xff].int_inode->device;
+  }
+  if (device == DEV_HDA || device == DEV_HDB || device == DEV_FD1) {        // a Minix file system: count the free blocks, like df
+    struct diskfree_query q;
+    q.device = device;
+    mx_diskfree (&q);
+    f[0] = 0x4d5a;  f[1] = f[9] = 1024;  f[2] = q.size;  f[3] = f[4] = q.free;  f[5] = f[6] = mx_fs (device)->ninodes;  f[8] = mx_fs (device)->name_len;
+    return 0;
+  }
   f[0] = 0x2478;  f[1] = 1024;  f[2] = 32768;  f[3] = f[4] = 16384;  f[5] = 2048;  f[6] = 1024;   // type, bsize, blocks, bfree, bavail, files, ffree
   f[8] = 30;  f[9] = 1024;                                    // (f[7] is the fsid) namelen, frsize
   return 0;
 }
 
-static long linux_openat (context_t *r, int dirfd, const char *path, int flags) {
+static long open_maps (int flags);                            // (the section on /proc/self/maps)
+
+static long linux_openat (int dirfd, const char *path, int flags) {
   if (!user_string_ok ((u64) path)) return -LE_EFAULT;
+  if (strcmp (path, "/proc/self/maps") == 0) return open_maps (flags);
   char nbuf[FD_PATH];  long err = 0;
   const char *name = at_name (dirfd, path, nbuf, &err);
   if (!name) return err;
@@ -1510,12 +1653,12 @@ static long linux_openat (context_t *r, int dirfd, const char *path, int flags) 
   // (syscall_open of the book turns the file into a descriptor of the process at once and leaves the open file behind when the table is full: ask for the
   // file first, then for a place in the table, and give the file back if there is none)
   int gfd0 = u_open ((char *) path, uflags, 0);
-  if (gfd0 < 0) return linux_error (LE_ENOENT);
-  long fd = gfd2pfd (gfd0);
-  if (fd < 0) { u_close (gfd0);  return -LE_EMFILE; }
+  if (gfd0 < 0) return exists && mx_get_free_status_entry () < 0 ? -LE_ENFILE : linux_error (LE_ENOENT);       // (the table of open files of the whole system is full)
+  long fd = new_pfd (gfd0, flags & LO_CLOEXEC);
+  if (fd < 0) return fd;
   if ((flags & LO_NONBLOCK) && is_input (pfd2gfd (fd))) input_set_nonblock (fd, 1);
-  if ((flags & LO_TRUNC) && (flags & 3) != 0 && linux_ftruncate (fd, 0) < 0) {   // the book has no O_TRUNC: shorten the file now
-    ulix_call (r, syscall_close, fd, 0, 0, 0, 0);
+  if ((flags & LO_TRUNC) && (flags & 3) != 0 && !device && linux_ftruncate (fd, 0) < 0) {   // the book has no O_TRUNC: shorten the file now
+    linux_close (fd);
     return -LE_EACCES;
   }
   {                                                           // remember the absolute name for later *at calls with this descriptor
@@ -1623,6 +1766,7 @@ static long linux_uname (char *u) {
 
 #define CLONE_VM             0x00000100
 #define CLONE_FS             0x00000200
+#define CLONE_VFORK          0x00004000
 #define CLONE_FILES          0x00000400
 #define CLONE_SIGHAND        0x00000800
 #define CLONE_THREAD         0x00010000
@@ -1634,6 +1778,37 @@ static long linux_uname (char *u) {
 extern int  arch_clone_thread (context_t *r, u64 stack, u64 tls, int set_tls);
 extern void arch_set_clear_tid (thread_id t, u64 addr);
 extern void arch_linux_exit (context_t *r, int code, int group);
+
+// prctl: only the name of the calling thread, which pthread_setname_np sets (at most 15 characters). A thread without one is called like its program
+#define THREAD_NAME 16
+static char thread_name[MAX_THREADS][THREAD_NAME];
+static long linux_prctl (int what, char *name) {
+  char *mine = thread_name[current_task];
+  if (what != 15 && what != 16) return -LE_EINVAL;                  // PR_SET_NAME, PR_GET_NAME
+  if (!user_ok ((u64) name, THREAD_NAME, what == 16) && !user_ok ((u64) name, 1, what == 16)) return -LE_EFAULT;
+  if (what == 15) { strncpy (mine, name, THREAD_NAME - 1);  mine[THREAD_NAME - 1] = 0;  return 0; }
+  if (!mine[0]) {                                                   // the last part of the path in the command line
+    const char *c = thread_table[current_task].cmdline, *start = c;
+    for (; *c && *c != ' '; c++) if (*c == '/') start = c + 1;
+    for (int i = 0; i < THREAD_NAME - 1 && start + i < c; i++) mine[i] = start[i];
+  }
+  memcpy (name, mine, THREAD_NAME);
+  return 0;
+}
+
+// getrusage: the CPU time of the process, or of the calling thread. The timer counts in steps of 10 ms and does not tell user and system time apart; threads and
+// children that have ended are not in the sum
+struct linux_rusage { long user_sec, user_usec, system_sec, system_usec, rest[14]; };
+static long linux_getrusage (int who, struct linux_rusage *out) {
+  extern unsigned proc_ticks[];                                     // stats.c
+  if (who < -1 || who > 1) return -LE_EINVAL;
+  if (!user_ok ((u64) out, sizeof *out, 1)) return -LE_EFAULT;
+  unsigned long ticks = 0;
+  for (int t = 2; t < MAX_THREADS; t++)
+    if (thread_table[t].used && (who == 1 ? t == current_task : who == 0 && thread_table[t].pid == thread_table[current_task].pid)) ticks += proc_ticks[t];
+  *out = (struct linux_rusage) { .user_sec = ticks / 100, .user_usec = ticks % 100 * 10000 };
+  return 0;
+}
 
 // clone: either what musl's fork () asks for (only SIGCHLD in the flags: a copy of the process), or a thread (the flags of pthread_create)
 // sched_getaffinity: every CPU that is online may run the thread (bit n = CPU n). os.cpu_count () and musl's sysconf (_SC_NPROCESSORS_ONLN) count these bits.
@@ -1648,8 +1823,14 @@ static long linux_sched_getaffinity (int pid, u64 size, u64 *mask) {
 }
 
 static long linux_clone (context_t *r, u64 flags, u64 stack, int *ptid, u64 tls, int *ctid) {
-  if ((flags & 0xff) == 17 && !(flags & ~0xffUL)) {
+  // posix_spawn asks for a child that borrows the memory of the parent until execve (CLONE_VM and CLONE_VFORK), on a stack of its own. A copy does as well:
+  // the child only reads what the parent has prepared, and says through a pipe that closes with execve whether all went well
+  if ((flags & 0xff) == 17 && !(flags & ~(0xffUL | CLONE_VM | CLONE_VFORK))) {
+    u64 sp = r->sp_el0;
+    if (stack) r->sp_el0 = stack;
     int pid = u_fork (r);
+    r->sp_el0 = sp;
+    if (pid > 0) thread_name[pid][0] = 0;                           // (a new program gets its own name)
     return pid < 0 ? -LE_EAGAIN : pid;
   }
   u64 thread_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
@@ -1662,6 +1843,7 @@ static long linux_clone (context_t *r, u64 flags, u64 stack, int *ptid, u64 tls,
   if (flags & CLONE_PARENT_SETTID) *ptid = tid;
   if (flags & CLONE_CHILD_SETTID)  *ctid = tid;
   if (flags & CLONE_CHILD_CLEARTID) arch_set_clear_tid (tid, (u64) ctid);
+  memcpy (thread_name[tid], thread_name[current_task], THREAD_NAME);
   altstack[tid].size = 0;                                           // (a new thread has no alternate signal stack)
   itimer_set (tid, 0, 0);                                           // (a new process has no interval timer)
   return tid;
@@ -1683,14 +1865,17 @@ static int wait_status (int exitcode) {
   return (exitcode & 0xff) @<< 8;
 }
 
-// The environment of execve: copied here before the old program is gone, and taken by the kernel when it builds the first stack of the new
-// program (build_linux_stack in arch_thread.c). A program that is started by the kernel itself (init, the servers) has no copy: it gets PATH=/bin, TERM=xterm and HOME=/.
-#define EXEC_ENV_MAX 1200                                    // bytes of strings (the first stack page also holds the arguments)
-#define EXEC_ENV_N 24                                        // and the number of variables
+// The environment of execve: the kernel copies it before the old program is gone, and takes it when it builds the first stack of the new program
+// (build_linux_stack in arch_thread.c). Both happen under the lock of exec, so two programs that start at the same time do not get each other's environment.
+// A program that is started by the kernel itself (init, the servers) has none: it gets PATH=/bin, TERM=xterm and HOME=/.
+#define EXEC_ENV_MAX (48 * 1024)                             // bytes of strings (START_TEXT in arch_thread.c)
+#define EXEC_ENV_N 1024                                      // and the number of variables (START_COUNT)
 static char exec_env[EXEC_ENV_MAX];
 static int exec_env_count = -1, exec_env_len;
+static char **exec_envp[MAX_THREADS];                        // the third argument of execve
+static long exec_env_error[MAX_THREADS];
 
-static long exec_env_copy (char **envp) {
+static long exec_env_read (char **envp) {
   exec_env_count = -1;
   if (!envp) return 0;                                       // (no environment given: the default one)
   int n = 0, len = 0;
@@ -1698,11 +1883,11 @@ static long exec_env_copy (char **envp) {
     if (!user_ok ((u64) &envp[n], 8, 0)) return -LE_EFAULT;
     char *e = envp[n];
     if (!e) break;
-    if (n >= EXEC_ENV_N) return -7;                          // E2BIG
+    if (n >= EXEC_ENV_N) return -LE_E2BIG;
     int l = 0;
     for (;; l++) {                                           // the string, byte by byte (every page it touches must be there)
       u64 va = (u64) e + l;
-      if (len + l >= EXEC_ENV_MAX) return -7;
+      if (len + l >= EXEC_ENV_MAX) return -LE_E2BIG;
       if ((l == 0 || (va & 4095) == 0) && !user_to_phys (va, 0)) return -LE_EFAULT;
       if (!(exec_env[len + l] = *(char *) va)) break;
     }
@@ -1711,6 +1896,8 @@ static long exec_env_copy (char **envp) {
   exec_env_count = n;  exec_env_len = len;
   return 0;
 }
+
+int linux_exec_env_copy (void) { return exec_env_error[current_task] = exec_env_read (exec_envp[current_task]); }       // (called by u_execv under its lock)
 
 const char *linux_exec_env (int *count, int *len) {          // (called once by the kernel for the new program)
   *count = exec_env_count;  *len = exec_env_len;
@@ -1770,6 +1957,7 @@ no nanoseconds (the file system stores whole seconds).
 
 <<linux_abi.c: file status, directories and descriptors>>=
 extern struct mx_filestat mx_status[];
+extern int is_eventfd (int gfd), is_epoll (int gfd), is_sock (int gfd);
 #define FS_PIPE_NR 4                                            // the file system number of pipes (pipes.c)
 
 struct kstat {                                                  // struct stat of Linux/AArch64, 128 bytes
@@ -1800,6 +1988,8 @@ static long linux_fstat (int fd, struct kstat *k) {
   kstat_clear (k);
   if (gfd < 0 || (gfd >> 8) == FS_DEV || (gfd >> 8) == 5 || is_v3d (gfd)) { k->st_mode = S_IFCHR | 0620; return 0; }    // the terminal (negative numbers) and the devices
   if ((gfd >> 8) == FS_PIPE_NR)        { k->st_mode = S_IFIFO | 0600; return 0; }
+  if (is_sock (gfd))                   { k->st_mode = 0140000 | 0777; return 0; }       // S_IFSOCK
+  if (is_eventfd (gfd) || is_epoll (gfd)) { k->st_mode = 0600; return 0; }
   if (is_ushm (gfd))                   { k->st_mode = S_IFREG | 0600; k->st_nlink = 1; k->st_size = ushm_size (gfd); k->st_blocks = (k->st_size + 511) / 512; return 0; }
   if ((gfd >> 8) == FS_FAT) {                                  // a file of a USB stick
     struct stat st = { 0 };
@@ -1900,39 +2090,41 @@ static long linux_getdents64 (int fd, char *buf, u64 size) {
 \paragraph{Descriptors.} \texttt{dup}, \texttt{dup3} and \texttt{fcntl (F\_DUPFD)} copy an entry of the process's descriptor table with
 \texttt{u\_share}, the function that \texttt{fork} uses (chapter~\ref{ch:pipes}). For a file that gives a second descriptor of the \emph{same} open file,
 so both share the read/write position as in Unix (the book's \texttt{u\_reopen} made a copy with its own position); for a pipe end it is one more user of
-the same end. The table has 64 entries (\texttt{MAX\_PFD} is 16 in the book; the Makefile variable \texttt{PORT\_PFD} sets the port's value, see section~60 of \texttt{ARM64-PORT.md}),
-so \texttt{EMFILE} comes at 61 open files; \texttt{open} now gives the file back when there is no free entry. \texttt{pipe2} and \texttt{dup3} use the
-book's calls from \texttt{pipes.c}; \texttt{O\_NONBLOCK} works for pipes, the flag \texttt{O\_CLOEXEC} is accepted and ignored (a descriptor
-is never closed by \texttt{exec} yet).
+the same end. The table has 1024 entries (\texttt{MAX\_PFD} is 16 in the book; the Makefile variable \texttt{PORT\_PFD} sets the port's value, see sections~60 and 97 of \texttt{ARM64-PORT.md});
+\texttt{open} gives the file back when there is no free entry. (The whole system has 256 open files of the disk, 128 pipes and 256 sockets.) \texttt{pipe2} and \texttt{dup3} use the
+book's calls from \texttt{pipes.c}; \texttt{O\_NONBLOCK} works for pipes.
 
 <<linux_abi.c: file status, directories and descriptors>>=
 extern void syscall_pipe (context_t *r), syscall_dup2 (context_t *r);
 extern void pipe_set_nonblock (int gfd, int on);
 extern int  pipe_is_nonblock (int gfd);
 
-static long linux_dup_from (int old, int from) {
-  TCB *t = &thread_table[thread_table[current_task].pid];
+static long linux_dup_from (int old, int from, int close_on_exec) {
   int gfd = pfd2gfd (old);
   if (old < 0 || old >= MAX_PFD || gfd == -1) return -LE_EBADF;
   if (from < 0 || from >= MAX_PFD) return -LE_EINVAL;
-  for (int pfd = from; pfd < MAX_PFD; pfd++)
-    if (t->files[pfd] == -1) { t->files[pfd] = gfd >= 0 ? u_share (gfd) : gfd;  copy_fd_path (gfd, t->files[pfd]);  return pfd; }
-  return -LE_EMFILE;
+  int copy = gfd >= 0 ? u_share (gfd) : gfd;                      // (the terminal has negative numbers and is not counted)
+  if (copy == -1) return -LE_EMFILE;
+  copy_fd_path (gfd, copy);
+  return new_pfd_from (copy, from, close_on_exec);
 }
 
 static long linux_dup3 (context_t *r, int old, int new, int flags) {
   if (old == new) return -LE_EINVAL;                             // (dup2 allows it, dup3 does not)
-  if (flags & ~02000000) return -LE_EINVAL;
+  if (flags & ~LO_CLOEXEC) return -LE_EINVAL;
+  epoll_forget (thread_table[current_task].pid, new);
   int k = ulix_call (r, syscall_dup2, old, new, 0, 0, 0);
-  if (k >= 0) copy_fd_path (pfd2gfd (old), pfd2gfd (k));
-  return k < 0 ? -LE_EBADF : k;
+  if (k < 0) return -LE_EBADF;
+  copy_fd_path (pfd2gfd (old), pfd2gfd (k));
+  set_cloexec (k, flags & LO_CLOEXEC);
+  return k;
 }
 
 static long linux_pipe2 (context_t *r, int *fds, int flags) {
   if (!user_ok ((u64) fds, 8, 1)) return -LE_EFAULT;
   int k = ulix_call (r, syscall_pipe, (long) fds, 0, 0, 0, 0);
   if (k < 0) return -LE_EMFILE;
-  for (int i = 0; i < 2; i++) pipe_set_nonblock (pfd2gfd (fds[i]), (flags & LO_NONBLOCK) != 0);
+  for (int i = 0; i < 2; i++) { pipe_set_nonblock (pfd2gfd (fds[i]), (flags & LO_NONBLOCK) != 0);  set_cloexec (fds[i], flags & LO_CLOEXEC); }
   return 0;
 }
 
@@ -1942,19 +2134,28 @@ static long linux_pipe2 (context_t *r, int *fds, int flags) {
 #define F_GETFL 3
 #define F_SETFL 4
 #define F_DUPFD_CLOEXEC 1030
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+extern int is_eventfd (int gfd), is_epoll (int gfd), eventfd_is_nonblock (int gfd);
+extern void eventfd_set_nonblock (int gfd, int on);
 
 static long linux_fcntl (int fd, int cmd, long arg) {
   int gfd = pfd2gfd (fd);
   if (fd < 0 || gfd == -1) return -LE_EBADF;
   switch (cmd) {
-    case F_DUPFD: case F_DUPFD_CLOEXEC: return linux_dup_from (fd, arg);
-    case F_GETFD: case F_SETFD: return 0;                        // no close-on-exec yet
+    case F_DUPFD: case F_DUPFD_CLOEXEC: return linux_dup_from (fd, arg, cmd == F_DUPFD_CLOEXEC);
+    case F_GETFD: return get_cloexec (fd);
+    case F_SETFD: set_cloexec (fd, arg & 1);  return 0;
+    case F_ADD_SEALS: return is_ushm (gfd) ? ushm_seal (gfd, arg) : -LE_EINVAL;
+    case F_GET_SEALS: return is_ushm (gfd) ? ushm_seals (gfd) : -LE_EINVAL;
     case F_SETFL: if (is_input (gfd)) input_set_nonblock (fd, (arg & LO_NONBLOCK) != 0);
                   if (is_sock (gfd)) sock_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);
                   if (gfd >= 0 && (gfd >> 8) == FS_PIPE_NR) pipe_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);
+                  if (is_eventfd (gfd)) eventfd_set_nonblock (gfd, (arg & LO_NONBLOCK) != 0);
                   return 0;                                      // (files and terminals: accepted, but they are never non-blocking)
     case F_GETFL: {                                              // the access mode (and append) that the file was opened with
       if (is_sock (gfd)) return 2 | (sock_is_nonblock (gfd) ? LO_NONBLOCK : 0);
+      if (is_eventfd (gfd)) return 2 | (eventfd_is_nonblock (gfd) ? LO_NONBLOCK : 0);
       if (is_input (gfd)) return (gfd & 0x80) ? LO_NONBLOCK : 0;
       if (gfd < 0 || (gfd >> 8) != FS_MINIX) return gfd >= 0 && (gfd >> 8) == FS_PIPE_NR ? (gfd & 1) | (pipe_is_nonblock (gfd) ? LO_NONBLOCK : 0) : 2;
       int m = mx_status[gfd & 0xff].mode;
@@ -1994,7 +2195,16 @@ static long linux_prlimit64 (int pid, int res, const struct rlim *new, struct rl
 }
 
 #define LE_EFBIG_ 27
+#define MAX_FILE_POS 0x7fffffffL            // the positions in the files of the book are signed 32-bit numbers
 extern int u_lseek (int gfd, int offset, int whence), u_write (int gfd, void *buf, int n);
+// may lseek go there? (The book takes an int, so 4 GByte would become 0, and it makes 0 of a negative position.)
+static int position_ok (int gfd, long offset, int whence) {
+  if (gfd < 0 || (gfd >> 8) != FS_MINIX || !mx_status[gfd & 0xff].int_inode) return 1;
+  struct mx_filestat *st = &mx_status[gfd & 0xff];
+  long pos = offset + (whence == 1 ? st->pos : whence == 2 ? (long) st->int_inode->i_size : 0);
+  return pos >= 0 && pos <= MAX_FILE_POS;
+}
+
 static long linux_ftruncate (int fd, long length) {
   int gfd = pfd2gfd (fd);
   if (fd >= 0 && gfd >= 0 && is_ushm (gfd)) return ushm_resize (gfd, length);               // a region of named shared memory: bigger, never smaller
@@ -2002,6 +2212,7 @@ static long linux_ftruncate (int fd, long length) {
   if (fd < 0 || gfd < 0 || (gfd >> 8) != FS_MINIX) return -LE_EBADF;
   struct int_minix2_inode *in = mx_status[gfd & 0xff].int_inode;
   if (in && (long) in->i_size == length) return 0;             // nothing to cut off (the book refuses that: open (..., O_CREAT | O_TRUNC) of a new file failed)
+  if (length > MAX_FILE_POS) return -LE_EFBIG_;
   if (in && length > (long) in->i_size) {                      // growing: the book's ftruncate only cuts, so the new part is written as zeros
     static char zeros[1024];
     long here = u_lseek (gfd, 0, 1), at = in->i_size;
@@ -2011,6 +2222,35 @@ static long linux_ftruncate (int fd, long length) {
     return 0;
   }
   return u_ftruncate (gfd, length) < 0 ? -LE_EACCES : 0;
+}
+
+// pread and pwrite: at a position, the position of the file stays where it is. (The file system functions of the book know only the position of the open file, so it
+// is moved and put back; another thread that reads the same open file in this moment would see it.)
+static long linux_pread (int fd, u64 buf, u64 n, long pos, int write) {
+  int gfd = pfd2gfd (fd);
+  if (fd < 0 || gfd == -1) return -LE_EBADF;
+  if (pos < 0) return -LE_EINVAL;
+  if (!user_ok (buf, n, !write)) return -LE_EFAULT;
+  if (is_ushm (gfd)) return ushm_io (gfd, (void *) buf, n, pos, write);
+  if (gfd < 0 || ((gfd >> 8) != FS_MINIX && (gfd >> 8) != FS_FAT)) return -29;        // ESPIPE
+  if (pos > MAX_FILE_POS) return write ? -LE_EFBIG_ : 0;
+  long here = u_lseek (gfd, 0, 1);
+  if (n > 0x40000000) n = 0x40000000;
+  if (u_lseek (gfd, pos, 0) < 0) return -LE_EINVAL;
+  long k = write ? u_write (gfd, (void *) buf, n) : u_read (gfd, (void *) buf, n);
+  u_lseek (gfd, here, 0);
+  return k < 0 ? linux_error (LE_EIO) : k;
+}
+
+// fallocate: the file is at least that big afterwards (the other modes of Linux, such as punching holes, do not exist here)
+static long linux_fallocate (int fd, int mode, long off, long len) {
+  int gfd = pfd2gfd (fd);
+  if (fd < 0 || gfd == -1) return -LE_EBADF;
+  if (mode) return -LE_EOPNOTSUPP;
+  if (off < 0 || len <= 0) return -LE_EINVAL;
+  if (is_ushm (gfd)) return off + len > ushm_size (gfd) ? ushm_resize (gfd, off + len) : 0;
+  if (gfd < 0 || (gfd >> 8) != FS_MINIX) return -LE_ENODEV;
+  return off + len > (long) mx_status[gfd & 0xff].int_inode->i_size ? linux_ftruncate (fd, off + len) : 0;
 }
 
 static long linux_readlinkat (int dirfd, const char *path, char *buf, u64 size) {
@@ -2042,6 +2282,33 @@ static long linux_linkat (int olddir, const char *old, int newdir, const char *n
   if ((st.st_mode & S_IFMT) == S_IFDIR) return -LE_EPERM;
   if (u_stat (new, &st2) == 0) return -LE_EEXIST;
   return u_link (old, new) == 0 ? 0 : linux_error (LE_EXDEV);         // (what is left: another disk, or a directory that does not exist)
+}
+
+@
+\paragraph{\texttt{/proc/self/maps}.} Linux shows the address space of a process as a text file, one line for each range: the addresses, the rights, where it comes from. A few programs read it to find
+their own stack or the start of a library. There is no \texttt{/proc} here; [[linux_openat]] knows this one name. When it is opened the text is made from the page tables ([[entry_of]] goes over them in big steps) and put into a region without a
+name (chapter~\ref{ch:guikernel}), which can be read like a file. The kernel does not know which file a page came from, so only the heap and the stack have names.
+
+<<linux_abi.c: file status, directories and descriptors>>=
+static long open_maps (int flags) {
+  long gfd = memfd_new (0), err = 0;
+  if (gfd < 0) return gfd;
+  u64 l0 = arch_as_l0 (current_as), size, pos = 0;
+  for (u64 va = 0, start = 0, have = 0; err >= 0 && va <= USER_END; va = (va & ~(size - 1)) + size) {
+    u64 e = va < USER_END ? *entry_of (l0, va, &size) : (size = 4096, 0);
+    u64 kind = !e ? 0 : 1 | ((e & (PTE_VALID | PTE_LAZY | PTE_SWAPPED)) && (e & PTE_AP_USER) ? 2 : 0) | (!(e & PTE_RO) || (e & PTE_COW) ? 4 : 0) | (!(e & PTE_UXN) ? 8 : 0) | (e & PTE_SHARED ? 16 : 0);
+    if (kind == have) continue;
+    if (have) {
+      char line[96];
+      const char *name = va == USER_LOW_END ? "[stack]" : start < address_spaces[current_as].memend && va >= address_spaces[current_as].memend ? "[heap]" : "";
+      int n = sprintf (line, "%08lx-%08lx %c%c%c%c 00000000 00:00 0          %s\n", start, va, have & 2 ? 'r' : '-', (have & 6) == 6 ? 'w' : '-', (have & 10) == 10 ? 'x' : '-', have & 16 ? 's' : 'p', name);
+      err = ushm_io (gfd, line, n, pos, 1);
+      pos += n;
+    }
+    start = va;  have = kind;
+  }
+  if (err < 0) { u_close (gfd);  return err; }
+  return new_pfd (gfd, flags & LO_CLOEXEC);
 }
 
 @
@@ -2112,14 +2379,18 @@ extern int  sock_connect (int gfd, const struct saddr *a), sock_shutdown (int gf
 extern int  sock_name (int gfd, int peer, struct saddr *a), sock_type (int gfd), sock_is_nonblock (int gfd), sock_error (int gfd);
 extern int  sock_peercred (int gfd, int who[3]);
 extern int  sock_bind_unix (int gfd, const char *path), sock_connect_unix (int gfd, const char *path), sock_is_unix (int gfd);
-extern long sock_send (int gfd, const void *buf, u64 n, const struct saddr *to);
+extern long sock_send (int gfd, const void *buf, u64 n, const struct saddr *to, int flags);
+extern int  sock_is_local (int gfd);
+extern long sock_send_passed (int gfd, const void *buf, u64 n, int flags, const int *gfds, int ngfds);          // with descriptors (SCM_RIGHTS)
+extern long sock_recv_passed (int gfd, void *buf, u64 n, int flags, int *gfds, int *ngfds);
+extern long sock_activity (int gfd), pipe_activity (int gfd), eventfd_activity (int gfd);
+extern int  eventfd_ready (int gfd), epoll_ready (int gfd);
 extern long sock_recv (int gfd, void *buf, u64 n, struct saddr *from, int flags);
 extern void sock_set_nonblock (int gfd, int on), sock_set_rcvtimeo (int gfd, long ms);
 extern long sock_get_rcvtimeo (int gfd), sock_get_sndtimeo (int gfd);
 extern void sock_set_sndtimeo (int gfd, long ms);
 extern int  pipe_ready (int gfd);
 extern int  net_poll_once (void);
-extern int  gfd2pfd (int gfd);
 
 #define LE_EAFNOSUPPORT 97
 #define LE_ENOTSOCK     88
@@ -2201,21 +2472,18 @@ static int sock_arg (int fd, long *err) {                 // the global descript
 static long linux_socket (int domain, int type, int protocol) {
   if (domain != 1 && domain != 2 && domain != 10) return -LE_EAFNOSUPPORT;
   int gfd = sock_new (domain, type & 0xf, (type & SOCK_NONBLOCK_) != 0);
-  if (gfd < 0) return linux_error (LE_EMFILE);
-  int pfd = gfd2pfd (gfd);
-  if (pfd < 0) { sock_close (gfd);  return -LE_EMFILE; }
-  return pfd;
+  return gfd < 0 ? linux_error (LE_EMFILE) : new_pfd (gfd, type & LO_CLOEXEC);
 }
 
 // socketpair (AF_UNIX, SOCK_STREAM): two connected sockets for the program's own use (chapter \ref{ch:sockets})
-static long linux_socketpair (context_t *r, int domain, int type, int protocol, int *sv) {
+static long linux_socketpair (int domain, int type, int protocol, int *sv) {
   if (domain != 1) return -LE_EAFNOSUPPORT;
   if ((type & 0xf) != 1) return -LE_EINVAL;
   if (!user_ok ((u64) sv, 8, 1)) return -LE_EFAULT;
   int g0, g1;
   if (sock_pair (&g0, &g1, (type & SOCK_NONBLOCK_) != 0) < 0) return linux_error (LE_EMFILE);
-  int p0 = gfd2pfd (g0), p1 = p0 < 0 ? -1 : gfd2pfd (g1);
-  if (p1 < 0) { if (p0 >= 0) ulix_call (r, syscall_close, p0, 0, 0, 0, 0);  sock_close (g0);  sock_close (g1);  return -LE_EMFILE; }
+  long p0 = new_pfd (g0, type & LO_CLOEXEC), p1 = new_pfd (g1, type & LO_CLOEXEC);
+  if (p0 < 0 || p1 < 0) { if (p0 >= 0) linux_close (p0);  return -LE_EMFILE; }
   sv[0] = p0;  sv[1] = p1;
   return 0;
 }
@@ -2239,7 +2507,7 @@ static long linux_sendto (int fd, const void *buf, u64 n, int flags, const void 
   if (gfd < 0) return e;
   if (!user_ok ((u64) buf, n, 0)) return -LE_EFAULT;
   if (addr && (e = get_sockaddr (addr, alen, &a)) != 0) return e;
-  return sock_send (gfd, buf, n, addr ? &a : 0);
+  return sock_send (gfd, buf, n, addr ? &a : 0, flags);
 }
 
 static long linux_recvfrom (int fd, void *buf, u64 n, int flags, void *addr, unsigned *alen) {
@@ -2264,8 +2532,8 @@ static long linux_accept (int fd, void *addr, unsigned *alen, int flags) {
   if (addr && (!alen || !user_ok ((u64) alen, 4, 1) || !user_ok ((u64) addr, *alen, 1))) return -LE_EFAULT;
   int ng;  unsigned ip;  unsigned short port;
   if ((e = sock_accept (gfd, &ng, &ip, &port, (flags & SOCK_NONBLOCK_) != 0)) != 0) return e;
-  int pfd = gfd2pfd (ng);
-  if (pfd < 0) { sock_close (ng);  return -LE_EMFILE; }
+  long pfd = new_pfd (ng, flags & LO_CLOEXEC);
+  if (pfd < 0) return pfd;
   struct saddr a = { 0, ip, { 0 }, port };
   if (sock_is_unix (ng)) put_unix_family (addr, alen);
   else put_sockaddr (addr, alen, &a);
@@ -2334,8 +2602,8 @@ static long linux_setsockopt (int fd, int level, int opt, const void *val, unsig
 }
 
 // sendmsg and recvmsg: the same as sendto and recvfrom, with the data in several pieces (iov) and the address in a struct. A datagram is put together in
-// (or taken apart from) a buffer on the stack, as it is only one frame long. The ancillary data (msg_control) is not supported: none is ever received
-// and none is sent (it is ignored), msg_controllen is set to 0 and msg_flags to 0 (a datagram that is too long is cut without MSG_TRUNC).
+// (or taken apart from) a buffer on the stack, as it is only one frame long. (A datagram that is too long is cut without MSG_TRUNC.) Of the ancillary data
+// (msg_control) only descriptors are known, SCM_RIGHTS: a header and then the numbers of the descriptors (section "Descriptors that travel through a socket").
 struct msghdr_ { void *name; unsigned namelen, pad1; struct iovec *iov; long iovlen; void *control; long controllen; int flags, pad2; };
 
 static long msg_check (struct msghdr_ *m, int write, u64 *total) {
@@ -2347,6 +2615,55 @@ static long msg_check (struct msghdr_ *m, int write, u64 *total) {
     *total += m->iov[i].len;
   }
   return 0;
+}
+
+struct cmsghdr_ { u64 len;  int level, type; };
+#define SCM_RIGHTS_MAX 253
+#define MSG_CTRUNC_ 8
+#define MSG_CMSG_CLOEXEC_ 0x40000000
+
+// the descriptors in the ancillary data of m: one more reference on each file, written to gfds. How many, or minus an error
+static long take_rights (struct msghdr_ *m, int *gfds) {
+  int n = 0;
+  long err = 0, size = m->controllen;                                  // (copies: another thread of the program could change m after the check)
+  char *control = (char *) m->control;
+  if (!control || size < (long) sizeof (struct cmsghdr_)) return 0;
+  if (size > 4096 || !user_ok ((u64) control, size, 0)) return -LE_EFAULT;
+  for (long at = 0; !err && at + (long) sizeof (struct cmsghdr_) <= size; ) {
+    struct cmsghdr_ *h = (struct cmsghdr_ *) (control + at);
+    u64 len = h->len;
+    if (len < sizeof *h || len > (u64) (size - at)) { err = -LE_EINVAL;  break; }
+    if (h->level == SOL_SOCKET && h->type == 1) {
+      int *fds = (int *) (h + 1);
+      for (u64 i = 0; !err && i < (len - sizeof *h) / 4; i++) {
+        int gfd = fds[i] < 0 ? -1 : pfd2gfd (fds[i]);
+        if (gfd == -1) err = -LE_EBADF;
+        else if (n == SCM_RIGHTS_MAX) err = -LE_EINVAL;
+        else gfds[n++] = gfd >= 0 ? u_share (gfd) : gfd;
+      }
+    }
+    at += (len + 7) & ~7UL;
+  }
+  if (err) { while (n) u_close (gfds[--n]);  return err; }
+  return n;
+}
+
+// the receiving side: descriptors for these files, and the ancillary data that names them. What does not fit is closed (MSG_CTRUNC)
+static void give_rights (struct msghdr_ *m, const int *gfds, int n, int close_on_exec) {
+  struct cmsghdr_ *control = (struct cmsghdr_ *) m->control;           // (copies, as above)
+  long size = m->controllen;
+  long room = control && size > 0 && user_ok ((u64) control, size, 1) ? (size - (long) sizeof (struct cmsghdr_)) / 4 : 0;
+  int done = 0;
+  m->flags = 0;
+  int *fds = (int *) (control + 1);
+  for (int i = 0; i < n; i++) {
+    long pfd = -1;
+    if (done < room) pfd = new_pfd (gfds[i], close_on_exec);  else u_close (gfds[i]);
+    if (pfd >= 0) fds[done++] = pfd;  else m->flags = MSG_CTRUNC_;
+  }
+  if (done) *control = (struct cmsghdr_) { sizeof (struct cmsghdr_) + 4 * done, SOL_SOCKET, 1 };
+  u64 used = done ? (sizeof (struct cmsghdr_) + 4 * done + 7) & ~7UL : 0;
+  if (used < (u64) size) m->controllen = used;
 }
 
 static long linux_sendmsg (int fd, struct msghdr_ *m, int flags) {
@@ -2361,13 +2678,16 @@ static long linux_sendmsg (int fd, struct msghdr_ *m, int flags) {
     if (total > sizeof buf) return -LE_EMSGSIZE;
     u64 at = 0;
     for (long i = 0; i < m->iovlen; i++) { memcpy (buf + at, m->iov[i].base, m->iov[i].len);  at += m->iov[i].len; }
-    return sock_send (gfd, buf, total, m->name ? &a : 0);
+    return sock_send (gfd, buf, total, m->name ? &a : 0, flags);
   }
-  long sent = 0;                                                       // a stream: one piece after the other
+  int gfds[SCM_RIGHTS_MAX], n = 0;
+  if (sock_is_local (gfd) && total && (n = take_rights (m, gfds)) < 0) return n;
+  long sent = 0;                                                       // a stream: one piece after the other (the descriptors go with the first one)
   for (long i = 0; i < m->iovlen; i++) {
     if (!m->iov[i].len) continue;
-    long k = sock_send (gfd, m->iov[i].base, m->iov[i].len, 0);
-    if (k < 0) return sent ? sent : k;
+    long k = n ? sock_send_passed (gfd, m->iov[i].base, m->iov[i].len, flags, gfds, n) : sock_send (gfd, m->iov[i].base, m->iov[i].len, 0, flags);
+    if (k <= 0) { while (n) u_close (gfds[--n]);  return sent ? sent : k; }
+    n = 0;                                                             // (they are on the way)
     sent += k;
     if ((u64) k < m->iov[i].len) break;
   }
@@ -2381,6 +2701,16 @@ static long linux_recvmsg (int fd, struct msghdr_ *m, int flags) {
   if (gfd < 0) return e;
   if ((e = msg_check (m, 1, &total)) != 0) return e;
   if (m->name && !user_ok ((u64) m->name, m->namelen, 1)) return -LE_EFAULT;
+  if (sock_is_local (gfd)) {                                           // a local stream: the first piece that is not empty (a short read is allowed), and descriptors
+    int gfds[SCM_RIGHTS_MAX + 1], n = 0;
+    long i = 0, k = 0;
+    while (i < m->iovlen && !m->iov[i].len) i++;
+    if (i < m->iovlen) k = sock_recv_passed (gfd, m->iov[i].base, m->iov[i].len, flags, gfds, &n);
+    if (k < 0) return k;
+    give_rights (m, gfds, n, flags & MSG_CMSG_CLOEXEC_);
+    m->namelen = 0;
+    return k;
+  }
   unsigned char buf[1472];                                             // (a stream gives what fits here: a short read is allowed)
   long k = sock_recv (gfd, buf, total < sizeof buf ? total : sizeof buf, &a, flags & (MSG_DONTWAIT | MSG_PEEK));
   if (k < 0) return k;
@@ -2401,15 +2731,40 @@ static long linux_shutdown (int fd, int how) { long e;  int gfd = sock_arg (fd, 
 \texttt{POLLOUT} 4, \texttt{POLLERR} 8, \texttt{POLLHUP} 16, \texttt{POLLNVAL} 32).
 
 <<linux_abi.c: sockets and poll>>=
-static int poll_bits (int fd) {
-  int gfd = pfd2gfd (fd);
-  if (gfd == -1) return 32;
+int file_ready (int gfd) {                                      // (events.c asks for the files of an epoll set)
+  if (is_eventfd (gfd)) return eventfd_ready (gfd);
+  if (is_epoll (gfd)) return epoll_ready (gfd);
   if (is_sock (gfd)) return sock_ready (gfd);
   if (is_bt (gfd)) return (bt_ready () ? 1 : 0) | 4;             // /dev/bt0: a whole packet has arrived
   if (is_input (gfd)) return input_pending () ? 1 : 0;          // /dev/input: readable when an event is waiting
   if (gfd >= 0 && (gfd >> 8) == FS_PIPE_NR) return pipe_ready (gfd);
   if (gfd == DEV_STDIN) return (tty_key_ready () ? 1 : 0) | 4;  // the terminal: readable when a key is waiting (ncurses waits that way for the rest of an escape sequence)
   return 1 | 4;                                                // a file or a device: ready
+}
+
+static int poll_bits (int fd) { int gfd = pfd2gfd (fd);  return gfd == -1 ? 32 : file_ready (gfd); }
+
+// a number that changes when something happens to the file (EPOLLET); a file that has none gets a new number every time
+long file_activity (int gfd) {
+  static long always;
+  if (is_eventfd (gfd)) return eventfd_activity (gfd);
+  if (is_sock (gfd)) return sock_activity (gfd);
+  if (gfd >= 0 && (gfd >> 8) == FS_PIPE_NR) return pipe_activity (gfd);
+  return ++always;
+}
+
+@
+Somebody who waits here sleeps in the queue of the futexes with a key of its own. Pipes, local sockets and eventfds call [[poll_wake]] when something happens, and the sleepers look at their files at once. The network and the devices do not,
+so a sleeper also looks at every tick of the clock.
+
+<<linux_abi.c: sockets and poll>>=
+static int poll_key;                                           // (only its address is used)
+void poll_wake (void) { futex_wake_key ((u64) &poll_key, -1, MAX_THREADS); }
+
+// sleep until a file changes, but at most until the next tick and not past the deadline (0: none). -EINTR when a signal comes
+static long poll_nap (unsigned long long deadline) {
+  unsigned long long tick = mono_ns () + 10000000ULL;
+  return futex_sleep ((u64) &poll_key, -1, deadline && deadline < tick ? deadline : tick) == -LE_EINTR ? -LE_EINTR : 0;
 }
 
 // wait until count () is not 0, the time is up (timeout: 0 for ever) or a signal comes; the result of count () or minus an error
@@ -2424,8 +2779,7 @@ static long poll_wait (long (*count) (void *), void *arg, struct ts *timeout) {
     if (n != 0) return n;
     if (timeout && mono_ns () >= deadline) return 0;
     if (signal_interrupts ()) return -LE_EINTR;
-    if (!net_poll_once ())                                     // a frame came: look at once; otherwise sleep one tick (no CPU time, the wake-up may be 10 ms late)
-      if (futex_nap () == -LE_EINTR) return -LE_EINTR;
+    if (!net_poll_once () && poll_nap (deadline) < 0) return -LE_EINTR;       // (a frame came: look at once)
   }
 }
 
@@ -2444,7 +2798,7 @@ static long poll_count (void *p) {
 }
 
 static long linux_ppoll (struct pollfd_ *fds, unsigned n, struct ts *timeout) {
-  if (n > 64) return -LE_EINVAL;
+  if (n > MAX_PFD) return -LE_EINVAL;
   if (!user_ok ((u64) fds, n * sizeof *fds, 1) || (timeout && !user_ok ((u64) timeout, sizeof *timeout, 0))) return -LE_EFAULT;
   struct poll_args a = { fds, n };
   return poll_wait (poll_count, &a, timeout ? timeout : 0);
@@ -2479,6 +2833,55 @@ static long linux_pselect6 (int n, unsigned long *r, unsigned long *w, unsigned 
   for (int i = 0; i < words; i++) { a.saved_r[i] = r ? r[i] : 0;  a.saved_w[i] = w ? w[i] : 0; }
   if (x) for (int i = 0; i < words; i++) x[i] = 0;                   // no exceptional conditions
   return poll_wait (select_count, &a, timeout);
+}
+
+@
+\paragraph{\texttt{eventfd} and \texttt{epoll}.} They are chapter~\ref{ch:events}; here is the translation. The results of \texttt{epoll\_wait} go through a small array in the kernel (at most 64 in one call, the next call brings the others).
+
+<<linux_abi.c: sockets and poll>>=
+extern int eventfd_new (unsigned count, int nonblock, int semaphore), epoll_new (void), epoll_collect (int set, struct epoll_event_ *out, int max);
+extern long epoll_change (int set, int op, int pid, int pfd, int gfd, const struct epoll_event_ *ev);
+
+static long linux_eventfd (unsigned count, int flags) {
+  if (flags & ~(LO_CLOEXEC | LO_NONBLOCK | 1)) return -LE_EINVAL;        // (1: EFD_SEMAPHORE)
+  int gfd = eventfd_new (count, (flags & LO_NONBLOCK) != 0, flags & 1);
+  return gfd < 0 ? -LE_EMFILE : new_pfd (gfd, flags & LO_CLOEXEC);
+}
+
+static long linux_epoll_create (int flags) {
+  if (flags & ~LO_CLOEXEC) return -LE_EINVAL;
+  int gfd = epoll_new ();
+  return gfd < 0 ? -LE_EMFILE : new_pfd (gfd, flags & LO_CLOEXEC);
+}
+
+static long linux_epoll_ctl (int efd, int op, int fd, const struct epoll_event_ *ev) {
+  int set = pfd2gfd (efd), gfd = pfd2gfd (fd);
+  struct epoll_event_ e = { 0 };
+  if (set == -1 || gfd == -1) return -LE_EBADF;
+  if (!is_epoll (set)) return -LE_EINVAL;
+  if (gfd >= 0 && ((gfd >> 8) == FS_MINIX || (gfd >> 8) == FS_FAT)) return -LE_EPERM;                       // (a file is always ready: Linux refuses it, too)
+  if (op != 2) { if (!user_ok ((u64) ev, sizeof e, 0)) return -LE_EFAULT;  e = *ev; }
+  long r = epoll_change (set, op, thread_table[current_task].pid, fd, gfd, &e);
+  poll_wake ();                                                           // (another thread may wait for this set)
+  return r;
+}
+
+static long linux_epoll_wait (int efd, struct epoll_event_ *out, int max, int ms) {
+  int set = pfd2gfd (efd);
+  struct epoll_event_ found[64];
+  if (set == -1) return -LE_EBADF;
+  if (!is_epoll (set) || max <= 0) return -LE_EINVAL;
+  if (max > 64) max = 64;
+  if (!user_ok ((u64) out, max * sizeof *out, 1)) return -LE_EFAULT;
+  unsigned long long deadline = ms > 0 ? mono_ns () + ms * 1000000ULL : 0;
+  while (is_epoll (set) && pfd2gfd (efd) == set) {
+    int n = epoll_collect (set, found, max);
+    if (n) { memcpy (out, found, n * sizeof *out);  return n; }
+    if (ms == 0 || (deadline && mono_ns () >= deadline)) return 0;
+    if (signal_interrupts ()) return -LE_EINTR;
+    if (!net_poll_once () && poll_nap (deadline) < 0) return -LE_EINTR;
+  }
+  return -LE_EBADF;                                                       // (closed by another thread meanwhile)
 }
 
 @
@@ -2727,12 +3130,15 @@ static void linux_syscall_inner (context_t *r) {
     case L_rt_sigreturn: syscall_sigreturn (r); return;
     case L_execve:
       if (!user_string_ok (a0) || !a1 || !user_argv_ok (a1)) { r->x0 = -LE_EFAULT; return; }
-      if ((ret = exec_env_copy ((char **) a2)) < 0) { r->x0 = ret; return; }     // (the environment of the call, before the old program is gone)
+      extern char exec_too_big[];
+      exec_envp[current_task] = (char **) a2;  exec_env_error[current_task] = exec_too_big[current_task] = 0;
       r->ebx = a0; r->ecx = a1;
       syscall_execv (r);                                      // on success it has set the new program counter and stack
-      if (r->eip != saved.eip) { exec_reset_signals ();  return; }      // the new program starts
-      exec_env_count = -1;
+      exec_envp[current_task] = 0;
+      if (r->eip != saved.eip) { exec_reset_signals ();  exec_close_marked ();  return; }      // the new program starts
       *r = saved;
+      if ((r->x0 = exec_env_error[current_task]) != 0) return;
+      if (exec_too_big[current_task]) { r->x0 = -LE_E2BIG;  return; }
       { struct stat st;                                       // (the book's execv only fails: a file that is there but no program is ENOEXEC)
         r->x0 = u_stat_follow ((const char *) a0, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG ? -8 : -LE_ENOENT; }
       return;
@@ -2746,12 +3152,21 @@ static void linux_syscall_inner (context_t *r) {
                    ret = linux_write (r, a0, a1, a2); if (ret < 0 && ret != -LE_EINTR) ret = linux_error (LE_EBADF); break;
     case L_readv:  ret = linux_iov (r, 0, a0, (struct iovec *) a1, a2); break;
     case L_writev: ret = linux_iov (r, 1, a0, (struct iovec *) a1, a2); break;
-    case L_openat: ret = linux_openat (r, a0, (const char *) a1, a2); break;
-    case L_close:  ret = ulix_call (r, syscall_close, a0, 0, 0, 0, 0) < 0 ? -LE_EBADF : 0; break;
-    case L_lseek:  ret = ulix_call (r, syscall_lseek, a0, a1, a2, 0, 0); if (ret < 0) ret = linux_error (LE_EINVAL); break;
+    case L_openat: ret = linux_openat (a0, (const char *) a1, a2); break;
+    case L_close:  ret = linux_close (a0); break;
+    case L_pread64: case L_pwrite64: ret = linux_pread (a0, a1, a2, a3, nr == L_pwrite64); break;
+    case L_fallocate: ret = linux_fallocate (a0, a1, a2, a3); break;
+    case L_memfd_create: ret = linux_memfd_create ((const char *) a0, a1); break;
+    case L_eventfd2: ret = linux_eventfd (a0, a1); break;
+    case L_epoll_create1: ret = linux_epoll_create (a0); break;
+    case L_epoll_ctl:   ret = linux_epoll_ctl (a0, a1, a2, (struct epoll_event_ *) a3); break;
+    case L_epoll_pwait: ret = linux_epoll_wait (a0, (struct epoll_event_ *) a1, a2, a3); break;
+    case L_lseek:  if (pfd2gfd (a0) >= 0 && is_ushm (pfd2gfd (a0))) { ret = ushm_lseek (pfd2gfd (a0), a1, a2); break; }
+                   if (!position_ok (pfd2gfd (a0), a1, a2)) { ret = -LE_EINVAL; break; }
+                   ret = ulix_call (r, syscall_lseek, a0, a1, a2, 0, 0); if (ret < 0) ret = linux_error (LE_EINVAL); break;
     case L_ioctl:  ret = linux_ioctl (a0, a1, (unsigned short *) a2); break;
     case L_fcntl:  ret = linux_fcntl (a0, a1, a2); break;
-    case L_dup:    ret = linux_dup_from (a0, 0); break;
+    case L_dup:    ret = linux_dup_from (a0, 0, 0); break;
     case L_dup3:   ret = linux_dup3 (r, a0, a1, a2); break;
     case L_pipe2:  ret = linux_pipe2 (r, (int *) a0, a1); break;
     case L_fstat:  ret = linux_fstat (a0, (struct kstat *) a1); break;
@@ -2761,6 +3176,7 @@ static void linux_syscall_inner (context_t *r) {
     case L_symlinkat: ret = linux_symlinkat ((const char *) a0, a1, (const char *) a2); break;
     case L_linkat: ret = linux_linkat (a0, (const char *) a1, a2, (const char *) a3, a4); break;
     case L_readlinkat: ret = linux_readlinkat (a0, (const char *) a1, (char *) a2, a3); break;
+    case L_sync:   buffer_sync (1);  ret = 0; break;           // (the program sync)
     case L_fsync: case L_fdatasync: ret = 0; break;            // every write goes to the disk through the buffer cache that the book flushes
     case L_umask:  ret = 022; break;
     // owner, mode and times of an existing file: accepted and ignored (the kernel keeps the owner and mode the file was made with and sets the time itself);
@@ -2773,8 +3189,8 @@ static void linux_syscall_inner (context_t *r) {
       ret = ulix_call (r, syscall_chdir, (long) fd_path[fdp (gfd)], 0, 0, 0, 0) < 0 ? -LE_ENOENT : 0;
       break;
     }
-    case L_statfs:  ret = linux_statfs ((const char *) a0, (void *) a1); break;
-    case L_fstatfs: ret = linux_statfs (0, (void *) a1); break;
+    case L_statfs:  ret = linux_statfs ((const char *) a0, -1, (void *) a1); break;
+    case L_fstatfs: ret = linux_statfs (0, a0, (void *) a1); break;
     case L_usem_open:   ret = linux_usem_open ((const char *) a0, a1, a2); break;
     case L_usem_wait:   ret = linux_usem_wait (a0, a1, a2); break;
     case L_usem_post:   ret = linux_usem_post (a0); break;
@@ -2789,7 +3205,7 @@ static void linux_syscall_inner (context_t *r) {
     case L_ushm_open:   ret = linux_ushm_open ((const char *) a0, a1, a2); break;
     case L_ushm_unlink: ret = linux_ushm_unlink ((const char *) a0); break;
     case L_socket:      ret = linux_socket (a0, a1, a2); break;
-    case L_socketpair:  ret = linux_socketpair (r, a0, a1, a2, (int *) a3); break;
+    case L_socketpair:  ret = linux_socketpair (a0, a1, a2, (int *) a3); break;
     case L_connect:     ret = linux_connect_or_bind (a0, (const void *) a1, a2, 1); break;
     case L_listen:      ret = linux_listen (a0, a1); break;
     case L_accept:      ret = linux_accept (a0, (void *) a1, (unsigned *) a2, 0); break;
@@ -2839,9 +3255,15 @@ static void linux_syscall_inner (context_t *r) {
     case L_msync:    ret = linux_msync (a0, a1); break;
     case L_mprotect: ret = linux_mprotect (a0, a1, a2); break;
     case L_clock_getres: ret = linux_clock_getres (a0, (struct ts *) a1); break;
+    case L_getrusage: ret = linux_getrusage (a0, (struct linux_rusage *) a1); break;
+    case L_prctl:    ret = linux_prctl (a0, (char *) a1); break;
     case L_getrlimit: ret = linux_getrlimit (a0, (struct rlim *) a1); break;
     case L_prlimit64: ret = linux_prlimit64 (a0, a1, (const struct rlim *) a2, (struct rlim *) a3); break;
-    case L_mremap:   ret = -LE_ENOMEM; break;                 // musl then allocates, copies and frees
+    case L_mremap: {                                           // nothing is moved or made bigger: musl then allocates, copies and frees
+      u64 size;                                                // (but it asks page by page where the stack ends, and an address without memory is another error)
+      ret = a0 < USER_END && *entry_of (arch_as_l0 (current_as), a0, &size) ? -LE_ENOMEM : -LE_EFAULT;
+      break;
+    }
     case L_madvise:  ret = a2 == 4 ? linux_dontneed (a0, a1) : 0; break;      // MADV_DONTNEED; the others are only advice
 
     // time
@@ -3283,6 +3705,9 @@ int main (int argc, char **argv) {
   }
   CHECK (z >= 0 && read (z, r1, 32) == 32 && r1[0] == 0 && r1[31] == 0, "/dev/zero reads zero bytes");
   CHECK (n >= 0, "open (\"/dev/null\", O_RDWR)");
+  int made = open ("/dev/null", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  CHECK (made >= 0 && write (made, "gone", 4) == 4, "/dev/null can be opened like a new file (program > /dev/null)");
+  close (made);
   CHECK (write (n, "gone", 4) == 4, "/dev/null swallows a write of 4 bytes");
   CHECK (read (n, r1, 4) == 0, "/dev/null reads as empty");
   return fails;
@@ -3305,6 +3730,7 @@ of each thread, a timed wait, and the end of a process with threads that still r
 #include <semaphore.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <signal.h>
@@ -3374,6 +3800,9 @@ static void *die_holding_lock (void *arg) { pthread_mutex_lock (&robust_lock);  
 
 static char *handler_local;
 static void on_usr2 (int sig) { char here; handler_local = &here; }
+
+static void *write_to_nowhere (void *arg) { *(volatile int *) arg = 1;  return 0; }
+static void *give_up (void *arg) { (void) arg;  abort (); }
 
 int main (void) {
   pthread_t t, ts[4];
@@ -3499,6 +3928,24 @@ int main (void) {
   }
   int status = 0;
   CHECK (waitpid (pid, &status, 0) == pid && WIFEXITED (status) && WEXITSTATUS (status) == 7, "exit (7) while a second thread loops: the process ends, waitpid sees 7");
+
+  // a thread that makes a mistake ends the whole program, also when the main thread waits for it
+  if ((pid = fork ()) == 0) { pthread_create (&t, 0, write_to_nowhere, 0);  pthread_join (t, 0);  exit (0); }
+  CHECK (waitpid (pid, &status, 0) == pid && WIFSIGNALED (status) && WTERMSIG (status) == SIGSEGV, "a memory fault in a thread ends the program, waitpid sees SIGSEGV");
+  if ((pid = fork ()) == 0) { pthread_create (&t, 0, give_up, 0);  pthread_join (t, 0);  exit (0); }
+  CHECK (waitpid (pid, &status, 0) == pid && WIFSIGNALED (status) && WTERMSIG (status) == SIGABRT, "abort () in a thread ends the program, waitpid sees SIGABRT");
+
+  // names, and the time that was used
+  char name[16] = "";
+  int ok_name = pthread_getname_np (pthread_self (), name, sizeof name) == 0 && !strcmp (name, "threadtest");
+  ok_name &= pthread_setname_np (pthread_self (), "a name of 15 ch") == 0 && pthread_getname_np (pthread_self (), name, sizeof name) == 0 && !strcmp (name, "a name of 15 ch");
+  CHECK (ok_name, "pthread_setname_np, pthread_getname_np: at first the name of the program");
+  struct rusage before, after;
+  getrusage (RUSAGE_SELF, &before);
+  for (volatile long i = 0; i < 30000000; i++) ;
+  getrusage (RUSAGE_SELF, &after);
+  long used = (after.ru_utime.tv_sec - before.ru_utime.tv_sec) * 1000 + (after.ru_utime.tv_usec - before.ru_utime.tv_usec) / 1000;
+  CHECK (used >= 10, "getrusage: a loop has used CPU time");
   return fails;
 }
 @
@@ -3746,7 +4193,7 @@ int main (void) {
   int fds[1100];
   int n = fill_table (fds, 1100), err = errno;
   printf ("  info: %d descriptors of /test.txt opened before the table was full\n", n);
-  CHECK (n >= 60 && n < 1100 && err == EMFILE, "a full table (64 entries, 3 of them standard descriptors) holds at least 60 files and ends with EMFILE");
+  CHECK (n >= 60 && n < 1100 && (err == EMFILE || err == ENFILE), "a full table holds at least 60 files and ends with EMFILE (the process) or ENFILE (the whole system)");
   for (int i = 0; i < n; i++) close (fds[i]);
   int m = fill_table (fds, 1100);
   CHECK (m == n, "after closing them all, the same number can be opened again (nothing leaked)");
@@ -3815,6 +4262,8 @@ log of how it is attached; the files of this part are not literate sources (they
 have a dynamic linker (musl's static \texttt{dlopen} answers ``Dynamic loading not supported''); it would need a \texttt{PT\_INTERP} loader, position independent
 code, relocations and file mappings in the kernel. All modules that are wanted are linked in instead (list above). Python's \texttt{ctypes}
 and third-party packages with C code are out for now. The decision is revisited together with file mappings (not before they exist).
+(Since then the kernel has learnt it, for Firefox: it loads a dynamic linker, and a program that is linked with shared libraries can use \texttt{dlopen}, see chapter~\ref{ch:firefox}. The interpreter is still linked statically, and
+nothing in this section has changed for it.)
 
 \paragraph{The decision for \#57 (MicroPython or CPython).} Both were looked at. MicroPython has no standard library to speak of and a different
 set of modules; programs for ``Python 3'' that the user will expect (the \texttt{json}, \texttt{re}, \texttt{socket} modules of the standard library) are CPython programs.

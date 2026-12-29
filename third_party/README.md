@@ -77,6 +77,11 @@ See `LICENCE-CHECK-musl.md`.
 
 See `LICENCE-CHECK-ffmpeg.md`: FFmpeg `n8.1.4`, shallow submodule (`git submodule update --init --depth 1 third_party/ffmpeg`), unmodified. Only the parts that `arm64/libc/Makefile` names in `FFMPEG_PARTS` are built. What we add is `arm64/lit/film.nw`.
 
+### firefox, cbindgen (milestone M9)
+
+See `LICENCE-CHECK-firefox.md` and `LICENCE-CHECK-cbindgen.md`: Firefox 140.17.0 ESR and cbindgen 0.29.4, shallow submodules, unmodified. Firefox takes several GByte on the disk and is needed by nobody who does not
+work on the port: the other parts of Ulix build without it. Nothing of it runs yet (`ARM64-PORT.md`, section 97).
+
 ### links (the release archive in `third_party/links`, not a submodule)
 
 See `LICENCE-CHECK-links.md`: Links 2.30, unmodified; the build checks the SHA-256 and unpacks it into `arm64/libc/build`.

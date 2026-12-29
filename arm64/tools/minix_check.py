@@ -38,9 +38,15 @@ class Minix:
         data += [x for x in z[:7]]
         if z[7]:
             meta.append(z[7]); data += list(struct.unpack('<256I', self.blk(z[7])))
-        if z[8]:
-            meta.append(z[8])
-            for ind in struct.unpack('<256I', self.blk(z[8])):
+        groups, last = [z[8]], 0                             # the double indirect zones: one in the inode, the others in the triple indirect zone
+        if z[9]:
+            meta.append(z[9]); groups += struct.unpack('<256I', self.blk(z[9]))
+        if any(groups): last = max(i for i, g in enumerate(groups) if g)
+        if any(groups) and not z[7]: data += [0] * 256
+        for g in groups[:last + 1]:
+            if not g: data += [0] * 65536; continue
+            meta.append(g)
+            for ind in struct.unpack('<256I', self.blk(g)):
                 if ind:
                     meta.append(ind); data += list(struct.unpack('<256I', self.blk(ind)))
                 else: data += [0] * 256
@@ -48,7 +54,8 @@ class Minix:
     def read(self, n):
         ino = self.inode(n); data, _ = self.zones_of(ino)
         nblocks = (ino['size'] + 1023) // 1024
-        return b''.join(self.blk(z) if z else b'\0' * 1024 for z in data[:nblocks])[:ino['size']]
+        data = data[:nblocks] + [0] * (nblocks - len(data))   # (a hole at the end has no numbers)
+        return b''.join(self.blk(z) if z else b'\0' * 1024 for z in data)[:ino['size']]
     def readdir(self, n):
         raw, out = self.read(n), []
         for i in range(0, len(raw), self.dsize):
@@ -71,6 +78,7 @@ def check(fs):
         ino = fs.inode(n); seen_inodes[n] = path
         data, meta = fs.zones_of(ino)
         nblocks = (ino['size'] + 1023) // 1024
+        if any(data[nblocks:]): problems.append('%s has zones behind its end' % path)
         for z in data[:nblocks] + meta:
             if z:
                 if z in zones: problems.append('zone %d used by %s and %s' % (z, zones[z], path))

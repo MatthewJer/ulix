@@ -25,7 +25,7 @@ later connection, or of \texttt{listen}) and nothing else.
 
 \section{Where it fits: one more kind of file}
 
-A socket is file system number 6, and the number inside it is the index in a table of 64 sockets, like a pipe (chapter \ref{ch:pipes}). The same four
+A socket is file system number 6, and the number inside it is the index in a table of 256 sockets, like a pipe (chapter \ref{ch:pipes}). The same four
 wrappers of the book's \texttt{u\_read}, \texttt{u\_write}, \texttt{u\_close} and \texttt{u\_reopen} (in \texttt{pipes.c}) pass the calls on to this file.
 \texttt{fork} copies a descriptor with \texttt{u\_reopen}: the child gets one more user of the same socket (\texttt{refs}), as with a pipe end, and the socket goes away when
 the last user has closed it.
@@ -66,9 +66,18 @@ extern int  net_poll_once (void);
 extern unsigned long long net_now_ms (void);
 extern u32  net_my_ip, net_source_ip (u32 dst);
 extern void arch_resign (void), arch_poll_pause (void);
+extern int  pipe_sleep (void);                     // pipes.c: sleep until something happens to a pipe or a local socket; -1: a signal
+extern void pipe_wake (void);
+extern int  tcp_finished (tcp_conn *c);
+extern long tcp_activity (tcp_conn *c);
+extern u64  alloc_frame_try (void);
+extern void free_frame (u64 pa);
+extern int  u_close (int gfd);
 
+#define KVA(pa)  ((void *) (0xFFFF000000000000UL + (u64) (pa)))
 #define FS_SOCK   6                                // the file system number of sockets (Minix 1, devices 3, pipes 4, made-up files 5)
-#define MAX_SOCKS 64                               // (was 16: a window server holds two sockets per client, issue #167)
+#define MAX_SOCKS 256                              // (the most that fits into the number of a descriptor)
+#define UDP_SOCKS 64                               // datagram sockets use the first places of the table only (see udp_in)
 #define SOCK_STREAM_ 1
 #define SOCK_DGRAM_  2
 #define PEEKMAX 512                                   // how much of a stream MSG_PEEK looks at
@@ -119,8 +128,10 @@ struct sock {
   u32 peer_ip;  u16 peer_port, local_port;           // (host byte order)
   u32 bound_ip;                                      // the address of bind () (0: any)
   int connected;                                     // datagram: connect () has set the peer
-  struct dgram q[4];  int qhead, qcount;             // datagram: what has arrived and not been read
+  int qhead, qcount;                                  // datagram: what has arrived and not been read (in dgrams)
   int listening;                                     // stream: listen () was called, accept () takes the connections of local_port
+  long arrived;                                      // changes when a datagram or a connection arrives (for epoll)
+  struct passed *passed;                             // socketpair: descriptors that the other end has sent along (0: none so far)
   int local, peer, peer_gone, eof;                   // socketpair: this is one end, the slot of the other end, the other end is closed, it said SHUT_WR
   long sndtimeo;                                     // SO_SNDTIMEO in milliseconds, 0 = wait for ever
   int is_unix;                                       // AF_UNIX (a socketpair, or a named socket: path, backlog)
@@ -131,6 +142,7 @@ struct sock {
 };
 
 static struct sock socks[MAX_SOCKS];
+static struct dgram dgrams[UDP_SOCKS][4];            // the queues of the datagram sockets, which are always among the first ones of the table
 static u16 next_port = 50000;                        // local ports of datagram sockets that did not bind
 
 static struct sock *sock_of (int gfd) { return (gfd >= 0 && (gfd >> 8) == FS_SOCK && (gfd & 0xff) < MAX_SOCKS && socks[gfd & 0xff].used) ? &socks[gfd & 0xff] : 0; }
@@ -147,7 +159,8 @@ A datagram that arrives when the queue is full is dropped, as UDP is allowed to 
 static void udp_in (int i, u32 src, const u8 *src6, u16 sport, const u8 *data, int len) {
   struct sock *s = &socks[i];
   if (!s->used || s->qcount == 4 || len > 1472) return;
-  struct dgram *d = &s->q[(s->qhead + s->qcount++) % 4];
+  s->arrived++;
+  struct dgram *d = &dgrams[i][(s->qhead + s->qcount++) % 4];
   d->ip = src;  d->port = sport;  d->len = len;
   if (src6) for (int k = 0; k < 16; k++) d->ip6[k] = src6[k];
   for (int k = 0; k < len; k++) d->data[k] = data[k];
@@ -163,12 +176,12 @@ UDP_IN(32) UDP_IN(33) UDP_IN(34) UDP_IN(35) UDP_IN(36) UDP_IN(37) UDP_IN(38) UDP
 UDP_IN(40) UDP_IN(41) UDP_IN(42) UDP_IN(43) UDP_IN(44) UDP_IN(45) UDP_IN(46) UDP_IN(47)
 UDP_IN(48) UDP_IN(49) UDP_IN(50) UDP_IN(51) UDP_IN(52) UDP_IN(53) UDP_IN(54) UDP_IN(55)
 UDP_IN(56) UDP_IN(57) UDP_IN(58) UDP_IN(59) UDP_IN(60) UDP_IN(61) UDP_IN(62) UDP_IN(63)
-static udp_handler udp_handlers[MAX_SOCKS] = {
+static udp_handler udp_handlers[UDP_SOCKS] = {
   udp_in0, udp_in1, udp_in2, udp_in3, udp_in4, udp_in5, udp_in6, udp_in7, udp_in8, udp_in9, udp_in10, udp_in11, udp_in12, udp_in13, udp_in14, udp_in15,
   udp_in16, udp_in17, udp_in18, udp_in19, udp_in20, udp_in21, udp_in22, udp_in23, udp_in24, udp_in25, udp_in26, udp_in27, udp_in28, udp_in29, udp_in30, udp_in31,
   udp_in32, udp_in33, udp_in34, udp_in35, udp_in36, udp_in37, udp_in38, udp_in39, udp_in40, udp_in41, udp_in42, udp_in43, udp_in44, udp_in45, udp_in46, udp_in47,
   udp_in48, udp_in49, udp_in50, udp_in51, udp_in52, udp_in53, udp_in54, udp_in55, udp_in56, udp_in57, udp_in58, udp_in59, udp_in60, udp_in61, udp_in62, udp_in63 };
-static udp6_handler udp6_handlers[MAX_SOCKS] = {
+static udp6_handler udp6_handlers[UDP_SOCKS] = {
   udp6_in0, udp6_in1, udp6_in2, udp6_in3, udp6_in4, udp6_in5, udp6_in6, udp6_in7, udp6_in8, udp6_in9, udp6_in10, udp6_in11, udp6_in12, udp6_in13, udp6_in14, udp6_in15,
   udp6_in16, udp6_in17, udp6_in18, udp6_in19, udp6_in20, udp6_in21, udp6_in22, udp6_in23, udp6_in24, udp6_in25, udp6_in26, udp6_in27, udp6_in28, udp6_in29, udp6_in30, udp6_in31,
   udp6_in32, udp6_in33, udp6_in34, udp6_in35, udp6_in36, udp6_in37, udp6_in38, udp6_in39, udp6_in40, udp6_in41, udp6_in42, udp6_in43, udp6_in44, udp6_in45, udp6_in46, udp6_in47,
@@ -183,7 +196,8 @@ int sock_new (int family, int type, int nonblock) {
   if (type != SOCK_STREAM_ && type != SOCK_DGRAM_) { set_errno (E_PROTONOSUPPORT);  return -1; }
   if (family == 10 && type == SOCK_STREAM_) { set_errno (E_AFNOSUPPORT);  return -1; }
   if (family == 1 && type != SOCK_STREAM_) { set_errno (E_PROTONOSUPPORT);  return -1; }       // (AF_UNIX: streams only)
-  for (int i = 0; i < MAX_SOCKS; i++)
+  int dgram = type == SOCK_DGRAM_;                                                              // datagrams: the first places; streams: from the end of the table
+  for (int n = 0, i; i = dgram ? n : MAX_SOCKS - 1 - n, n < (dgram ? UDP_SOCKS : MAX_SOCKS); n++)
     if (!socks[i].used) {
       u8 *p = (u8 *) &socks[i];
       for (unsigned k = 0; k < sizeof socks[i]; k++) p[k] = 0;
@@ -202,6 +216,7 @@ static void stop_listening (struct sock *s) {
 }
 
 static void sock_release (struct sock *s);
+static void drop_passed (struct passed *q);
 static void unix_stop_listening (struct sock *s) {                   // connections that nobody has accepted are closed: their clients see the end of the stream
   while (s->nback > 0) sock_release (&socks[s->backlog[--s->nback]]);
 }
@@ -211,7 +226,10 @@ static void sock_release (struct sock *s) {
   if (s->local && !s->peer_gone) socks[s->peer].peer_gone = 1;      // the other end now sees the end of the stream (and EPIPE when it writes)
   if (s->type == SOCK_STREAM_ && s->c) { if (tcp_id (s->c) == s->id) tcp_close (s->c);  s->c = 0; }
   if (s->type == SOCK_DGRAM_ && s->local_port) { if (s->v6) udp6_unbind (s->local_port);  else udp_unbind (s->local_port); }
-  s->used = 0;
+  struct passed *q = s->passed;
+  s->passed = 0;  s->used = 0;
+  pipe_wake ();                                                     // (whoever waits for this socket looks again)
+  if (q) drop_passed (q);                                           // descriptors that nobody has received
 }
 
 int sock_close (int gfd) {
@@ -254,6 +272,43 @@ int sock_pair (int *g0, int *g1, int nonblock) {
   a->local = b->local = 1;
   a->peer = *g1 & 0xff;  b->peer = *g0 & 0xff;
   return 0;
+}
+
+@
+\subsection{Descriptors that travel through a socket (\texttt{SCM\_RIGHTS})}
+\label{sec:sockets:rights}
+
+A process can give an open file to another process that is not its child: \texttt{sendmsg} takes a list of descriptors besides the data, and \texttt{recvmsg} at the other end finds new descriptors for the same
+files. A browser lives on this: the process that may open files passes them to the ones that may not.
+
+The files are \emph{on the way} between the two calls, and must stay open even if the sender closes its descriptors at once. So \texttt{sendmsg} takes one more reference on each ([[u_share]], as \texttt{fork} does) and
+the receiver gets that reference. While they are on the way they stand in a small ring that belongs to the receiving end ([[struct passed]], one frame, made when it is first needed), each with
+the position in the stream of bytes at which it was sent. Whoever reads the byte at that position gets the descriptors with it; a plain \texttt{read} closes them. One call never reads past the start of the next
+message with descriptors, so a program knows to which message they belong.
+
+A socket that is closed closes the files that are still on the way to it. Among them may be a socket with more files on the way, and so on, as deep as a program likes; to not use up the kernel stack
+[[drop_passed]] puts the rings in a list and works them off one after the other. A pair of sockets that were sent \emph{into themselves} and then closed stays for ever (Linux has a garbage collector for this case).
+
+<<sockets.c>>=
+#define PASSED 254                                                  // room in the ring; one call can send 253 at most, as on Linux
+struct passed {
+  unsigned in, out;                                                 // entries put in and taken out so far (both 0 again when the ring is empty)
+  struct passed *next;                                              // the list of drop_passed
+  struct { u64 at;  int gfd; } e[PASSED];
+};
+
+static void drop_passed (struct passed *q) {
+  static struct passed *list;
+  static int busy;
+  q->next = list;  list = q;
+  if (busy) return;                                                 // called by a u_close below: the loop will come to it
+  busy = 1;
+  while ((q = list)) {
+    list = q->next;
+    while (q->out != q->in) u_close (q->e[q->out++ % PASSED].gfd);
+    free_frame ((u64) q - (u64) KVA (0));
+  }
+  busy = 0;
 }
 
 @
@@ -369,26 +424,36 @@ static int stream_check (struct sock *s) {                          // the conne
 // only changes lwritten, the reader (this end) only changes lread; the bytes in the buffer are the difference. A byte is written before the counter
 // says so (release), and read after the counter was looked at (acquire).
 // waiting for the other end: no network is involved, so the network is not polled (two CPUs inside net_poll_once at the same time is not what it expects)
-static int local_wait (void) {
-  if (signal_interrupts ()) return E_INTR;
-  arch_resign ();
-  arch_poll_pause ();
-  return 0;
-}
+// (the thread sleeps in the queue of the pipes: everything that changes a local socket wakes it)
+static int local_wait (void) { return pipe_sleep () < 0 ? E_INTR : 0; }
 
 #define LCOUNT(p) (__atomic_load_n (&(p)->lwritten, __ATOMIC_ACQUIRE) - (p)->lread)
 
-static long local_send (struct sock *s, const u8 *buf, u64 n) {
+// gfds: descriptors that go along with the first byte (n of them, 0 for none); if nothing is sent they stay with the caller
+static long local_send (struct sock *s, const u8 *buf, u64 n, const int *gfds, int ngfds) {
   u64 sent = 0;
   while (sent < n) {
     if (s->shut_write || s->peer_gone) return sent ? (long) sent : -E_PIPE;
     struct sock *p = &socks[s->peer];
+    if (ngfds && !p->passed) {
+      u64 pa = alloc_frame_try ();                                    // (zeroed; may wait for the disk, so look at everything again)
+      if (!pa) return -E_NOBUFS;
+      if (s->peer_gone || p->passed) free_frame (pa);  else p->passed = KVA (pa);
+      continue;
+    }
     unsigned long w = p->lwritten;
     unsigned long room = LBUF - (w - __atomic_load_n (&p->lread, __ATOMIC_ACQUIRE));
+    if (ngfds && PASSED - (p->passed->in - p->passed->out) < (unsigned) ngfds) room = 0;
     u64 k = n - sent < room ? n - sent : room;
+    if (k && ngfds) {
+      struct passed *q = p->passed;
+      for (int i = 0; i < ngfds; i++, q->in++) { q->e[q->in % PASSED].at = w;  q->e[q->in % PASSED].gfd = gfds[i]; }
+      ngfds = 0;
+    }
     for (u64 i = 0; i < k; i++) p->lbuf[(w + i) % LBUF] = buf[sent + i];
     __atomic_store_n (&p->lwritten, w + k, __ATOMIC_RELEASE);
     sent += k;
+    if (k) pipe_wake ();
     if (sent == n) break;
     if (k) continue;
     if (s->nonblock) return sent ? (long) sent : -E_AGAIN;
@@ -397,16 +462,29 @@ static long local_send (struct sock *s, const u8 *buf, u64 n) {
   return sent;
 }
 
-static long local_recv (struct sock *s, u8 *buf, u64 n, int peek) {
+// gfds: room for PASSED descriptors that come with the data, *ngfds says how many did (0: the caller does not want any, they are closed)
+static long local_recv (struct sock *s, u8 *buf, u64 n, int peek, int *gfds, int *ngfds) {
   while (LCOUNT (s) == 0) {
     if (s->peer_gone || s->eof) { if (LCOUNT (s) == 0) return 0;  break; }
     if (s->nonblock) return -E_AGAIN;
     if (local_wait ()) return -E_INTR;
   }
+  struct passed *q = s->passed;
   unsigned long avail = LCOUNT (s);
+  int with = 0;                                                       // so many descriptors belong to the first byte
+  if (q) {
+    while (q->out + with != q->in && q->e[(q->out + with) % PASSED].at == s->lread) with++;
+    if (q->out + with != q->in && q->e[(q->out + with) % PASSED].at - s->lread < avail) avail = q->e[(q->out + with) % PASSED].at - s->lread;       // up to the next message with descriptors
+  }
   u64 k = n < avail ? n : avail;
   for (u64 i = 0; i < k; i++) buf[i] = s->lbuf[(s->lread + i) % LBUF];
-  if (!peek) __atomic_store_n (&s->lread, s->lread + k, __ATOMIC_RELEASE);
+  if (peek || !k) return k;
+  __atomic_store_n (&s->lread, s->lread + k, __ATOMIC_RELEASE);
+  int take[PASSED];
+  for (int i = 0; i < with; i++) take[i] = q->e[q->out++ % PASSED].gfd;
+  if (q && q->out == q->in) q->out = q->in = 0;
+  pipe_wake ();
+  for (int i = 0; i < with; i++) if (gfds) gfds[(*ngfds)++] = take[i];  else u_close (take[i]);
   return k;
 }
 
@@ -417,7 +495,7 @@ static int recv_wait (struct sock *s, unsigned long long start) {
 }
 
 static long stream_send (struct sock *s, const u8 *buf, u64 n) {
-  if (s->local) return local_send (s, buf, n);
+  if (s->local) return local_send (s, buf, n, 0, 0);
   int e = stream_check (s);
   if (e) return e;
   if (s->shut_write) return -E_PIPE;
@@ -440,7 +518,7 @@ static long stream_send (struct sock *s, const u8 *buf, u64 n) {
 // MSG_PEEK: a TCP connection cannot take back what it has given out, so a peek reads into a small buffer of the socket (pk) and the bytes stay there
 // until a call without MSG_PEEK delivers them (first, before anything new from the connection). The look is at most PEEKMAX bytes.
 static long stream_recv (struct sock *s, u8 *buf, u64 n, int peek) {
-  if (s->local) return local_recv (s, buf, n, peek);
+  if (s->local) return local_recv (s, buf, n, peek, 0, 0);
   int e = stream_check (s);
   if (e) return e;
   if (s->npk || peek) {
@@ -494,7 +572,7 @@ static long dgram_recv (struct sock *s, u8 *buf, u64 n, struct saddr *from, int 
     if (s->nonblock) return -E_AGAIN;
     if ((e = recv_wait (s, start))) return e;
   }
-  struct dgram *d = &s->q[s->qhead];
+  struct dgram *d = &dgrams[s - socks][s->qhead];
   u64 k = (u64) d->len < n ? (u64) d->len : n;
   for (u64 i = 0; i < k; i++) buf[i] = d->data[i];
   if (from) {
@@ -506,10 +584,37 @@ static long dgram_recv (struct sock *s, u8 *buf, u64 n, struct saddr *from, int 
 }
 
 // the calls of linux_abi.c: the result is a count, or minus an error number
-long sock_send (int gfd, const void *buf, u64 n, const struct saddr *to) {
+// flags: MSG_DONTWAIT (this call does not wait, whatever the socket is)
+long sock_send (int gfd, const void *buf, u64 n, const struct saddr *to, int flags) {
   struct sock *s = sock_of (gfd);
   if (!s) return -E_NOTSOCK;
-  return s->type == SOCK_STREAM_ ? stream_send (s, buf, n) : dgram_send (s, buf, n, to);
+  int was = s->nonblock;
+  if (flags & MSG_DONTWAIT_) s->nonblock = 1;
+  long k = s->type == SOCK_STREAM_ ? stream_send (s, buf, n) : dgram_send (s, buf, n, to);
+  if (flags & MSG_DONTWAIT_) s->nonblock = was;                       // (only then: fcntl may have changed it while this call was waiting)
+  return k;
+}
+
+// the same with descriptors, which only a local socket can carry
+long sock_send_passed (int gfd, const void *buf, u64 n, int flags, const int *gfds, int ngfds) {
+  struct sock *s = sock_of (gfd);
+  if (!s->local) return -E_INVAL;
+  int was = s->nonblock;
+  if (flags & MSG_DONTWAIT_) s->nonblock = 1;
+  long k = local_send (s, buf, n, gfds, ngfds);
+  if (flags & MSG_DONTWAIT_) s->nonblock = was;                       // (only then: fcntl may have changed it while this call was waiting)
+  return k;
+}
+
+int sock_is_local (int gfd) { struct sock *s = sock_of (gfd);  return s && s->local; }
+
+long sock_recv_passed (int gfd, void *buf, u64 n, int flags, int *gfds, int *ngfds) {
+  struct sock *s = sock_of (gfd);
+  int was = s->nonblock;
+  if (flags & MSG_DONTWAIT_) s->nonblock = 1;
+  long k = local_recv (s, buf, n, (flags & MSG_PEEK_) != 0, gfds, ngfds);
+  if (flags & MSG_DONTWAIT_) s->nonblock = was;                       // (only then: fcntl may have changed it while this call was waiting)
+  return k;
 }
 
 // flags: MSG_PEEK (look, do not take) and MSG_DONTWAIT (this call does not wait, whatever the socket is); from gets the address of the sender (or 0)
@@ -524,20 +629,20 @@ long sock_recv (int gfd, void *buf, u64 n, struct saddr *from, int flags) {
     if (from) { from->v6 = 0;  from->ip = s->peer_ip;  from->port = s->peer_port; }
     k = stream_recv (s, buf, n, peek);
   }
-  s->nonblock = was;
+  if (flags & MSG_DONTWAIT_) s->nonblock = was;                       // (only then: fcntl may have changed it while this call was waiting)
   return k;
 }
 
 // read and write of the book's descriptor functions: the book's convention (-1 and the error number in the process)
 static int as_book (long k) { if (k >= 0) return k;  set_errno (k == -E_AGAIN ? 35 : -k);  return -1; }
 int sock_read (int gfd, void *buf, int n)  { return as_book (sock_recv (gfd, buf, n, 0, 0)); }
-int sock_write (int gfd, void *buf, int n) { return as_book (sock_send (gfd, buf, n, 0)); }
+int sock_write (int gfd, void *buf, int n) { return as_book (sock_send (gfd, buf, n, 0, 0)); }
 
 int sock_shutdown (int gfd, int how) {
   struct sock *s = sock_of (gfd);
   if (!s) return -E_NOTSOCK;
   if (s->local) {
-    if ((how == 1 || how == 2) && !s->shut_write && !s->peer_gone) { s->shut_write = 1;  socks[s->peer].eof = 1; }
+    if ((how == 1 || how == 2) && !s->shut_write && !s->peer_gone) { s->shut_write = 1;  socks[s->peer].eof = 1;  pipe_wake (); }
     return 0;
   }
   if (s->type == SOCK_STREAM_) {
@@ -604,7 +709,8 @@ int sock_connect_unix (int gfd, const char *path) {
       n->peer = gfd & 0xff;  c->peer = g & 0xff;
       n->cred[0] = thread_table[current_task].pid;  n->cred[1] = thread_table[current_task].euid;  n->cred[2] = thread_table[current_task].egid;
       for (int i = 0; i < 3; i++) c->cred[i] = l->cred[i];
-      l->backlog[l->nback++] = g & 0xff;
+      l->backlog[l->nback++] = g & 0xff;  l->arrived++;
+      pipe_wake ();
       return 0;
     }
     if (c->nonblock) return -E_AGAIN;
@@ -620,6 +726,7 @@ static int unix_accept (struct sock *s, int *new_gfd, u32 *ip, u16 *port, int no
   int slot = s->backlog[0];
   for (int i = 1; i < s->nback; i++) s->backlog[i - 1] = s->backlog[i];  // the others move up: first come, first served
   s->nback--;
+  pipe_wake ();                                                          // (somebody may wait for room in the backlog)
   socks[slot].nonblock = nonblock_new;
   *new_gfd = (FS_SOCK << 8) | slot;  *ip = 0;  *port = 0;
   return 0;
@@ -717,7 +824,7 @@ int sock_name (int gfd, int peer, struct saddr *a) {
 @
 \subsection{Is it ready? (for \texttt{poll} and \texttt{select})}
 
-The bits are the ones of \texttt{poll}: \texttt{POLLIN} 1, \texttt{POLLOUT} 4, \texttt{POLLERR} 8, \texttt{POLLHUP} 16. A stream socket can be read when data
+The bits are the ones of \texttt{poll}: \texttt{POLLIN} 1, \texttt{POLLOUT} 4, \texttt{POLLERR} 8, \texttt{POLLHUP} 16, \texttt{POLLRDHUP} 0x2000 (the other side has said that it sends no more). A stream socket can be read when data
 has arrived or the other side has closed, and written when the connection is up and the send buffer has room; a connection that has failed has \texttt{POLLERR} and \texttt{POLLHUP}.
 A datagram socket can be read when a datagram is queued and can always be written.
 
@@ -727,13 +834,24 @@ int sock_ready (int gfd) {
   if (!s) return 32;                                                   // POLLNVAL
   if (s->type == SOCK_DGRAM_) return (s->qcount ? 1 : 0) | 4;
   if (s->listening) return (s->is_unix ? s->nback : tcp_pending (s->local_port)) ? 1 : 0;           // a connection is waiting
-  if (s->local) return (LCOUNT (s) || s->eof ? 1 : 0) | (s->peer_gone ? 1 | 4 | 16 : (LCOUNT (&socks[s->peer]) < LBUF ? 4 : 0));
+  if (s->local) return (LCOUNT (s) || s->eof ? 1 : 0) | (s->eof ? 0x2000 : 0) | (s->peer_gone ? 1 | 4 | 16 | 0x2000 : (LCOUNT (&socks[s->peer]) < LBUF ? 4 : 0));
   connect_check (s);
   if (s->error) return 4 | 8 | 16;                                     // a connect () has failed and nobody has asked yet: POLLOUT | POLLERR | POLLHUP, like Linux
   if (!s->c) return 4 | 16;                                            // not connected (any more): POLLOUT | POLLHUP, like Linux
   if (tcp_id (s->c) != s->id) return 8 | 16;
   if (s->connecting) { connect_check (s);  if (s->error) return 4 | 8 | 16;  return s->connecting ? 0 : 4; }
-  return (tcp_readable (s->c) || s->npk ? 1 : 0) | (tcp_writable (s->c) ? 4 : 0) | (tcp_closed (s->c) ? 16 : 0);
+  return (tcp_readable (s->c) || s->npk ? 1 : 0) | (tcp_writable (s->c) ? 4 : 0) | (tcp_closed (s->c) ? 16 : 0) | (tcp_finished (s->c) ? 0x2000 : 0);
+}
+
+// a number that changes when something happens to the socket (chapter \ref{ch:events}: EPOLLET)
+long sock_activity (int gfd) {
+  static long always;
+  struct sock *s = sock_of (gfd);
+  if (!s) return 0;
+  if (s->type == SOCK_DGRAM_ || (s->listening && s->is_unix)) return s->arrived;
+  if (s->local) return s->lwritten + s->eof + s->peer_gone + (s->peer_gone ? 0 : socks[s->peer].lread);
+  if (s->listening || !s->c || tcp_id (s->c) != s->id) return ++always;      // (not known: the program looks once more than it must)
+  return tcp_activity (s->c);
 }
 @
 \section{IPv6 datagrams, \texttt{sendmsg}, \texttt{MSG\_PEEK} and friends}
@@ -751,7 +869,7 @@ A socket has the family it was made with: an address of the other family is \tex
 IPv6 first and falls back (musl's \texttt{getaddrinfo} does). The reason is in section 26 of \texttt{ARM64-PORT.md}: the peer address is a \texttt{u32} in about ten places of \texttt{tcp.c}.
 
 \paragraph{\texttt{sendmsg} and \texttt{recvmsg}.} They are \texttt{sendto} and \texttt{recvfrom} with the buffer in pieces (\texttt{iov}) and the address in a structure. The
-translation is in chapter \ref{ch:libc}; the sockets do not know about them. Ancillary data is not supported.
+translation is in chapter \ref{ch:libc}; the sockets do not know about them. Of the ancillary data only descriptors are supported (section~\ref{sec:sockets:rights}).
 
 \paragraph{\texttt{MSG\_PEEK}.} A datagram stays in the queue (the receive function does not move \texttt{qhead}). A TCP connection cannot take back what it has handed out, so
 a peek reads up to 512 bytes into a buffer of the socket (\texttt{pk}) and later calls deliver from there first. \texttt{poll} counts the bytes of the buffer as readable.

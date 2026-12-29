@@ -5,7 +5,9 @@ What works today must go on working (HAVE); what is missing is printed, and is n
 usage: ffneeds_test.py ulix-shell.bin disk.img"""
 import os, re, socket, subprocess, sys, time
 
-HAVE = ['reserve 256 MByte of addresses', 'give memory back (madvise)', 'both of them together with fork', 'machine code made at run time', 'catch and repair a memory fault', '60 threads at once', 'random numbers']
+HAVE = ['reserve 256 MByte of addresses', 'reserve 2 GByte of addresses', 'reserve 8 GByte of addresses', 'give memory back (madvise)', 'both of them together with fork',
+        'machine code made at run time', 'catch and repair a memory fault', 'go on elsewhere after a fault', '60 threads at once', 'shared memory without a name (memfd)', 'pass a descriptor through a socket',
+        'close-on-exec', 'epoll', 'eventfd', '1024 descriptors in a process', 'load a shared library (dlopen)', '/proc/self/maps', 'random numbers', '600 arguments and variables', 'catch an undefined instruction']
 kernel, disk = sys.argv[1:3]
 port = int(os.environ.get('QEMU_PORT', 47980))
 qemu = subprocess.Popen(['qemu-system-aarch64', '-M', 'virt', '-cpu', 'cortex-a72', '-m', '256', '-smp', '2', '-display', 'none', '-monitor', 'none', '-kernel', kernel, '-snapshot',
@@ -33,10 +35,13 @@ try:
     wait(rb'[$#] ', 120)
     type_line('/musl/ffneeds')
     out = wait(rb'ffneeds: \d+ of \d+', 90)
+    type_line('/musl/ipctest')                              # the details: eventfd, epoll, descriptors through sockets, memfd, close-on-exec
+    ipc = wait(rb'ipctest: (all checks passed|FAILED)', 60)
 finally:
     qemu.kill()
 bad = [what for what in HAVE if 'ffneeds: yes ' + what not in out]
 for what in HAVE: print('  %s ffneeds: %s' % ('FAIL:' if what in bad else 'ok:  ', what))
+print('  %s ipctest: %d checks' % ('ok:  ' if 'ipctest: all checks passed' in ipc else 'FAIL:', ipc.count('user ok:')))
 print('  missing for Firefox: ' + ', '.join(re.findall(r'ffneeds: no  (.*)', out)))
-if bad or 'KERNEL EXCEPTION' in out: print(out[-3000:]); print('ffneeds test: FAILED'); sys.exit(1)
+if bad or 'KERNEL EXCEPTION' in out + ipc or 'ipctest: all checks passed' not in ipc: print(out[-3000:]); print(ipc[-6000:]); print('ffneeds test: FAILED'); sys.exit(1)
 print('ffneeds test: all passed')

@@ -42,8 +42,15 @@ typedef unsigned long u64;
 #define PTE_SWAPPED (1UL @<< 56)             // software bit: the page is in the swap file (valid bit clear)
 #define PTE_SHARED  (1UL @<< 58)             // software bit: a MAP_SHARED mapping: fork gives the child the same writable frame (no copy-on-write)
 #define PTE_LAZY    (1UL @<< 59)             // software bit: the page has no frame yet, the first access gets a zeroed one (valid bit clear, the other bits are those the page will have)
+#define PTE_SEALED  (1UL @<< 60)             // software bit: a mapping of memory that is sealed against writing: mprotect must not make it writable
 #define PTE_EVICTING (1UL @<< 57)            // software bit: page_out is just writing the page to the swap file (valid bit clear, PTE_SWAPPED set)
 #define PTE_ADDR    0x0000FFFFFFFFF000UL
+
+// The addresses of a program: code, heap, stack and small mappings lie below 2 GByte (as in the book), big mappings between 4 GByte and 4 TByte
+// (WebAssembly takes 4 GByte of addresses for each memory of a module, and Firefox allows 1000 of them)
+#define USER_LOW_END  0x80000000UL
+#define USER_BIG      0x100000000UL
+#define USER_END      0x40000000000UL
 
 #define PAGE_RW     (PTE_PAGE | PTE_ATTR (1) | PTE_SH | PTE_AF | PTE_PXN | PTE_UXN)
 #define PAGE_RO     (PAGE_RW | PTE_RO)
@@ -115,8 +122,14 @@ extern char __kernel_end[];
 <<mmu.c: next_free>>=
 static u64 next_free;                       // physical address of the first frame that was never used ...
 static int next_bank;                       // ... and the bank it lies in
-static unsigned short *frame_refs;          // how many page table entries use a frame (COW); an entry for every frame from RAM_START to the end of the last bank
-#define REFS(pa)  frame_refs[((pa) - RAM_START) / PAGE_SIZE]
+struct frame_info {                            // what the kernel knows about a frame; an entry for every frame from RAM_START to the end of the last bank
+  u64 file_page;                            // the page of a file that it holds (section "One copy of a file for all programs"), or 0
+  unsigned next;                            // the next frame in the same chain of file pages (its number + 1), or 0
+  unsigned refs;                            // how many page table entries use it (COW)
+};
+static struct frame_info *frames;
+#define FRAME(pa) (((pa) - RAM_START) / PAGE_SIZE)
+#define REFS(pa)  frames[FRAME (pa)].refs
 static u64 free_list = 0;                   // singly linked through the frames themselves
 static long free_list_len = 0;              // how many frames are in it
 long frames_available (void) {              // frames that can be allocated without evicting a page
@@ -189,8 +202,8 @@ void kstack_reserve (int n);
 void frames_init (void) {
   next_free = (PA (__kernel_end) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
   for (next_bank = 0; next_bank < plat.nbanks - 1 && next_free >= BANK_END (next_bank); next_bank++) ;
-  u64 bytes = (BANK_END (plat.nbanks - 1) - RAM_START) / PAGE_SIZE * sizeof *frame_refs;    // 4 MByte for 8 GByte
-  frame_refs = KVA (next_free);                           // (right behind the kernel)
+  u64 bytes = (BANK_END (plat.nbanks - 1) - RAM_START) / PAGE_SIZE * sizeof *frames;    // 32 MByte for 8 GByte
+  frames = KVA (next_free);                               // (right behind the kernel)
   for (u64 i = 0; i < bytes; i += PAGE_SIZE) { zero_page (KVA (next_free));  next_free += PAGE_SIZE; }
   for (int i = 0; i < plat.nbanks; i++) printf ("RAM bank %d: %lu MByte at 0x%lx\n", i, plat.bank[i].size >> 20, plat.bank[i].base);
   printf ("RAM: %lu MByte at 0x%lx, kernel ends at 0x%lx, first free frame 0x%lx\n",
@@ -303,10 +316,12 @@ allocator, the frame buffer that a program has mapped (chapter \ref{ch:video}): 
 with a count of 0, never paged out.
 
 <<mmu.c: free_frame>>=
+void file_page_forget (u64 pa);
 void free_frame (u64 pa) {
   if (!plat_is_ram (pa, PAGE_SIZE)) return;
   if (REFS (pa) == 0) { printf ("[kernel] BUG: free_frame (0x%lx) of a frame that is free already (caller 0x%lx)\n", pa, (u64) __builtin_return_address (0));  return; }
   if (--REFS (pa) > 0) return;
+  file_page_forget (pa);
   *(u64 *)KVA (pa) = free_list;
   free_list = pa;
   free_list_len++;
@@ -315,6 +330,84 @@ void free_frame (u64 pa) {
 
 void get_frame (u64 pa)       { if (plat_is_ram (pa, PAGE_SIZE)) REFS (pa)++; }          // one more user of the frame (fork shares pages)
 int  frame_refcount (u64 pa)  { return plat_is_ram (pa, PAGE_SIZE) ? REFS (pa) : 0; }
+
+@
+\subsection{One copy of a file for all programs}
+\label{sec:memory:filepages}
+
+A shared library is called \emph{shared} because all programs use the same copy of it in memory. For a long time that was not true here: every [[mmap]] of a file and every [[exec]] read the
+file into fresh frames. Five processes of a browser would have held a library of more than 100~MByte five times.
+
+So the kernel remembers for each frame which page of which file it holds. Who wants a page of a file asks [[file_page_find]] first and gets the frame that another program has already, with one
+more reference. Nobody may write into such a frame: programs map it read-only, and a private mapping that is writable is marked [[PTE_COW]], so that the first write makes a copy, exactly as after
+[[fork]].
+
+\begin{itemize}
+\item \emph{How long does a page stay?} As long as somebody uses it. [[free_frame]] forgets it with the last reference. Other systems keep such pages while there is room (a \emph{page cache}), so that the
+  next start of the program is faster; then they need a rule for giving them up. Here the frames that a program used are free when it has ended, as before.
+\item \emph{When does a frame stop being a page of the file?} When its last user gets the right to write into it ([[cow_fault]], \texttt{mprotect}), and when the file changes: the Minix code calls [[mx_file_changed]].
+  Programs that have mapped the old contents keep them; the next [[mmap]] reads the file again.
+\item \emph{What if the file changes while a page is being read?} The disk is slow and others run meanwhile. [[file_page_changes]] counts the changes. A program takes the number before it reads and hands it
+  to [[file_page_add]]; if it is another one by now, the frame stays private.
+\item \emph{What if two programs read the same page at the same time?} The one that is ready first enters its frame. [[file_page_add]] gives that frame to the second one, too, and frees the second copy.
+\end{itemize}
+
+The pages are found through a hash table; the frames of one chain are linked by their numbers. Changes and pages are counted for groups of files (inode number modulo 256), which costs nothing but a page now
+and then that could have been shared. Thanks to the count of pages, a write to a file that nobody has mapped, the usual case, needs no search.
+
+<<mmu.c: free_frame>>=
+#define CHAINS 16384
+static unsigned chain[CHAINS];              // the first frame of each chain (its number + 1), or 0
+#define GROUPS 256
+static struct { unsigned pages, changes; } file_group[GROUPS];
+
+static u64 file_page_name (int device, unsigned ino, unsigned page) { return (u64) device @<< 52 | (u64) ino @<< 20 | page; }       // (a file has less than 2^20 pages)
+static unsigned *file_page_chain (u64 name) { return &chain[(name ^ name >> 20 ^ name >> 34) % CHAINS]; }
+static unsigned file_page_group (u64 name)  { return (name >> 20) % GROUPS; }
+
+unsigned file_page_changes (unsigned ino) { return file_group[ino % GROUPS].changes; }
+
+static u64 file_page_lookup (u64 name) {
+  for (unsigned n = *file_page_chain (name); n; n = frames[n - 1].next)
+    if (frames[n - 1].file_page == name) return RAM_START + (n - 1) * PAGE_SIZE;
+  return 0;
+}
+
+u64 file_page_find (int device, unsigned ino, unsigned page) {        // the frame, with one more reference for the caller, or 0
+  u64 pa = file_page_lookup (file_page_name (device, ino, page));
+  if (pa) REFS (pa)++;
+  return pa;
+}
+
+// pa was filled with a page of the file; "changes" is what file_page_changes said before the reading began. Returns the frame that the caller has to use
+u64 file_page_add (u64 pa, int device, unsigned ino, unsigned page, unsigned changes) {
+  u64 name = file_page_name (device, ino, page), other;
+  if (file_page_changes (ino) != changes) return pa;
+  if ((other = file_page_find (device, ino, page))) { free_frame (pa);  return other; }
+  unsigned *first = file_page_chain (name);
+  frames[FRAME (pa)].file_page = name;
+  frames[FRAME (pa)].next = *first;
+  *first = FRAME (pa) + 1;
+  file_group[file_page_group (name)].pages++;
+  return pa;
+}
+
+void file_page_forget (u64 pa) {            // from now on the frame is an ordinary one
+  if (!plat_is_ram (pa, PAGE_SIZE) || !frames[FRAME (pa)].file_page) return;
+  unsigned *n = file_page_chain (frames[FRAME (pa)].file_page);
+  while (*n != FRAME (pa) + 1) n = &frames[*n - 1].next;
+  *n = frames[FRAME (pa)].next;
+  file_group[file_page_group (frames[FRAME (pa)].file_page)].pages--;
+  frames[FRAME (pa)].file_page = 0;
+}
+
+void mx_file_changed (int device, int ino, int first, int last) {     // the blocks first .. last (1 KByte each) have new contents, or are gone
+  file_group[ino % GROUPS].changes++;
+  for (int page = first / 4; page <= last / 4 && file_group[ino % GROUPS].pages; page++) {
+    u64 pa = file_page_lookup (file_page_name (device, ino, page));
+    if (pa) file_page_forget (pa);
+  }
+}
 
 @
 \subsection{page tables}
@@ -326,30 +419,67 @@ int  frame_refcount (u64 pa)  { return plat_is_ram (pa, PAGE_SIZE) ? REFS (pa) :
 returns pointer to the level-3 entry for va; creates missing tables if 'create'
 
 <<mmu.c: walk>>=
-static u64 *walk (u64 *l0, u64 va, int create) {
+static u64 *walk_level (u64 *l0, u64 va, int create, int level) {
   u64 *table = l0;
-  for (int lvl = 0; lvl < 3; lvl++) {
+  for (int lvl = 0; lvl < level; lvl++) {
     u64 *e = &table[IDX (va, lvl)];
     if (!(*e & PTE_VALID)) {
-      if (!create) return 0;
+      if (!create && !(*e & PTE_LAZY)) return 0;
       u64 t = alloc_frame_try ();
       if (!t) return 0;                     // (map_page_in fails, the caller handles it)
-      // alloc_frame_try can swap a page out and wait for the disk: another thread of the program may have made this table meanwhile
+      // alloc_frame_try can swap a page out and wait for the disk: another thread of the program may have made this table meanwhile, or taken the range away
       if (*e & PTE_VALID) free_frame (t);
-      else *e = t | PTE_TABLE;
+      else if (!create && !(*e & PTE_LAZY)) { free_frame (t);  return 0; }
+      else {
+        if (*e & PTE_LAZY) for (int i = 0; i < 512; i++) ((u64 *) KVA (t))[i] = *e;       // a big reserved range becomes 512 smaller ones
+        *e = t | PTE_TABLE;
+      }
     } else if ((*e & 3) == 1) {
       return 0;                             // 1 GB / 2 MB block: can't descend
     }
     table = KVA (*e & PTE_ADDR);
   }
-  return &table[IDX (va, 3)];
+  return &table[IDX (va, level)];
 }
+
+static u64 *walk (u64 *l0, u64 va, int create) { return walk_level (l0, va, create, 3); }
 
 @
 the level-3 entry of a user address (valid or not), 0 if the tables do not exist
 
 <<mmu.c: map_page_in>>=
 u64 *pte_of (u64 l0_pa, u64 va) { return walk (KVA (l0_pa), va & ~(PAGE_SIZE - 1), 0); }
+
+@
+\paragraph{Big ranges without memory.} A program can reserve addresses that have no memory yet ([[PTE_LAZY]], see the section on swapping). One entry for each page would be too much: 8~GByte of addresses, which
+the JavaScript engine of a browser takes for one WebAssembly module, would need 16~MByte of page tables. So the mark may stand in a higher table, too: one entry of level 1 reserves 1~GByte, one of level 2
+reserves 2~MByte. [[map_lazy]] takes the biggest entries that fit. When a page in such a range is needed, [[walk_level]] splits the entry: a table with 512 copies of the mark takes its place.
+[[entry_of]] finds the entry that decides about an address, on whatever level it is, and says how many bytes it covers; loops over a range use it to take big steps.
+
+<<mmu.c: map_page_in>>=
+u64 *entry_of (u64 l0_pa, u64 va, u64 *size) {
+  u64 *table = KVA (l0_pa);
+  for (int lvl = 0; ; lvl++) {
+    u64 *e = &table[IDX (va, lvl)];
+    *size = 1UL @<< (39 - 9 * lvl);
+    if (lvl == 3 || !(*e & PTE_VALID)) return e;
+    table = KVA (*e & PTE_ADDR);
+  }
+}
+
+int map_lazy (u64 l0_pa, u64 va, u64 end, u64 flags) {      // 0, or -1: no memory for a table, or something is there already
+  while (va < end) {
+    u64 size;
+    int lvl = 1;
+    entry_of (l0_pa, va, &size);
+    while (lvl < 3 && ((1UL @<< (39 - 9 * lvl)) > size || (va & ((1UL @<< (39 - 9 * lvl)) - 1)) || end - va < (1UL @<< (39 - 9 * lvl)))) lvl++;
+    u64 *e = walk_level (KVA (l0_pa), va, 1, lvl);
+    if (!e || *e) return -1;
+    *e = (flags & ~(PTE_VALID | PTE_ADDR)) | PTE_LAZY;
+    va += 1UL @<< (39 - 9 * lvl);
+  }
+  return 0;
+}
 
 int map_page_in (u64 l0_pa, u64 va, u64 pa, u64 flags) {
   u64 *e = walk (KVA (l0_pa), va, 1);
@@ -473,6 +603,7 @@ int cow_fault (u64 l0_pa, u64 va) {
   if (!e || !(*e & PTE_VALID) || !(*e & PTE_COW)) return 0;
   u64 old = *e & PTE_ADDR, flags = *e & ~(PTE_ADDR | PTE_RO | PTE_COW);
   if (REFS (old) == 1) {                                   // the last user: just make it writable again
+    file_page_forget (old);                                // (and nobody else may find it as a page of a file)
     *e = old | flags;
   } else {
     u64 pa = alloc_frame_try ();
@@ -481,7 +612,7 @@ int cow_fault (u64 l0_pa, u64 va) {
     // other process that shared it did, the program ended). Then the copy is not needed, or not for this frame: let the fault happen again.
     e = walk (KVA (l0_pa), va & ~(PAGE_SIZE - 1), 0);
     if (!e || (*e & PTE_ADDR) != old || !(*e & PTE_VALID) || !(*e & PTE_COW)) { free_frame (pa);  return 1; }
-    if (REFS (old) == 1) { *e = old | flags;  __asm__ volatile ("dsb ishst; tlbi vaae1is, %0; dsb ish; isb" :: "r" (va >> 12));  free_frame (pa);  return 1; }
+    if (REFS (old) == 1) { file_page_forget (old);  *e = old | flags;  __asm__ volatile ("dsb ishst; tlbi vaae1is, %0; dsb ish; isb" :: "r" (va >> 12));  free_frame (pa);  return 1; }
     u64 *src = KVA (old), *dst = KVA (pa);
     for (int i = 0; i < (int)(PAGE_SIZE / 8); i++) dst[i] = src[i];
     REFS (old)--;                                          // we no longer use the shared frame
@@ -556,7 +687,7 @@ the book defines [[hash()]] in the header (every file that includes it gets a co
 
 #define KVA(pa)  ((void *)(0xFFFF000000000000UL + (u64)(pa)))
 #define USER_LO  0x00400000UL
-#define USER_HI  0x80000000UL
+#define USER_HI  USER_END
 #define PAGE     4096UL
 
 extern u64  arch_as_l0 (addr_space_id id);
@@ -847,7 +978,7 @@ pointer by much more than a page and touches an address that is several pages aw
 address is added, if the address is at most 1 MByte below the old end (an access further away is still a wild pointer).
 
 <<arch_swap.c: USER_STACK_TOP>>=
-#define USER_STACK_TOP   0x80000000UL
+#define USER_STACK_TOP   USER_LOW_END
 #define MAX_STACK        (64UL @<< 20)
 extern int map_page_in (u64 l0_pa, u64 va, u64 pa, u64 flags);
 
@@ -882,9 +1013,9 @@ int arch_perm_retry (u64 va) {
 }
 
 @
-\paragraph{Pages without memory.} A program may reserve far more addresses than it uses: the JavaScript engine of a browser does it, with \texttt{mmap} and \texttt{PROT\_NONE}, and later asks for the access
-to the parts that it needs. Such a page gets no frame, only an entry that is not valid and has the bit [[PTE_LAZY]] and the flags that the page will have. [[page_fill]] gives it a frame:
-\texttt{mprotect} calls it when the program asks for the access (so that a lack of memory is an ordinary error there), and the fault handler does for a page that \texttt{madvise} has emptied.
+\paragraph{Pages without memory.} A program may reserve far more addresses than it uses: the JavaScript engine of a browser does it with \texttt{mmap} and \texttt{PROT\_NONE}, and every thread has a stack of
+which it touches a few pages. So private memory from \texttt{mmap} gets no frames at first, only entries that are not valid and have the bit [[PTE_LAZY]] and the flags that the pages will have. The first access
+faults, and [[page_fill]] gives the page a zeroed frame (\emph{demand paging}). The price: when the RAM and the swap file are full, the program is not told by \texttt{mmap}, it ends at the access.
 
 <<arch_swap.c: USER_STACK_TOP>>=
 int page_fill (u64 l0, u64 va) {                            // 1: the page has its frame now

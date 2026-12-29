@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Teaches a copy of the Firefox source a new window system, "ulix". The submodule third_party/firefox stays as Mozilla published it: every file to be
+changed is read from there, changed, and written to the copy in arm64/host-tools/firefox-src - only if the text differs, so that the next build compiles
+only what is new. Each change names the text it replaces and how often it must occur: a new version of Firefox that moved something stops this script
+instead of building something half right. usage: patch-source.py SUBMODULE COPY"""
+import os, sys
+
+ORIG, COPY = sys.argv[1], sys.argv[2]
+HERE = os.path.dirname(os.path.abspath(__file__))
+texts = {}
+
+def change(name, old, new, count=1):
+    text = texts.get(name) or open(os.path.join(ORIG, name)).read()
+    if text.count(old) != count:
+        sys.exit('%s: expected %d times, found %d times: %r' % (name, count, text.count(old), old))
+    texts[name] = text.replace(old, new)
+
+def everywhere(name, pairs):
+    """the same change for every occurrence, however many there are (at least one)"""
+    text = texts.get(name) or open(os.path.join(ORIG, name)).read()
+    done = text
+    for old, new in pairs:
+        done = done.replace(old, new)
+    if done == text:
+        sys.exit('%s: nothing to change' % name)
+    texts[name] = done
+
+def like_android(name):
+    """what holds for Android's fonts holds for ours"""
+    text = texts.get(name) or open(os.path.join(ORIG, name)).read()
+    text = text.replace('#ifdef MOZ_WIDGET_ANDROID', '#if defined(MOZ_WIDGET_ANDROID)')
+    text = text.replace('defined(MOZ_WIDGET_ANDROID)', '(defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_ULIX))')
+    texts[name] = text
+
+def not_here(name):
+    """what the source keeps from Android because it is about the desktop of Linux does not concern Ulix either"""
+    everywhere(name, [('!defined(MOZ_WIDGET_ANDROID)', '!defined(MOZ_WIDGET_ANDROID) && !defined(MOZ_WIDGET_ULIX)')])
+
+def put(name, text):
+    path = os.path.join(COPY, name)
+    if os.path.exists(path) and open(path).read() == text:
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, 'w').write(text)
+    print('  ' + name)
+
+# --- configure -------------------------------------------------------------------------------------------------------------------------------------------
+f = 'toolkit/moz.configure'
+change(f, '            "cairo-gtk3-x11-only",\n        )', '            "cairo-gtk3-x11-only",\n            "cairo-ulix",\n        )')
+change(f, 'def midir_linux_support(target):\n    return (', 'def midir_linux_support(target):\n    return False  # no ALSA\n    return (')
+change(f, '@depends(target, "--enable-skia-pdf")\ndef tree_freetype(target, skia_pdf):\n    if target.os == "Android" or',
+          '@depends(target, "--enable-skia-pdf", toolkit)\ndef tree_freetype(target, skia_pdf, toolkit):\n    if target.os == "Android" or toolkit == "ulix" or')
+
+# --- which files belong to the window system --------------------------------------------------------------------------------------------------------------
+f = 'widget/moz.build'
+change(f, 'if toolkit in ("android", "cocoa", "gtk", "uikit", "windows"):', 'if toolkit in ("android", "cocoa", "gtk", "uikit", "ulix", "windows"):')
+change(f, 'if toolkit in {"gtk", "cocoa", "windows", "android", "uikit"}:', 'if toolkit in {"gtk", "cocoa", "windows", "android", "uikit", "ulix"}:')
+change(f, 'if toolkit in {"gtk", "cocoa", "windows"}:', 'if toolkit in {"gtk", "cocoa", "windows", "ulix"}:')
+change(f, 'if toolkit in ("gtk", "windows", "cocoa", "uikit", "android"):', 'if toolkit in ("gtk", "windows", "cocoa", "uikit", "android", "ulix"):')
+for f in ('toolkit/themes/moz.build', 'browser/themes/moz.build'):
+    change(f, 'elif toolkit == "gtk":', 'elif toolkit in ("gtk", "ulix"):')
+change('toolkit/components/processtools/moz.build', 'if toolkit == "gtk" or toolkit == "android":', 'if toolkit in ("gtk", "android", "ulix"):')
+
+# --- fonts and graphics: as on Android, the fonts are files that FreeType reads; there is no fontconfig ----------------------------------------------------
+f = 'gfx/2d/moz.build'
+change(f, 'CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk")', 'CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "ulix")', 3)
+change(f, 'if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":\n    SOURCES += [\n        "ScaledFontFreeType.cpp"',
+          'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "ulix"):\n    SOURCES += [\n        "ScaledFontFreeType.cpp"')
+f = 'gfx/thebes/moz.build'
+change(f, 'elif CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):\n    EXPORTS += [\n        "gfxMacUtils.h"', '''elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "ulix":
+    EXPORTS += [
+        "gfxFT2FontBase.h",
+        "gfxFT2Fonts.h",
+        "gfxPlatformUlix.h",
+    ]
+    EXPORTS.mozilla.gfx += [
+        "PrintTargetPDF.h",
+    ]
+    SOURCES += [
+        "gfxFT2FontBase.cpp",
+        "gfxFT2FontList.cpp",
+        "gfxFT2Fonts.cpp",
+        "gfxFT2Utils.cpp",
+        "gfxPlatformUlix.cpp",
+        "PrintTargetPDF.cpp",
+    ]
+elif CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):
+    EXPORTS += [
+        "gfxMacUtils.h"''')
+change(f, 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "ulix"):')
+change(f, 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android"):', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "ulix"):')
+f = 'gfx/skia/moz.build'
+change(f, "if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'android'):", "if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'android', 'ulix'):")
+change(f, "if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'gtk':\n    UNIFIED_SOURCES += [", "if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'ulix'):\n    UNIFIED_SOURCES += [")
+f = 'gfx/thebes/gfxPlatform.cpp'
+change(f, '#elif defined(ANDROID)\n#  include "gfxAndroidPlatform.h"', '#elif defined(MOZ_WIDGET_ULIX)\n#  include "gfxPlatformUlix.h"\n#elif defined(ANDROID)\n#  include "gfxAndroidPlatform.h"')
+change(f, '#elif defined(ANDROID)\n    sHas', '#elif defined(MOZ_WIDGET_ULIX)\n    sHasVariationFontSupport = gfxPlatformUlix::CheckVariationFontSupport();\n#elif defined(ANDROID)\n    sHas')
+change(f, '#elif defined(ANDROID)\n  gPlatform', '#elif defined(MOZ_WIDGET_ULIX)\n  gPlatform = new gfxPlatformUlix;\n#elif defined(ANDROID)\n  gPlatform')
+change('gfx/thebes/gfxFT2Fonts.cpp', '#elif defined(ANDROID)', '#elif defined(MOZ_WIDGET_ULIX)\n#  include "gfxPlatformUlix.h"\n#  define gfxToolkitPlatform gfxPlatformUlix\n#elif defined(ANDROID)')
+f = 'gfx/thebes/gfxFT2FontList.cpp'
+change(f, '#include "gfxAndroidPlatform.h"', '#ifdef MOZ_WIDGET_ULIX\n#  include "gfxPlatformUlix.h"\n#else\n#  include "gfxAndroidPlatform.h"\n#endif')
+change(f, '  mFontNameCache->Init();\n\n#if defined(MOZ_WIDGET_ANDROID)', '  mFontNameCache->Init();\n\n#if defined(MOZ_WIDGET_ULIX)\n  nsAutoCString androidFontsRoot("/usr/share/fonts");\n#elif defined(MOZ_WIDGET_ANDROID)')
+change(f, '  /* TODO: what about Qt', '#if defined(MOZ_WIDGET_ULIX)\n  ff = FindFamily(aPresContext, "Open Sans"_ns);\n#endif\n  /* TODO: what about Qt')
+
+for f in ('2D.h', 'Factory.cpp', 'NativeFontResourceFreeType.cpp', 'NativeFontResourceFreeType.h', 'UnscaledFontFreeType.cpp', 'UnscaledFontFreeType.h'):
+    like_android('gfx/2d/' + f)
+f = 'gfx/thebes/gfxFT2FontList.cpp'
+change(f, '#include <android/log.h>\n#define ALOG(args...) __android_log_print(ANDROID_LOG_INFO, "Gecko", ##args)',
+          '#define ALOG(format, args...) fprintf(stderr, "Gecko: " format "\\n", ##args)')
+change('gfx/webrender_bindings/moz.build', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "ulix"):')
+change('toolkit/moz.configure', 'if toolkit in ("windows", "gtk", "android"):', 'if toolkit in ("windows", "gtk", "android", "ulix"):')      # printing to PDF
+
+# --- what only Linux has: DMA buffers, joysticks through udev, the netlink socket --------------------------------------------------------------------------
+change('dom/webgpu/moz.build', 'if CONFIG["OS_TARGET"] == "Linux":', 'if CONFIG["OS_TARGET"] == "Linux" and CONFIG["MOZ_WIDGET_TOOLKIT"] != "ulix":')
+not_here('dom/webgpu/ExternalTexture.cpp')
+not_here('dom/webgpu/ipc/WebGPUParent.cpp')
+change('dom/gamepad/moz.build', 'elif CONFIG["OS_ARCH"] in ("Linux", "FreeBSD", "DragonFly"):', 'elif CONFIG["OS_ARCH"] in ("Linux", "FreeBSD", "DragonFly") and CONFIG["MOZ_WIDGET_TOOLKIT"] != "ulix":')
+change('netwerk/system/moz.build', 'elif CONFIG["OS_ARCH"] == "Linux":', 'elif CONFIG["OS_ARCH"] == "Linux" and CONFIG["MOZ_WIDGET_TOOLKIT"] != "ulix":')
+change('netwerk/build/components.conf', "elif buildconfig.substs['OS_ARCH'] == 'Linux':\n    link_service", "elif buildconfig.substs['OS_ARCH'] == 'Linux' and toolkit != 'ulix':\n    link_service")
+
+# --- the places where every system has a line of its own --------------------------------------------------------------------------------------------------
+change('dom/ipc/PContent.ipdl', '#if defined(ANDROID)\n// Used on Android', '#if defined(ANDROID) || defined(MOZ_WIDGET_ULIX)\n// Used on Android')
+change('gfx/webrender_bindings/Moz2DImageRenderer.cpp', '#elif defined(ANDROID)', '#elif defined(ANDROID) || defined(MOZ_WIDGET_ULIX)', 2)
+change('layout/base/nsLayoutUtils.cpp', '#elif defined(MOZ_WIDGET_GTK)\n  // On Linux, there is not a default.', '#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ULIX)\n  // On Linux, there is not a default.')
+change('widget/Theme.cpp', '#elif MOZ_WIDGET_GTK', '#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ULIX)')
+change('layout/style/nsMediaFeatures.cpp', '#elif defined(MOZ_WIDGET_GTK)', '#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ULIX)')
+everywhere('netwerk/base/nsNetUtil.cpp', [('#ifndef XP_IOS', '#if !defined(XP_IOS) && !defined(MOZ_WIDGET_ULIX)')])      # no pictures for the types of files
+change('uriloader/exthandler/moz.build', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":\n    UNIFIED_SOURCES += [', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "ulix"):\n    UNIFIED_SOURCES += [')
+change('netwerk/dns/GetAddrInfo.cpp', '#if defined(XP_WIN) || defined(XP_LINUX) || defined(XP_MACOSX)\n  return StaticPrefs', '#if (defined(XP_WIN) || defined(XP_LINUX) || defined(XP_MACOSX)) && !defined(MOZ_WIDGET_ULIX)\n  return StaticPrefs')
+# (the version of GCC's C++ library, for statistics. We have LLVM's - and on a Mac <link.h> would find dom/base/Link.h)
+everywhere('xpcom/base/nsSystemInfo.cpp', [('#if defined(XP_LINUX) && !defined(ANDROID)', '#if defined(XP_LINUX) && !defined(ANDROID) && !defined(MOZ_WIDGET_ULIX)')])
+
+# --- processes and their event loops -----------------------------------------------------------------------------------------------------------------------
+change('ipc/chromium/src/base/message_loop.cc', '#  elif defined(XP_LINUX) || defined(__DragonFly__)', '#  elif defined(MOZ_WIDGET_ULIX)\n    pump_ = new base::MessagePumpDefault();\n#  elif defined(XP_LINUX) || defined(__DragonFly__)')
+change('ipc/glue/GeckoChildProcessHost.cpp', '#  elif defined(MOZ_WIDGET_UIKIT)\nclass Ios', '#  elif defined(MOZ_WIDGET_ULIX)\ntypedef PosixProcessLauncher ProcessLauncher;\n#  elif defined(MOZ_WIDGET_UIKIT)\nclass Ios')
+
+# --- Rust: the types of LLVM's C++ library are too much for bindgen, and Rust needs only their size ---------------------------------------------------------
+change('tools/profiler/rust-api/build.rs', '        .opaque_type("std::vector")', '        .opaque_type("std::vector")\n        .opaque_type("std::.*")')
+
+for name, text in texts.items():
+    put(name, text)
+for name in sorted(os.listdir(os.path.join(HERE, 'widget-ulix'))):
+    put(('gfx/thebes/' if name.startswith('gfxPlatform') else 'widget/ulix/') + name, open(os.path.join(HERE, 'widget-ulix', name)).read())
+for name in ('win.c', 'win.h', 'winproto.h', 'gui/guievent.h', 'ushm.h'):  # how a program talks to the window server
+    put('widget/ulix/' + name, open(os.path.join(HERE, '../../libc', name)).read())

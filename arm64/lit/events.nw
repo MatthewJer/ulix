@@ -1,0 +1,470 @@
+\chapter{Waiting for Many Things: \texttt{eventfd} and \texttt{epoll}}
+\label{ch:events}
+
+A big program is a set of threads that wait: for the network, for another process, for work from another thread. \texttt{poll} gets the whole list of descriptors with every call and looks at each of them, which is
+fine for ten and slow for five hundred. Linux has two more calls for such programs, and Firefox (chapter~\ref{ch:firefox}) uses both.
+
+\begin{itemize}
+\item An \emph{eventfd} is a counter with a descriptor. \texttt{write} adds a number, \texttt{read} takes the whole count and sets it to zero, or sleeps while it is zero. A thread that waits for many
+  descriptors can be woken this way by another thread: it costs one descriptor and eight bytes, where a pipe needs two descriptors and a buffer. With \texttt{EFD\_SEMAPHORE} a read takes only one.
+\item An \emph{epoll set} is a list of descriptors that stays in the kernel. The program adds a descriptor once (\texttt{epoll\_ctl}), and \texttt{epoll\_wait} returns only the ones that are ready.
+\end{itemize}
+
+\section{How it is done here}
+
+Both are one more kind of file, like pipes (chapter~\ref{ch:pipes}): file system number 9 is an eventfd and 10 an epoll set, and the number inside is the place in a table.
+
+\paragraph{Our \texttt{epoll} still looks at every descriptor of the set.} Linux keeps a list of ready files, and every driver puts its file there. Here \texttt{epoll\_wait} asks each file in the set
+([[file_ready]], the same question that \texttt{poll} asks). That is slower with many descriptors, but no driver has to know about \texttt{epoll}, and nothing can be forgotten.
+What the program saves is copying its list with every call.
+
+\paragraph{Edges.} With \texttt{EPOLLET} a program wants to hear about a file only when \emph{something new} has happened, and not again and again while old data waits. It is not enough to
+remember that the file was ready the last time: the program may have read everything, and new data may have come, between two calls. So every file has a number that changes
+when something happens to it ([[file_activity]]: bytes that arrived, room that was made). It is compared with the number of the last report. For files without such a number, the answer
+is always ``something happened'': the program may wake up once too often, but it never sleeps for ever.
+
+\paragraph{A descriptor that is closed} leaves the set ([[epoll_forget]]). (On Linux it stays while a copy made with \texttt{dup} is open. This is known as a trap, and no program should need it.)
+An entry remembers the process that added it: a child has the same set after \texttt{fork}, but closing its descriptor 5 does not concern the descriptor 5 of the parent.
+
+\paragraph{What is not there:} \texttt{timerfd}, \texttt{signalfd} and \texttt{inotify}. The signal mask of \texttt{epoll\_pwait} is ignored, like the one of \texttt{ppoll}.
+
+\section{The code}
+
+<<events.c>>=
+// eventfd and epoll (chapter "Waiting for Many Things" of lit/events.nw)
+#define hash events_hash                           // (the book's header defines a function of this name: keep it out of the link)
+#include "ulix-api.h"
+#undef hash
+#include "events.h"
+
+typedef unsigned long u64;
+typedef unsigned int  u32;
+#define KVA(pa)  ((void *) (0xFFFF000000000000UL + (u64) (pa)))
+extern u64  alloc_frame_try (void);
+extern void free_frame (u64 pa);
+extern int  pipe_sleep (void);                     // pipes.c: sleep until something happens to a pipe or an eventfd; -1: a signal came
+extern void pipe_wake (void);
+extern int  file_ready (int gfd);                  // linux_abi.c: the bits of poll
+extern long file_activity (int gfd);               // linux_abi.c: a number that changes when something happens to the file
+
+#define FS_EVENT  9
+#define FS_EPOLL 10
+#define E_NOENT_ 2
+#define E_EXIST_ 17
+#define E_INVAL_ 22
+#define E_LOOP_  40
+#define E_NOSPC_ 28
+
+int is_eventfd (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_EVENT; }
+int is_epoll (int gfd)   { return gfd >= 0 && (gfd >> 8) == FS_EPOLL; }
+
+@
+\subsection{The counter}
+
+<<events.c>>=
+static struct event { int refs, nonblock, semaphore;  u64 count;  long changes; } events[256];
+#define EVENT_MAX (~0UL - 1)                       // the largest count
+
+int eventfd_new (unsigned count, int nonblock, int semaphore) {      // the global descriptor, -1: the table is full
+  for (int i = 0; i < 256; i++)
+    if (!events[i].refs) { events[i] = (struct event) { 1, nonblock, semaphore, count, 0 };  return (FS_EVENT @<< 8) | i; }
+  return -1;
+}
+
+int eventfd_read (int gfd, void *buf, int n) {
+  struct event *e = &events[gfd & 0xff];
+  if (n < 8) { set_errno (E_INVAL_);  return -1; }
+  while (e->count == 0) {
+    if (e->nonblock) { set_errno (EAGAIN);  return -1; }
+    if (pipe_sleep () < 0) return -1;
+  }
+  u64 v = e->semaphore ? 1 : e->count;
+  e->count -= v;  e->changes++;
+  pipe_wake ();                                    // (somebody may wait for room)
+  memcpy (buf, &v, 8);
+  return 8;
+}
+
+int eventfd_write (int gfd, const void *buf, int n) {
+  struct event *e = &events[gfd & 0xff];
+  u64 v;
+  if (n < 8) { set_errno (E_INVAL_);  return -1; }
+  memcpy (&v, buf, 8);
+  if (v > EVENT_MAX) { set_errno (E_INVAL_);  return -1; }
+  while (EVENT_MAX - e->count < v) {
+    if (e->nonblock) { set_errno (EAGAIN);  return -1; }
+    if (pipe_sleep () < 0) return -1;
+  }
+  e->count += v;  e->changes++;
+  pipe_wake ();
+  return 8;
+}
+
+int  eventfd_ready (int gfd)       { struct event *e = &events[gfd & 0xff];  return (e->count ? 1 : 0) | (e->count < EVENT_MAX ? 4 : 0); }
+long eventfd_activity (int gfd)    { return events[gfd & 0xff].changes; }
+int  eventfd_is_nonblock (int gfd) { return events[gfd & 0xff].nonblock; }
+void eventfd_set_nonblock (int gfd, int on) { events[gfd & 0xff].nonblock = on; }
+
+@
+\subsection{The set}
+
+The entries of a set (\emph{watches}) live in frames that are added as the set grows, 85 in each, at most 1020. A watch whose [[pid]] is 0 is free.
+
+<<events.h>>=
+// what epoll_ctl and epoll_wait pass (struct epoll_event of Linux; on AArch64 it is not packed)
+struct epoll_event_ { unsigned events, pad;  unsigned long data; };
+#define EPOLL_ONESHOT_ 0x40000000u
+#define EPOLL_ET_      0x80000000u
+@
+
+<<events.c>>=
+struct watch {
+  int pid, pfd, gfd;                               // whose descriptor it is, its number there, and the file
+  u32 events;  u64 data;                           // what the program asked for, and what it wants to get back
+  int armed;                                       // 0: reported once with EPOLLONESHOT, quiet until epoll_ctl arms it again
+  u32 seen;  long activity;                        // EPOLLET: what was ready at the last look, and the number of the file at the last report
+};
+#define PER_FRAME ((int) (4096 / sizeof (struct watch)))
+#define FRAMES    12
+static struct epoll { int refs, n, next;  struct watch *frame[FRAMES]; } epolls[128];      // n: places in use so far; next: where the next look starts
+
+static struct watch *watch (struct epoll *s, int i) { return &s->frame[i / PER_FRAME][i % PER_FRAME]; }
+
+int epoll_new (void) {
+  for (int i = 0; i < 128; i++)
+    if (!epolls[i].refs) { memset (&epolls[i], 0, sizeof epolls[i]);  epolls[i].refs = 1;  return (FS_EPOLL @<< 8) | i; }
+  return -1;
+}
+
+int events_reopen (int gfd) {                      // dup and fork
+  if (is_epoll (gfd)) epolls[gfd & 0xff].refs++;  else events[gfd & 0xff].refs++;
+  return gfd;
+}
+
+int events_close (int gfd) {
+  if (is_eventfd (gfd)) { events[gfd & 0xff].refs--;  return 0; }
+  struct epoll *s = &epolls[gfd & 0xff];
+  if (--s->refs == 0) for (int f = 0; f < FRAMES; f++) if (s->frame[f]) free_frame ((u64) s->frame[f] - (u64) KVA (0));
+  return 0;
+}
+
+static struct watch *find_watch (struct epoll *s, int pid, int pfd) {
+  for (int i = 0; i < s->n; i++) { struct watch *w = watch (s, i);  if (w->pid == pid && w->pfd == pfd) return w; }
+  return 0;
+}
+
+static struct watch *new_watch (struct epoll *s) {
+  for (int i = 0; i < s->n; i++) if (!watch (s, i)->pid) return watch (s, i);
+  if (s->n == FRAMES * PER_FRAME) return 0;
+  int f = s->n / PER_FRAME;
+  if (!s->frame[f]) {
+    u64 pa = alloc_frame_try ();                   // (zeroed; may wait for the disk: another thread may have been here meanwhile)
+    if (!pa) return 0;
+    if (s->frame[f]) free_frame (pa);  else s->frame[f] = KVA (pa);
+  }
+  return watch (s, s->n++);
+}
+
+void epoll_forget (int pid, int pfd) {             // the process closes this descriptor (-1: it ends, all of its descriptors)
+  for (int i = 0; i < 128; i++) {
+    if (!epolls[i].refs) continue;
+    for (int k = 0; k < epolls[i].n; k++) {
+      struct watch *w = watch (&epolls[i], k);
+      if (w->pid == pid && (pfd < 0 || w->pfd == pfd)) w->pid = 0;
+    }
+  }
+}
+
+static int contains_epoll (struct epoll *s) {
+  for (int i = 0; i < s->n; i++) if (watch (s, i)->pid && is_epoll (watch (s, i)->gfd)) return 1;
+  return 0;
+}
+
+long epoll_change (int set, int op, int pid, int pfd, int gfd, const struct epoll_event_ *ev) {      // op: 1 add, 2 delete, 3 modify
+  struct epoll *s = &epolls[set & 0xff];
+  struct watch *w = find_watch (s, pid, pfd);
+  if (op == 2) { if (!w) return -E_NOENT_;  w->pid = 0;  return 0; }
+  if (op != 1 && op != 3) return -E_INVAL_;
+  if (op == 1 && w) return -E_EXIST_;
+  if (op == 3 && !w) return -E_NOENT_;
+  if (op == 1) {
+    if (gfd == set) return -E_INVAL_;
+    if (is_epoll (gfd) && contains_epoll (&epolls[gfd & 0xff])) return -E_LOOP_;      // a set may be in a set, but no deeper: then there are no circles
+    if (!(w = new_watch (s))) return -E_NOSPC_;
+  }
+  *w = (struct watch) { pid, pfd, gfd, ev->events, ev->data, 1, 0, 0 };
+  return 0;
+}
+
+// which events of the watch have to be reported now? 0: none
+static u32 look (struct watch *w) {
+  if (!w->pid || !w->armed) return 0;
+  TCB *t = &thread_table[w->pid];
+  if (!t->used || t->files[w->pfd] != w->gfd) { w->pid = 0;  return 0; }      // (the process has ended)
+  u32 ready = file_ready (w->gfd) & (w->events | 8 | 16);                     // errors and the end are always reported
+  if ((w->events & EPOLL_ET_) && !(ready & ~w->seen) && file_activity (w->gfd) == w->activity) { w->seen &= ready;  return 0; }
+  return ready;
+}
+
+int epoll_ready (int set) {                        // poll on the set: is there something to report?
+  struct epoll *s = &epolls[set & 0xff];
+  for (int i = 0; i < s->n; i++) if (look (watch (s, i))) return 1;
+  return 0;
+}
+
+// write what is ready to out, at most max. The next call starts behind the last one that was reported, so that a busy file cannot hide the others
+int epoll_collect (int set, struct epoll_event_ *out, int max) {
+  struct epoll *s = &epolls[set & 0xff];
+  int n = 0, start = s->next;
+  for (int k = 0; k < s->n && n < max; k++) {
+    int i = (start + k) % s->n;
+    struct watch *w = watch (s, i);
+    u32 ready = look (w);
+    if (!ready) continue;
+    w->seen = ready;  w->activity = file_activity (w->gfd);
+    if (w->events & EPOLL_ONESHOT_) w->armed = 0;
+    s->next = i + 1;
+    out[n++] = (struct epoll_event_) { ready, 0, w->data };
+  }
+  return n;
+}
+@
+
+The system calls are in [[linux_abi.c]] (chapter~\ref{ch:libc}); \texttt{read}, \texttt{write}, \texttt{close} and \texttt{fork} come here through the wrappers of chapter~\ref{ch:pipes}.
+
+\section{The test}
+\label{src:libc/ipctest.c}
+
+\texttt{/musl/ipctest} checks what programs with several processes and threads use to talk to each other: the calls of this chapter, descriptors that travel through sockets (section~\ref{sec:sockets:rights}), memory without a name
+(chapter~\ref{ch:guikernel}) and descriptors that close at \texttt{execve} (chapter~\ref{ch:libc}). [[make ffneeds-test]] runs it.
+
+<<libc/ipctest.c>>=
+// ipctest: eventfd, epoll, SCM_RIGHTS, memfd, close-on-exec (chapter "Waiting for Many Things" of lit/events.nw)
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int fails;
+#define CHECK(c, msg) do { if (c) printf ("  user ok:   %s\n", msg);  else { printf ("  user FAIL: %s (errno %d)\n", msg, errno);  fails++; } } while (0)
+
+static long now_us (void) { struct timespec t;  clock_gettime (CLOCK_MONOTONIC, &t);  return t.tv_sec * 1000000 + t.tv_nsec / 1000; }
+
+static void test_eventfd (void) {
+  eventfd_t v = 0;
+  int e = eventfd (2, EFD_NONBLOCK), s = eventfd (2, EFD_NONBLOCK | EFD_SEMAPHORE);
+  CHECK (eventfd_write (e, 5) == 0 && eventfd_read (e, &v) == 0 && v == 7, "eventfd: a read takes the sum");
+  CHECK (eventfd_read (e, &v) < 0 && errno == EAGAIN, "eventfd: nothing there, EFD_NONBLOCK: EAGAIN");
+  CHECK (eventfd_read (s, &v) == 0 && v == 1 && eventfd_read (s, &v) == 0 && v == 1 && eventfd_read (s, &v) < 0, "eventfd: EFD_SEMAPHORE counts down by one");
+  close (e);  close (s);
+}
+
+static int waker;
+static void *wake_later (void *x) { usleep (100000);  eventfd_write (waker, 1);  return x; }
+
+static void test_epoll (void) {
+  struct epoll_event ev = { 0 }, got[8];
+  int p[2], e = epoll_create1 (EPOLL_CLOEXEC);
+  char c;
+  pipe (p);  fcntl (p[0], F_SETFL, O_NONBLOCK);
+  ev.events = EPOLLIN;  ev.data.u64 = 0x1234567890abcdef;
+  CHECK (epoll_ctl (e, EPOLL_CTL_ADD, p[0], &ev) == 0 && epoll_wait (e, got, 8, 0) == 0, "epoll: an empty pipe is not ready");
+  CHECK (epoll_ctl (e, EPOLL_CTL_ADD, p[0], &ev) < 0 && errno == EEXIST, "epoll: the same descriptor twice is EEXIST");
+  write (p[1], "ab", 2);
+  CHECK (epoll_wait (e, got, 8, 0) == 1 && got[0].data.u64 == ev.data.u64 && epoll_wait (e, got, 8, 0) == 1, "epoll: data is reported until it is read");
+  ev.events = EPOLLIN | EPOLLET;
+  CHECK (epoll_ctl (e, EPOLL_CTL_MOD, p[0], &ev) == 0 && epoll_wait (e, got, 8, 0) == 1 && epoll_wait (e, got, 8, 0) == 0, "EPOLLET: old data is reported once");
+  write (p[1], "c", 1);
+  CHECK (epoll_wait (e, got, 8, 0) == 1 && epoll_wait (e, got, 8, 0) == 0, "EPOLLET: new data is reported again");
+  while (read (p[0], &c, 1) == 1) ;
+  write (p[1], "d", 1);
+  CHECK (epoll_wait (e, got, 8, 0) == 1, "EPOLLET: read empty and filled again between two calls is new, too");
+  ev.events = EPOLLIN | EPOLLONESHOT;
+  epoll_ctl (e, EPOLL_CTL_MOD, p[0], &ev);
+  CHECK (epoll_wait (e, got, 8, 0) == 1 && epoll_wait (e, got, 8, 0) == 0 && epoll_ctl (e, EPOLL_CTL_MOD, p[0], &ev) == 0 && epoll_wait (e, got, 8, 0) == 1, "EPOLLONESHOT: once, and once more after EPOLL_CTL_MOD");
+  epoll_ctl (e, EPOLL_CTL_MOD, p[0], &ev);
+  int outer = epoll_create1 (0);
+  ev.events = EPOLLIN;
+  CHECK (epoll_ctl (outer, EPOLL_CTL_ADD, e, &ev) == 0 && epoll_wait (outer, got, 8, 0) == 1 && epoll_ctl (e, EPOLL_CTL_ADD, outer, &ev) < 0, "a set in a set, but not in a circle");
+  close (outer);
+  int old = p[0];
+  close (p[1]);  close (p[0]);
+  pipe (p);
+  CHECK (p[0] == old && epoll_wait (e, got, 8, 0) == 0 && epoll_ctl (e, EPOLL_CTL_ADD, p[0], &ev) == 0, "a closed descriptor has left the set, its number can be added again");
+  close (p[1]);
+  CHECK (epoll_wait (e, got, 8, 0) == 1 && (got[0].events & EPOLLHUP), "the end of the pipe is EPOLLHUP");
+  close (p[0]);
+
+  // a thread sleeps in epoll_wait, another one wakes it: at once, not at the next tick of the clock
+  pthread_t t;
+  waker = eventfd (0, 0);
+  epoll_ctl (e, EPOLL_CTL_ADD, waker, &ev);
+  long t0 = now_us ();
+  pthread_create (&t, 0, wake_later, 0);
+  int n = epoll_wait (e, got, 8, 5000);
+  long us = now_us () - t0;
+  pthread_join (t, 0);
+  CHECK (n == 1 && us > 90000 && us < 1000000, "a thread in epoll_wait is woken by an eventfd");
+  close (waker);
+  t0 = now_us ();
+  n = epoll_wait (e, got, 8, 50);
+  CHECK (n == 0 && now_us () - t0 >= 50000, "epoll_wait: the time limit");
+
+  // many descriptors: only one of 300 is ready
+  static int many[300];
+  for (int i = 0; i < 100; i++) { many[i] = eventfd (0, 0);  ev.data.u32 = i;  if (many[i] < 0 || epoll_ctl (e, EPOLL_CTL_ADD, many[i], &ev)) many[i] = -1; }
+  for (int i = 100; i < 300; i++) { many[i] = dup (many[i % 100]);  ev.data.u32 = i;  if (many[i] < 0 || epoll_ctl (e, EPOLL_CTL_ADD, many[i], &ev)) many[i] = -1; }
+  eventfd_write (many[42], 1);
+  n = epoll_wait (e, got, 8, 0);
+  int all = 1, right = n == 3;
+  for (int i = 0; i < 300; i++) if (many[i] < 0) all = 0;
+  for (int i = 0; i < n; i++) if (got[i].data.u32 % 100 != 42) right = 0;
+  CHECK (all && right, "a set of 300 descriptors: the three that name the same eventfd are ready");
+  for (int i = 0; i < 300; i++) close (many[i]);
+  close (e);
+}
+
+static int send_fds (int s, const char *text, int *fds, int n, int flags) {
+  static char space[CMSG_SPACE (253 * sizeof (int))];
+  struct iovec v = { (void *) text, strlen (text) };
+  struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = space, .msg_controllen = CMSG_SPACE (n * sizeof (int)) };
+  memset (space, 0, sizeof space);
+  struct cmsghdr *h = CMSG_FIRSTHDR (&m);
+  h->cmsg_level = SOL_SOCKET;  h->cmsg_type = SCM_RIGHTS;  h->cmsg_len = CMSG_LEN (n * sizeof (int));
+  memcpy (CMSG_DATA (h), fds, n * sizeof (int));
+  return sendmsg (s, &m, flags);
+}
+
+static int receive (int s, char *text, int size, int *fds, int max, int *truncated) {      // the number of descriptors, text gets the bytes as a string
+  static char space[CMSG_SPACE (253 * sizeof (int))];
+  struct iovec v = { text, size - 1 };
+  struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = space, .msg_controllen = CMSG_LEN (max * sizeof (int)) };
+  int k = recvmsg (s, &m, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+  text[k < 0 ? 0 : k] = 0;
+  if (truncated) *truncated = (m.msg_flags & MSG_CTRUNC) != 0;
+  struct cmsghdr *h = k < 0 ? 0 : CMSG_FIRSTHDR (&m);
+  if (!h) return 0;
+  int n = (h->cmsg_len - CMSG_LEN (0)) / sizeof (int);
+  memcpy (fds, CMSG_DATA (h), n * sizeof (int));
+  return n;
+}
+
+static int reader_gone (int fd) { struct pollfd f = { fd, POLLOUT, 0 };  return poll (&f, 1, 0) == 1 && (f.revents & POLLERR); }
+
+static void test_rights (void) {
+  int s[2], p[2], q[2], got[4], cut = 0;
+  char text[64], c = 0;
+  socketpair (AF_UNIX, SOCK_STREAM, 0, s);
+  pipe (p);  pipe (q);
+  write (s[0], "plain", 5);
+  int both[2] = { p[1], q[1] };
+  CHECK (send_fds (s[0], "two", both, 2, 0) == 3 && send_fds (s[0], "one", p, 1, 0) == 3, "sendmsg with descriptors");
+  close (p[1]);                                                       // (the one on the way keeps the pipe open)
+  CHECK (receive (s[1], text, sizeof text, got, 4, 0) == 0 && !strcmp (text, "plain"), "the bytes before them come alone");
+  CHECK (receive (s[1], text, sizeof text, got, 4, 0) == 2 && !strcmp (text, "two"), "two descriptors come with their message, not with the next one");
+  CHECK ((fcntl (got[0], F_GETFD) & FD_CLOEXEC) && write (got[0], "x", 1) == 1 && read (p[0], &c, 1) == 1 && c == 'x', "the first is the pipe that the sender has closed (and MSG_CMSG_CLOEXEC works)");
+  close (got[0]);  close (got[1]);
+  CHECK (read (s[1], text, 1) == 1 && text[0] == 'o', "a read without room for descriptors gets the bytes");
+  read (s[1], text, 8);
+  close (p[0]);
+
+  pipe (p);
+  send_fds (s[0], "cut", both + 1, 1, 0);
+  CHECK (receive (s[1], text, sizeof text, got, 0, &cut) == 0 && cut, "no room in the control buffer: MSG_CTRUNC");
+  send_fds (s[0], "lost", p, 1, 0);                                   // (the read end; nobody receives it)
+  close (p[0]);
+  int before = reader_gone (p[1]);
+  close (s[0]);  close (s[1]);
+  CHECK (!before && reader_gone (p[1]), "a descriptor on the way to a socket that is closed is closed, too");
+  close (p[1]);  close (q[0]);  close (q[1]);
+
+  // to another process, memory without a name
+  socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, s);
+  pid_t pid = fork ();
+  if (pid == 0) {
+    int m = memfd_create ("picture", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    ftruncate (m, 3 << 20);
+    char *a = mmap (0, 3 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+    if (a == MAP_FAILED) _exit (1);
+    strcpy (a + (2 << 20), "from the child");
+    munmap (a, 3 << 20);
+    fcntl (m, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE);
+    _exit (send_fds (s[1], "m", &m, 1, 0) == 1 ? 0 : 1);
+  }
+  close (s[1]);
+  struct pollfd f = { s[0], POLLIN, 0 };
+  int n = poll (&f, 1, 5000) == 1 ? receive (s[0], text, sizeof text, got, 1, 0) : 0;
+  waitpid (pid, 0, 0);
+  char *b = n == 1 ? mmap (0, 3 << 20, PROT_READ, MAP_SHARED, got[0], 0) : MAP_FAILED;
+  CHECK (b != MAP_FAILED && !strcmp (b + (2 << 20), "from the child"), "memory that another process made and that has ended since");
+  CHECK (n == 1 && write (got[0], "x", 1) < 0 && errno == EPERM && ftruncate (got[0], 4 << 20) < 0 && mmap (0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, got[0], 0) == MAP_FAILED, "sealed: nobody can write to it or make it bigger");
+  close (s[0]);  if (n == 1) close (got[0]);
+}
+
+static void test_memfd (void) {
+  char b[8] = { 0 };
+  int m = memfd_create ("x", 0);
+  CHECK (write (m, "hello", 5) == 5 && lseek (m, 1, SEEK_SET) == 1 && read (m, b, 8) == 4 && !strcmp (b, "ello"), "memfd: write, lseek, read");
+  CHECK (pwrite (m, "J", 1, 0) == 1 && pread (m, b, 5, 0) == 5 && !strncmp (b, "Jello", 5), "memfd: pwrite, pread");
+  CHECK (fcntl (m, F_ADD_SEALS, F_SEAL_WRITE) < 0 && errno == EPERM, "memfd: without MFD_ALLOW_SEALING it cannot be sealed");
+  char *own = mmap (0, 4096, PROT_READ, MAP_PRIVATE, m, 0);
+  CHECK (own != MAP_FAILED && mprotect (own, 4096, PROT_READ | PROT_WRITE) == 0 && (own[0] = 'C') && pread (m, b, 1, 0) == 1 && b[0] == 'J', "a private mapping that becomes writable later is still private");
+  CHECK (mmap (0, 4096, PROT_READ, MAP_SHARED, m, -4096) == MAP_FAILED && errno == EINVAL, "mmap with a negative offset is refused");
+  CHECK (posix_fallocate (m, 0, 100000) == 0 && lseek (m, 0, SEEK_END) == 100000, "posix_fallocate makes it bigger");
+  close (m);
+
+  m = memfd_create ("sealed", MFD_ALLOW_SEALING);
+  ftruncate (m, 4096);
+  char *w = mmap (0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+  CHECK (fcntl (m, F_ADD_SEALS, F_SEAL_WRITE) < 0 && errno == EBUSY, "F_SEAL_WRITE is refused while somebody can still write");
+  munmap (w, 4096);
+  CHECK (fcntl (m, F_ADD_SEALS, F_SEAL_WRITE) == 0 && (w = mmap (0, 4096, PROT_READ, MAP_SHARED, m, 0)) != MAP_FAILED && mprotect (w, 4096, PROT_READ | PROT_WRITE) < 0 && errno == EACCES,
+         "sealed memory cannot be made writable with mprotect");
+  munmap (w, 4096);
+  close (m);
+  int f = open ("/test.txt", O_RDONLY);
+  char x[4], y[4];
+  CHECK (read (f, x, 4) == 4 && pread (f, y, 4, 0) == 4 && !memcmp (x, y, 4) && lseek (f, 0, SEEK_CUR) == 4, "pread on a file leaves the position alone");
+  close (f);
+}
+
+static void test_exec (char *self) {
+  int keep = open ("/dev/null", O_RDONLY), gone = open ("/dev/null", O_RDONLY | O_CLOEXEC), later = dup (keep), st = -1;
+  fcntl (later, F_SETFD, FD_CLOEXEC);
+  CHECK (fcntl (keep, F_GETFD) == 0 && fcntl (gone, F_GETFD) == FD_CLOEXEC && fcntl (later, F_GETFD) == FD_CLOEXEC, "F_GETFD tells what O_CLOEXEC and F_SETFD have set");
+  char a[3][8];
+  sprintf (a[0], "%d", keep);  sprintf (a[1], "%d", gone);  sprintf (a[2], "%d", later);
+  char *args[] = { self, "child", a[0], a[1], a[2], 0 };
+  extern char **environ;
+  pid_t pid;
+  int r = posix_spawn (&pid, self, 0, 0, args, environ);
+  if (r == 0) waitpid (pid, &st, 0);
+  CHECK (r == 0 && st == 0, "posix_spawn: the new program has only the descriptor without the mark");
+  CHECK (fcntl (gone, F_GETFD) == FD_CLOEXEC, "the parent still has all of them");
+  CHECK (posix_spawn (&pid, "/no/such/program", 0, 0, args, environ) == ENOENT, "posix_spawn reports a program that does not exist");
+  close (keep);  close (gone);  close (later);
+}
+
+int main (int argc, char **argv) {
+  if (argc == 5) return !(fcntl (atoi (argv[2]), F_GETFD) == 0 && fcntl (atoi (argv[3]), F_GETFD) < 0 && fcntl (atoi (argv[4]), F_GETFD) < 0);
+  test_eventfd ();  test_epoll ();  test_rights ();  test_memfd ();  test_exec (argv[0]);
+  int hold[1024], n = 0;
+  while (n < 1000 && (hold[n] = dup (1)) >= 0) n++;
+  CHECK (n == 1000 && hold[999] >= 1000, "a process with more than a thousand descriptors");
+  while (n) close (hold[--n]);
+  printf ("ipctest: %s\n", fails ? "FAILED" : "all checks passed");
+  return fails != 0;
+}
+@

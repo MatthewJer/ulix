@@ -1,0 +1,5 @@
+#!/bin/sh
+# The compiler for the programs of the Firefox build that run on the Mac (called as host-clang or host-clang++). Firefox recognises Apple's linker by a line that the
+# linker of today's Xcode does not print any more, so this script prints it.
+case "$*" in *-fuse-ld=*) ;; *-Wl,--version*) echo "Logging ld64 options" >&2; exit 1 ;; esac
+case "$0" in *++) exec /usr/bin/clang++ "$@" ;; *) exec /usr/bin/clang "$@" ;; esac

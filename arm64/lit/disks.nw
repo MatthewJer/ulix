@@ -902,7 +902,7 @@ What Minix version~2 could not do were three things, and they are what the exten
 inode numbers & 16 bit (65\,535 files) & 32 bit \\
 directory entry & 32 bytes, name of 30 characters & 64 bytes, name of 60 characters \\
 entries per directory & 224 (7 direct zones) in the book's code & as many as the zones allow (indirect zones) \\
-file size & 7 + 256 + 65\,536 zones (64 MByte) & the same \\
+file size & 2 GByte (a position is a signed 32-bit number; triple indirect zones from 64 MByte on, section~\ref{sec:firefox:bigfiles}) & the same \\
 magic number, place & \texttt{0x2478} at byte 16 & \texttt{0x4D5A} at byte 24 \\
 \hline
 \end{tabular}

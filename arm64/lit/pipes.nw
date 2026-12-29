@@ -58,7 +58,7 @@ static int file_read (int fd, void *buf, int nbyte) {
   }
   return total;
 }
-int u_read (int fd, void *buf, int nbyte)  { if (is_ushm (fd) || is_v3d (fd)) return -1;  return is_pipe (fd) ? pipe_read (fd, buf, nbyte)  : is_vdev (fd) ? vdev_read (fd, buf, nbyte)  : is_sock (fd) ? sock_read (fd, buf, nbyte) : file_read (fd, buf, nbyte); }
+int u_read (int fd, void *buf, int nbyte)  { if (is_epoll (fd) || is_v3d (fd)) return -1;  if (is_ushm (fd)) return ushm_rw (fd, buf, nbyte, 0);  if (is_eventfd (fd)) return eventfd_read (fd, buf, nbyte);  return is_pipe (fd) ? pipe_read (fd, buf, nbyte)  : is_vdev (fd) ? vdev_read (fd, buf, nbyte)  : is_sock (fd) ? sock_read (fd, buf, nbyte) : file_read (fd, buf, nbyte); }
 static int file_write1 (int fd, void *buf, int nbyte) { fs_enter ();  int k = book_u_write (fd, buf, nbyte);  fs_leave ();  return k; }
 static int file_write (int fd, void *buf, int nbyte) {
   if (!is_user_buffer (buf)) return file_write1 (fd, buf, nbyte);
@@ -78,7 +78,9 @@ static int file_write (int fd, void *buf, int nbyte) {
 int u_write (int fd, void *buf, int nbyte) {
   if (is_pipe (fd)) return pipe_write (fd, buf, nbyte);
   if (is_vdev (fd)) return vdev_write (fd, buf, nbyte);
-  if (is_ushm (fd) || is_v3d (fd)) return -1;        // shared memory and the GPU are reached with mmap
+  if (is_epoll (fd) || is_v3d (fd)) return -1;       // (the GPU is reached with mmap)
+  if (is_ushm (fd)) return ushm_rw (fd, buf, nbyte, 1);
+  if (is_eventfd (fd)) return eventfd_write (fd, buf, nbyte);
   if (is_sock (fd)) return sock_write (fd, buf, nbyte);
   int k = file_write (fd, buf, nbyte);
   // the book prints the text on the terminal and then, because a return is missing, falls into the error case: a program that
@@ -92,6 +94,7 @@ int u_close (int fd) {
   if (is_vdev (fd)) return 0;                       // nothing to give back
   if (is_sock (fd)) return sock_close (fd);         // (sockets.c: the socket goes away with its last user)
   if (is_v3d (fd)) return v3d_close (fd);           // (v3d.c: the last one frees the buffer objects)
+  if (is_eventfd (fd) || is_epoll (fd)) return events_close (fd);       // (events.c)
   if (is_ushm (fd)) return ushm_close (fd);         // (ushm.c: the region goes away when its name is gone and its last descriptor closed)
   if (is_file (fd) && file_users[fd & 0xff] > 0) { file_users[fd & 0xff]--;  return 0; }   // not the last user of this open file (u_share)
   if (!is_pipe (fd)) { fs_enter ();  int r = book_u_close (fd);  fs_leave ();  return r; }     // (the last close may free the zones of a removed file, or write its inode)
@@ -118,6 +121,7 @@ int u_reopen (int fd) {
   if (is_vdev (fd)) return fd;
   if (is_sock (fd)) return sock_reopen (fd);
   if (is_ushm (fd)) return ushm_reopen (fd);
+  if (is_eventfd (fd) || is_epoll (fd)) return events_reopen (fd);
   if (is_v3d (fd)) return v3d_reopen (fd);
   if (!is_pipe (fd)) { fs_enter ();  int r = book_u_reopen (fd);  fs_leave ();  return r; }
   struct pipe *p = &pipes[(fd & 0xff) / 2];
@@ -230,7 +234,7 @@ static int vdev_read (int gfd, void *buf, int n) {
 
 // /dev/audio (chapter "Sound"): a writer sleeps in pipe_queue while the ring is full, the audio interrupt wakes it
 void pipe_wake (void) { pipe_wake_all (); }
-static int audio_sleep (void) {                                          // 0: look again; -1: cannot wait (or a signal came)
+int pipe_sleep (void) {                                                 // 0: look again; -1: cannot wait (or a signal came)
   if (!can_sleep ()) return -1;
   if (signal_interrupts ()) { set_errno (4);  return -1; }               // EINTR
   block (&pipe_queue, TSTATE_WAITPIPE);
@@ -238,7 +242,7 @@ static int audio_sleep (void) {                                          // 0: l
   return 0;
 }
 static int audio_drain (void) {
-  while (!audio_idle ()) if (audio_sleep () < 0) return -4;              // -EINTR
+  while (!audio_idle ()) if (pipe_sleep () < 0) return -4;              // -EINTR
   return 0;
 }
 long audio_ioctl (int gfd, unsigned long req, void *arg) {               // for linux_ioctl, which has checked arg; -25 (ENOTTY): not this
@@ -260,7 +264,7 @@ static int vdev_write (int gfd, void *buf, int n) {
     if (k < 0) { set_errno (5);  return done ? done : -1; }              // EIO
     done += k;
     if (done == n) return n;
-    if (k == 0 && audio_sleep () < 0) return done ? done : -1;
+    if (k == 0 && pipe_sleep () < 0) return done ? done : -1;
   }
 }
 
@@ -279,7 +283,8 @@ int u_open (char *path, int oflag, int open_link) {
 
 \section{The data structures}
 
-There are 64 pipes of 4~KByte (16 were not enough for \texttt{multiprocessing}: a pool of two workers needs about ten). A fixed table is enough for a teaching system, and a full table is an ordinary error
+There are 128 pipes of 4~KByte (16 were not enough for \texttt{multiprocessing}: a pool of two workers needs about ten). An entry of the table gets the memory for its bytes when it is used for the first time, and never gives it back: a program
+may still be copying from it, and wait for a page of its own, while another thread closes the pipe. A fixed table is enough for a teaching system, and a full table is an ordinary error
 (\texttt{pipe} returns $-1$) instead of a case that needs memory management. The ring buffer has a read position and a count (the
 write position is the sum of the two, modulo the size). \texttt{readers} and \texttt{writers} count the \emph{descriptors} that
 refer to an end, in all processes.
@@ -287,11 +292,11 @@ refer to an end, in all processes.
 All processes that wait for any pipe sleep in one queue, \texttt{pipe\_queue}. Whenever something happens on a pipe (data
 arrived, space is free, an end was closed) \emph{all} sleepers wake and look again whether their pipe is ready; a wrong guess
 costs one look and one more sleep. One queue instead of one per pipe keeps the code at a single line per wake-up and cannot lose
-a wake-up; for 64 pipes that is fast enough.
+a wake-up; for 128 pipes that is fast enough.
 
 <<pipes.c: pipe table>>=
 #define FS_PIPE      4                        // the file system number of pipes (Minix is 1, devices are 3)
-#define MAX_PIPES    64
+#define MAX_PIPES    128                      // (the most that fits into the number of a descriptor)
 #define PIPE_SIZE    4096
 #define TSTATE_WAITPIPE 13                    // a process sleeps in pipe_queue (12 is the serial disk)
 
@@ -299,19 +304,22 @@ struct pipe {
   int  used;
   int  readers, writers;                      // descriptors that refer to the read end / the write end
   int  nonblock[2];                           // O_NONBLOCK of the read end and of the write end
+  long activity;                              // changes with every read, write and close (for epoll)
   int  start, count;                          // the bytes are buf[start ...], count of them (modulo PIPE_SIZE)
-  char buf[PIPE_SIZE];
+  char *buf;                                  // a frame, which the entry gets when it is used for the first time, and keeps
 };
 
 static struct pipe pipes[MAX_PIPES];
 static blocked_queue pipe_queue;              // everybody who waits for any pipe
 
 static int is_pipe (int gfd) { return gfd >= 0 && (gfd >> 8) == FS_PIPE; }
+int pipe_frames (void) { int k = 0;  for (int n = 0; n < MAX_PIPES; n++) k += pipes[n].buf != 0;  return k; }        // for the tests that look for lost frames
 int  pipe_is_nonblock (int gfd) { return pipes[(gfd & 0xff) / 2].nonblock[gfd & 1]; }
 void pipe_set_nonblock (int gfd, int on) { pipes[(gfd & 0xff) / 2].nonblock[gfd & 1] = on; }
 
 static void pipe_wake_all (void) {            // something changed: the sleepers look again
   while (pipe_queue.next != 0) deblock (pipe_queue.next, &pipe_queue);
+  poll_wake ();
 }
 
 // a process may only sleep if it is a real process: the idle thread and the boot code poll (see the book)
@@ -345,7 +353,7 @@ static int pipe_read (int gfd, void *buf, int n) {
   for (int i = 0; i < n; i++)
     ((char *)buf)[i] = p->buf[(p->start + i) % PIPE_SIZE];
   p->start = (p->start + n) % PIPE_SIZE;
-  p->count -= n;
+  p->count -= n;  p->activity++;
   pipe_wake_all ();                                         // there is room now
   return n;
 }
@@ -378,7 +386,7 @@ static int pipe_write (int gfd, void *buf, int n) {
     int chunk = n - done < room ? n - done : room;
     for (int i = 0; i < chunk; i++)
       p->buf[(p->start + p->count + i) % PIPE_SIZE] = ((char *)buf)[done + i];
-    p->count += chunk;
+    p->count += chunk;  p->activity++;
     done += chunk;
     pipe_wake_all ();                                       // there is something to read
   }
@@ -394,9 +402,12 @@ static void pipe_close (int gfd) {
   struct pipe *p = &pipes[(gfd & 0xff) / 2];
   if (gfd & 1) { if (p->writers > 0) p->writers--; }
   else         { if (p->readers > 0) p->readers--; }
+  p->activity++;
   if (p->readers == 0 && p->writers == 0) p->used = 0;      // nothing refers to it: the entry is free
   pipe_wake_all ();
 }
+
+long pipe_activity (int gfd) { return pipes[(gfd & 0xff) / 2].activity; }
 
 // poll () and select () ask: can this end be read or written without waiting? (the bits of poll: POLLIN 1, POLLOUT 4, POLLERR 8, POLLHUP 16)
 int pipe_ready (int gfd) {
@@ -437,11 +448,13 @@ void pipes_before_kill (int pid, int signo) {
   if (!t->used) return;
   if (t->state == TSTATE_WAITPIPE) deblock (pid, &pipe_queue);          // ready again; the book removes it from the ready queue
   if (signal_ends_process (t, signo))
-    for (int pfd = 0; pfd < MAX_PFD; pfd++)
+    for (int pfd = 0; pfd < MAX_PFD; pfd++) {
       if (is_pipe (t->files[pfd])) { pipe_close (t->files[pfd]);  t->files[pfd] = -1; }
       else if (is_sock (t->files[pfd])) { sock_close (t->files[pfd]);  t->files[pfd] = -1; }
       else if (is_v3d (t->files[pfd])) { v3d_close (t->files[pfd]);  t->files[pfd] = -1; }
       else if (is_ushm (t->files[pfd])) { ushm_close (t->files[pfd]);  t->files[pfd] = -1; }
+      else if (is_eventfd (t->files[pfd]) || is_epoll (t->files[pfd])) { events_close (t->files[pfd]);  t->files[pfd] = -1; }
+    }
 }
 @
 
@@ -467,6 +480,15 @@ void syscall_pipe (context_t *r) {
   int n = 0, rfd = free_pfd (t, 0), wfd = rfd < 0 ? -1 : free_pfd (t, rfd + 1);
   while (n < MAX_PIPES && pipes[n].used) n++;
   if (n == MAX_PIPES || rfd < 0 || wfd < 0) { eax_return (-1); }
+  if (!pipes[n].buf) {
+    extern unsigned long alloc_frame_try (void);
+    extern void free_frame (unsigned long pa);
+    unsigned long pa = alloc_frame_try ();                  // (this may wait for the disk: look at both tables again)
+    if (!pa) { eax_return (-1); }
+    if (pipes[n].buf) free_frame (pa);  else pipes[n].buf = (char *) (0xFFFF000000000000UL + pa);
+    syscall_pipe (r);
+    return;
+  }
   pipes[n].used = 1;  pipes[n].readers = pipes[n].writers = 1;  pipes[n].start = pipes[n].count = 0;
   pipes[n].nonblock[0] = pipes[n].nonblock[1] = 0;
   t->files[rfd] = (FS_PIPE @<< 8) | (n * 2);                // the read end
@@ -514,7 +536,10 @@ extern int  random_get (void *buf, int n);                    // random.c
 extern int  is_sock (int gfd), sock_read (int gfd, void *buf, int n), sock_write (int gfd, void *buf, int n), sock_close (int gfd), sock_reopen (int gfd);   // sockets.c
 extern void arch_resign (void), arch_poll_pause (void);
 extern int  is_v3d (int gfd), v3d_open (void), v3d_close (int gfd), v3d_reopen (int gfd);                      // v3d.c: the GPU
-extern int  is_ushm (int gfd), ushm_close (int gfd), ushm_reopen (int gfd);               // ushm.c: named shared memory (chapter "Kernel Support for a Window Server")
+extern int  is_eventfd (int gfd), is_epoll (int gfd), events_close (int gfd), events_reopen (int gfd);          // events.c
+extern int  eventfd_read (int gfd, void *buf, int n), eventfd_write (int gfd, const void *buf, int n);
+extern void poll_wake (void);                                 // linux_abi.c: wake everybody who sleeps in poll, select or epoll_wait
+extern int  is_ushm (int gfd), ushm_close (int gfd), ushm_reopen (int gfd), ushm_rw (int gfd, void *buf, int n, int write);               // ushm.c: named shared memory (chapter "Kernel Support for a Window Server")
 
 <<pipes.c: file system lock>>
 <<pipes.c: pipe table>>

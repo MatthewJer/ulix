@@ -139,6 +139,8 @@ int  tcp_established (tcp_conn *c);                           // 1 = data can be
 int  tcp_readable (tcp_conn *c);                              // 1 = tcp_read () returns at once (data, or the end of the stream)
 int  tcp_writable (tcp_conn *c);                              // 1 = tcp_write () takes at least one byte
 u32  tcp_id (tcp_conn *c);                                    // a number for this connection; it changes when the slot is used for another one
+int  tcp_finished (tcp_conn *c);                              // 1 = the other side has said that it sends no more
+long tcp_activity (tcp_conn *c);                              // changes when data arrives or is acknowledged (for epoll)
 int  tcp_closed (tcp_conn *c);                                // 1 = the connection is gone: do not use the pointer any more
 int  tcp_read (tcp_conn *c, u8 *buf, int max);                // bytes received (0: nothing now), -1: the other side has closed (and all was read)
 int  tcp_write (tcp_conn *c, const u8 *data, int len);        // bytes accepted into the send buffer (may be fewer than len), -1: cannot send
@@ -1632,6 +1634,8 @@ tcp_conn *tcp_accept (u16 port) {
 int tcp_established (tcp_conn *c) { return c->state == ESTABLISHED || c->state == CLOSE_WAIT; }
 u32 tcp_id (tcp_conn *c) { return c->id; }       // a program that keeps the pointer for a while checks that the slot still holds its connection
 int tcp_closed (tcp_conn *c) { return c->state == CLOSED; }
+int tcp_finished (tcp_conn *c) { return c->fin_received; }
+long tcp_activity (tcp_conn *c) { return ((long) c->rcv_nxt << 32 | c->snd_una) + c->state; }
 int tcp_readable (tcp_conn *c) { return c->rx_len > 0 || c->fin_received || c->state == CLOSED; }      // tcp_read () would not have to wait
 int tcp_writable (tcp_conn *c) { return (c->state == ESTABLISHED || c->state == CLOSE_WAIT) && c->tx_len < BUFFER; }
 

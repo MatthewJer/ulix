@@ -112,7 +112,10 @@ def window(m):
     a = m.colour('pause'); time.sleep(2.5); b = m.colour('pause')
     m.check(a == b and a[0] in ('red', 'green'), 'pause: the picture stands still (%s, %s)' % (a, b))
     m.key('f'); time.sleep(1); m.key('spc'); time.sleep(0.6)
-    c = m.colour('large')
+    for _ in range(6):                                  # (on a busy computer the first picture may be half drawn when we look)
+        c = m.colour('large')
+        if c[1] > 6 * a[1]: break
+        time.sleep(0.4)
     m.check(c[1] > 6 * a[1], 'f: a large window, and it goes on (%s)' % (c,))
     m.key('right'); time.sleep(0.5); m.key('left'); time.sleep(0.9)
     c = m.colour('jump')

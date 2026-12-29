@@ -12,7 +12,7 @@ OBJCOPY = $(CROSS)objcopy
 CFLAGS = -I$(GENDIR) -mno-outline-atomics -O0 -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
 
 # the programs linked with musl besides /muslhello64: they live in the directory /musl of the disk (see lit/libc.nw)
-MUSL_NAMES = cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid btsetup btd shmtest gktest ptypool winsrv startx winterm ffneeds
+MUSL_NAMES = ipctest bigtest sharetest cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid btsetup btd shmtest gktest ptypool winsrv startx winterm ffneeds
 
 # the Python interpreter (third_party/cpython, chapter "Python" of lit/libc.nw, issue #59): make PYTHON=0 leaves it out. It is part of the
 # system when the submodule is checked out (git submodule update --init third_party/cpython) and a Python 3.12 is on the host.
@@ -111,7 +111,7 @@ check-submodules:
 all: check-submodules
 .PHONY: check-submodules
 
-OBJS = start.o vectors.o linux_abi.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o ramfb.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o bwfm.o fakechip.o wifi_selftest.o wifinet.o wififake.o wifisys.o bt.o ushm.o v3d.o v3dsys.o v3dmodel.o \
+OBJS = start.o vectors.o linux_abi.o events.o pipes.o fastfs.o sockets.o pty.o irq.o mmu.o virtio.o sdhci.o sdcard.o sdio.o virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o net_syscalls.o random.o mbox.o ramfb.o fb.o fbcon.o fbfont.o pci.o xhci.o usbhid.o usbaudio.o usbd.o input.o fat.o fatvfs.o audio.o pwmaudio.o hdmiaudio.o wifi.o sntp.o netd.o rcconf.o stats.o dbg_http.o minixfs.o elf.o ulix-port.o glue.o arch_thread.o arch_console.o arch_clock.o arch_swap.o arch_vt.o dt.o gic.o smp.o bwfm.o fakechip.o wifi_selftest.o wifinet.o wififake.o wifisys.o bt.o ushm.o v3d.o v3dsys.o v3dmodel.o \
        bookfs_test.o thread_test.o proc_test.o kmain.o
 
 all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-shell.bin $(DISK) $(GENDIR)/disk_expected.h
@@ -120,7 +120,7 @@ all: ulix.elf ulix-console.elf ulix-shell.elf ulix.bin ulix-console.bin ulix-she
 USERLAND_BIN = userland/build/bin
 
 userland/build/bin/init.elf: FORCE
-	$(MAKE) -C userland all PORT_PFD=$(PORT_PFD)          # (without "all" the default goal of userland/Makefile is its first rule, swapper.c: the programs were never rebuilt)
+	$(MAKE) -C userland all          # (without "all" the default goal of userland/Makefile is its first rule, swapper.c: the programs were never rebuilt)
 
 # The Wi-Fi firmware (tools/fetch_wifi_firmware.sh puts it into firmware-wifi/, untracked): copied to /lib/firmware/brcm/ of the root file system if it is there
 # (and the Bluetooth firmware, from tools/fetch_bt_firmware.sh, to the same place)
@@ -138,6 +138,7 @@ disk.img: etc/rc.d/wifid etc/rc.d/btd $(wildcard userland/build/bin/*.elf) $(RAD
 	python3 tools/minix_add.py $@ --mkdir=/var --mkdir=/var/run --mkdir=/var/log --chmod=/tmp:1777 --chmod=/var:1777 --chmod=/var/run:1777 --chmod=/var/log:1777 hello64=user/hello.elf cat64=user/cat.elf crash64=user/crash.elf forktest64=user/forktest.elf sigtest64=user/sigtest.elf contest64=user/contest.elf cowtest64=user/cowtest.elf thtest64=user/thtest.elf badptr64=user/badptr.elf swaptest64=user/swaptest.elf screentest64=user/screentest.elf stacktest64=user/stacktest.elf memtest64=user/memtest.elf pipetest64=user/pipetest.elf muslhello64=libc/build/hello.elf \
 		badarch64=bad-arch.elf badwx64=bad-wx.elf \
 		$(WIFI_FW_DISK_FILES) \
+		$(if $(strip $(RADIO_FW_FILES)),,--mkdir=/lib) /lib/ld-musl-aarch64.so.1=libc/build/musl-shared/lib/libc.so --link=/lib/libc.so=/lib/ld-musl-aarch64.so.1 /lib/libneeds.so=libc/build/libneeds.so \
 		--mkdir=/musl $(foreach p,$(MUSL_NAMES),/musl/$(p)=libc/build/$(p).elf) $(PYTHON_DISK_FILES) $(PYTHON_LINKS) $(ARCHIVE_DISK_FILES) $(NANO_DISK_FILES) $(GUI_DISK_FILES) $(MESA_DISK_FILES) $(LINKS_DISK_FILES) $(VIDEO_DISK_FILES) $(GUI_LINKS) /init=$(USERLAND_BIN)/init.elf /etc/rc.conf=etc/rc.conf /etc/hosts=etc/hosts /etc/resolv.conf=etc/resolv.conf /etc/services=etc/services /etc/startx.conf=etc/startx.conf $(if $(filter --v2,$(ROOT_MKFS_FLAGS)),,--hi-inode=/etc/hi-inode.txt=etc/hosts) --mkdir=/etc/rc.d /etc/rc.d/heartbeat=etc/rc.d/heartbeat /etc/rc.d/echod=etc/rc.d/echod /etc/rc.d/telnetd=etc/rc.d/telnetd /etc/rc.d/mixd=etc/rc.d/mixd /etc/rc.d/wifid=etc/rc.d/wifid /etc/rc.d/btd=etc/rc.d/btd \
 		$(if $(filter 1,$(TLS)),--mkdir=/etc/ssl /etc/ssl/cacert.pem=etc/ssl/cacert.pem --link=/etc/ssl/cert.pem=/etc/ssl/cacert.pem --mkdir=/etc/ssh /etc/ssh/ssh_host_ecdsa_key=etc/ssh/ssh_host_ecdsa_key --chmod=/etc/ssh/ssh_host_ecdsa_key:600 /etc/rc.d/sshd=etc/rc.d/sshd) \
 		$$(for f in $(USERLAND_BIN)/*.elf; do n=$$(basename $$f .elf); [ $$n != init ] && echo /bin/$$n=$$f; done)
@@ -226,7 +227,7 @@ ulix.elf: $(OBJS) ulix.ld
 # notangle assembles declarations / globals / functions from the book's chunks; port.py
 # picks the functions listed in port.manifest.  The result is compiled unchanged.
 # descriptors per process (ARM64-PORT.md section 60); no comment behind the value: it would become part of it
-PORT_PFD ?= 64
+PORT_PFD ?= 1024
 GENFILES = $(GENDIR)/ulix-decl.h $(GENDIR)/ulix-globals.c $(GENDIR)/ulix-functions.c $(GENDIR)/ulix-init.c
 
 # The objects depend on the generated headers (struct TCB has MAX_PFD descriptors: an object compiled with another MAX_PFD reads the
@@ -244,8 +245,14 @@ $(GENFILES): ../ulix-book.nw ulix-arm64.nw Makefile $(GENDIR)/pfd-$(PORT_PFD).st
 	# the book's table of descriptors has 16 entries per process (MAX_PFD, x86 untouched): the port has $(PORT_PFD) (ARM64-PORT.md, descriptors)
 	sed -i.bak 's|^#define MAX_PFD 16 .*|#define MAX_PFD $(PORT_PFD)   // (the book has 16; changed for the ARM64 port by the Makefile)|' $(GENDIR)/ulix-decl.h && rm $(GENDIR)/ulix-decl.h.bak
 	grep -q '^#define MAX_PFD $(PORT_PFD)' $(GENDIR)/ulix-decl.h
+	# they are not in the TCB, which has a pointer to them (own_files, chapter "Processes, Threads and System Calls"): the TCBs stay small
+	sed -i.bak 's|^int files\[MAX_PFD\];|int *files;   // (the book has the array here; changed for the ARM64 port by the Makefile)|' $(GENDIR)/ulix-decl.h && rm $(GENDIR)/ulix-decl.h.bak
+	grep -q '^int \*files;' $(GENDIR)/ulix-decl.h
 	# the book has ten virtual terminals; the port adds eight for the pool of pseudo terminals (pty.c, terminals 10 to 17; x86 untouched)
 	sed -i.bak -e 's|^#define TERMINALS 10$$|#define TERMINALS 18   // (the book has 10; the pseudo terminals of the port are 10 to 17)|' -e 's|^#define MAX_VT 9$$|#define MAX_VT 17   // (the book has 9)|' $(GENDIR)/ulix-decl.h && rm $(GENDIR)/ulix-decl.h.bak
+	# an entry of the book's table of swapped pages has 20 bits for the page number (2 GByte of addresses): the port has a whole int (chapter "Memory")
+	sed -i.bak -e 's|^  int as         : 10; .*|  int as;                // (the book has bit fields: changed for the ARM64 port by the Makefile)|' -e 's|^  int pageno     : 20; .*|  int pageno;|' $(GENDIR)/ulix-decl.h && rm $(GENDIR)/ulix-decl.h.bak
+	grep -q '^  int pageno;' $(GENDIR)/ulix-decl.h && grep -q '^  int as; ' $(GENDIR)/ulix-decl.h
 	grep -q '^#define TERMINALS 18' $(GENDIR)/ulix-decl.h && grep -q '^#define MAX_VT 17' $(GENDIR)/ulix-decl.h
 
 $(GENDIR)/ulix-port.c $(GENDIR)/ulix-api.h: $(GENFILES) port.manifest tools/port.py Makefile
@@ -279,7 +286,8 @@ dbg_http.o: dbg_http.c $(GENFILES) $(GENDIR)/ulix-api.h   # DBG-HTTP
 netd.o: netd.c $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -Dhash=netd_unused_hash -c -o $@ $<
 
-linux_abi.o: linux_abi.c $(GENFILES) $(GENDIR)/ulix-api.h
+linux_abi.o: linux_abi.c events.h $(GENFILES) $(GENDIR)/ulix-api.h
+events.o: events.c events.h $(GENFILES) $(GENDIR)/ulix-api.h
 fastfs.o: fastfs.c $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -c -o $@ $<
 
@@ -312,6 +320,7 @@ glue.o: glue.c $(GENFILES) $(GENDIR)/ulix-api.h
 	$(CC) $(BOOKFLAGS) -Dhash=glue_unused_hash -c -o $@ $<
 
 irq.o mmu.o virtio.o sdcard.o dt.o gic.o smp.o kmain.o kmain-console.o kmain-shell.o kmain-net.o kmain-wifi.o: plat.h gic.h smp.h ulix.h arch_pte.h
+arch_swap.o arch_thread.o linux_abi.o: arch_pte.h                              # (the borders of the address space: all files must agree)
 virtionet.o genet.o netdev.o net.o ip6.o tcp.o dhcp.o dns.o netconf.o echo.o net_test.o rcconf.o sntp.o: net.h plat.h ulix.h cache.h delay.h
 random.o: plat.h ulix.h cache.h
 mbox.o ramfb.o fb.o fbcon.o: plat.h ulix.h cache.h fb.h
@@ -609,13 +618,33 @@ video-test: ulix-shell.bin $(DISK)
 	QEMU_PORT=$${QEMU_PORT:-47960} python3 tools/video_test.py ulix-shell.bin $(DISK)
 
 # the text browser (chapter "A Text Browser: Links" of lit/links.nw) against a web server on the host
-.PHONY: links-test ffneeds-test
+.PHONY: links-test ffneeds-test bigfile-test share-test
 links-test: ulix-shell.bin $(DISK)
 	QEMU_PORT=$${QEMU_PORT:-47970} python3 tools/links_test.py ulix-shell.bin $(DISK)
 
 # what Firefox needs from the system (chapter "What Firefox Needs" of lit/firefox.nw)
 ffneeds-test: ulix-shell.bin $(DISK)
 	python3 tools/ffneeds_test.py ulix-shell.bin $(DISK)
+
+# files of more than 64 MByte (the same chapter): on a bigger copy of the root disk and on a second disk, both in a temporary directory
+bigfile-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-47990} python3 tools/bigfile_test.py ulix-shell.bin $(DISK)
+
+# one copy of a file for all processes that map it (the same chapter)
+share-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-48000} python3 tools/share_test.py ulix-shell.bin $(DISK)
+
+# SpiderMonkey, the JavaScript engine of Firefox (the same chapter; ARM64-PORT.md, section 97.8). Needs third_party/firefox and tools/fetch-firefox-tools.sh.
+# js-test: our test, half a minute; jit-test: each 60th of Mozilla's own tests (JIT_EVERY=1: all 8600, most of an hour)
+.PHONY: js js-test jit-test
+JS = host-tools/firefox-js/obj/dist/bin/js
+JIT_EVERY ?= 60
+js: $(MUSL_PROGS)
+	tools/firefox/configure-js.sh build
+js-test: ulix-shell.bin $(DISK)
+	RAM=1024 QEMU_PORT=$${QEMU_PORT:-48010} python3 tools/js_test.py ulix-shell.bin $(DISK) $(JS)
+jit-test: ulix-shell.bin $(DISK)
+	QEMU_PORT=$${QEMU_PORT:-48020} python3 tools/jit_tests.py ulix-shell.bin $(DISK) $(JS) --every=$(JIT_EVERY)
 
 # the pool of pseudo terminals (chapter "Servers as programs"): two shells at once on pairs, sizes, SIGWINCH, hang-up (qemu virt, an ordinary user)
 pty-test: ulix-shell.bin $(DISK)

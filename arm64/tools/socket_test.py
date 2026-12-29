@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hostdns import host_answers_localhost
 
 kernel, disk = sys.argv[1:3]
-PORT = int(os.environ.get('QEMU_PORT', 45172))
+PORT = int(os.environ.get('QEMU_PORT', 45173))
 PROMPT = r'esser@ulix\[\d+\]:(/[\w/]*)\$ '
 STATUS = re.compile(rb'\x1b7\x1b\[25;1H\x1b\[0;97;4[14]m.{80}\x1b\[0m\x1b8', re.S)
 fails = 0

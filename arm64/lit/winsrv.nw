@@ -116,6 +116,7 @@ enum wp_type {
     WP_E_CLOSE_REQ = 0x106, /* the user wants this window closed: send WP_CLOSE (or do not) */
     WP_E_ENTER = 0x107,     /* the pointer is over the client area */
     WP_E_LEAVE = 0x108,
+    WP_E_MOVED = 0x10a,     /* wp_point: the user has moved the window; the place of the client area on the screen (for a client that opens menus) */
     WP_E_WORKAREA = 0x109,  /* wp_rect: the screen without the docks */
     WP_E_WIN_ADDED = 0x110, /* wp_wininfo (only normal windows) */
     WP_E_WIN_CHANGED = 0x111,
@@ -130,7 +131,7 @@ struct wp_hello   { uint32_t version, pid; char name[24]; };
 struct wp_welcome { uint32_t version, width, height; int32_t work_x, work_y; uint32_t work_w, work_h, layout; };   /* layout: KEYMAP_DE 0, KEYMAP_US 1 */
 struct wp_create  { uint32_t kind; int32_t x, y; uint32_t width, height; char title[WP_TITLE]; };   /* x, y: the whole window; width, height: the client area */
 struct wp_buffer  { uint32_t width, height, pitch, gen; char shm[32]; };                 /* pitch in bytes; shm: the name for ushm_open */
-struct wp_configure { struct wp_buffer buf; uint32_t state, kind; };
+struct wp_configure { struct wp_buffer buf; uint32_t state, kind; int32_t x, y; };        /* x, y: where the client area is on the screen */
 struct wp_damage  { int32_t x, y, w, h; uint32_t gen; };                                 /* in buffer pixels; gen: the generation of the buffer drawn into */
 struct wp_size    { uint32_t width, height; };
 struct wp_point   { int32_t x, y; };
@@ -440,7 +441,7 @@ static void send_configure (struct window *w) {      /* the buffer that the clie
   memset (&c, 0, sizeof c);
   c.buf.width = b->w;  c.buf.height = b->h;  c.buf.pitch = b->w * 4;  c.buf.gen = b->gen;
   strcpy (c.buf.shm, b->name);
-  c.state = w->state;  c.kind = w->kind;
+  c.state = w->state;  c.kind = w->kind;  c.x = client_x (w);  c.y = client_y (w);
   send_to_window (w, WP_E_CONFIGURE, &c, sizeof c);
 }
 
@@ -545,6 +546,7 @@ static struct window *window_create (struct client *cl, const struct wp_create *
   struct wp_configure c;
   memset (&c, 0, sizeof c);
   c.buf.width = cw;  c.buf.height = ch;  c.buf.pitch = cw * 4;  c.buf.gen = w->nxt.gen;  strcpy (c.buf.shm, w->nxt.name);  c.kind = w->kind;
+  c.x = client_x (w);  c.y = client_y (w);
   send_msg (cl, WP_E_CREATED, w->id, serial, &c, sizeof c);
   damage (outer_rect (w));
   if (w->kind == WP_K_NORMAL) focus_set (w);
@@ -923,6 +925,9 @@ static void button_up (unsigned bit) {
     } else if (drag == DRAG_RESIZE && w) {
       damage (rubber);  rubber_on = 0;
       set_geometry (w, rubber.x0, rubber.y0, rubber.x1 - rubber.x0 - 2 * BORDER, rubber.y1 - rubber.y0 - TITLE_H - BORDER);
+    } else if (drag == DRAG_MOVE && w) {
+      struct wp_point p = { client_x (w), client_y (w) };
+      send_to_window (w, WP_E_MOVED, &p, sizeof p);
     }
     drag = DRAG_NONE;  drag_win = 0;
     pointer_moved ();
@@ -1228,6 +1233,7 @@ A [[WP_E_CONFIGURE]] with a new buffer has been \emph{applied} when [[win_next]]
 struct win {
     uint32_t id;
     int kind, state, focused;
+    int x, y;                       /* the place of the client area on the screen, as far as the server has told */
     int width, height, pitch;       /* of the buffer, which is the client area; pitch in bytes */
     uint32_t gen;                   /* of the buffer: the number that DAMAGE must carry (win_damage does it) */
     uint32_t *pixels;               /* XRGB8888; draw here, then win_damage */
@@ -1393,7 +1399,7 @@ struct win *win_create (int kind, int x, int y, int cw, int ch, const char *titl
       if (m.h.type == WP_E_ERROR) return 0;
       struct win *w = calloc (1, sizeof *w);
       if (!w) return 0;
-      w->id = m.h.window;  w->kind = m.p.configure.kind;  w->state = m.p.configure.state;
+      w->id = m.h.window;  w->kind = m.p.configure.kind;  w->state = m.p.configure.state;  w->x = m.p.configure.x;  w->y = m.p.configure.y;
       if (map_buffer (w, &m.p.configure.buf) < 0) { win_send (WP_CLOSE, w->id);  free (w);  return 0; }
       for (int j = 0; j < MAXWINS; j++) if (!wins[j]) { wins[j] = w;  break; }
       return w;
@@ -1432,8 +1438,9 @@ int win_next (struct wp_msg *m, int timeout_ms) {
     pop (m, 0);
     struct win *w = win_find (m->h.window);
     if (m->h.type == WP_E_FOCUS && w) w->focused = m->p.value != 0;
+    if (m->h.type == WP_E_MOVED && w) { w->x = m->p.point.x;  w->y = m->p.point.y; }
     if (m->h.type == WP_E_CONFIGURE && w) {
-      w->state = m->p.configure.state;
+      w->state = m->p.configure.state;  w->x = m->p.configure.x;  w->y = m->p.configure.y;
       if (m->p.configure.buf.gen != w->gen && map_buffer (w, &m->p.configure.buf) < 0) continue;     /* a buffer that is gone: a newer CONFIGURE follows */
     }
     return 1;

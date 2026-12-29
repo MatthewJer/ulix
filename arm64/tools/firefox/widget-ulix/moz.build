@@ -1,0 +1,28 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+SOURCES += [
+    "GfxInfo.cpp",
+    "nsAppShell.cpp",
+    "nsLookAndFeel.cpp",
+    "nsPrintSettingsServiceUlix.cpp",
+    "nsWidgetFactory.cpp",
+    "nsWindow.cpp",
+    "OSPreferencesUlix.cpp",
+    "win.c",  # the client library of the window server, from arm64/libc
+]
+
+include("/ipc/chromium/chromium-config.mozbuild")
+
+FINAL_LIBRARY = "xul"
+
+LOCAL_INCLUDES += [
+    "/intl/locale",
+    "/widget",
+    "/widget/headless",
+]
+
+XPCOM_MANIFESTS += [
+    "components.conf",
+]

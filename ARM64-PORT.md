@@ -1051,7 +1051,7 @@ Static audit of the big kernel lock (BKL) and the places where interrupts are le
 
 **Cause.** Commit 460be84 raised the kernel's `MAX_PFD` to 64 (section 60), but `userland/musl/ulixlib.h` (lit/userland.nw) still had `#define MAX_PFD 16`, so the `TCB` of `ps`, `top` and `swapper` had `files[16]`. `getpsinfo` copies the whole kernel `TCB` into the buffer of the program (`sizeof (TCB)` with 64 entries): 192 bytes too many, written over the stack of `ps` (`top` and `swapper` fill an array of `TCB`s). Bisection: 61f6073 green, 460be84 (and f5be02d) red, 3f15135 with `make PORT_PFD=16` green.
 
-**Fix.** `ulixlib.h` takes `MAX_PFD` from the compiler flag `-DMAX_PFD=$(PORT_PFD)` (`userland/Makefile`, `MCFLAGS`; the top-level Makefile passes `PORT_PFD`), default 64. Kernel and user space now always agree. After changing `PORT_PFD` run `make -C userland clean`.
+**Fix.** `ulixlib.h` takes `MAX_PFD` from the compiler flag `-DMAX_PFD=$(PORT_PFD)` (`userland/Makefile`, `MCFLAGS`; the top-level Makefile passes `PORT_PFD`), default 64. Kernel and user space now always agree. After changing `PORT_PFD` run `make -C userland clean`. (Section 97.2: the descriptors have left the `TCB`, the flag is gone.)
 
 **Test.** `QEMU_FAST=1 make shell-test`: all passed.
 
@@ -2070,19 +2070,22 @@ The goal is the full Firefox, with add-ons and films from YouTube. **It does not
 
 ### 97.1 What Firefox needs
 
-`/musl/ffneeds` asks the running system. Now 7 of 17 checks say yes; before the changes of this section it was 4 (and with 256 MByte of RAM the machine only swapped, because reserved addresses cost memory).
+`/musl/ffneeds` asks the running system. **All 20 checks say yes** (it was 4 of 17 at the start, 7 after the first round). That means: the system calls that we know Firefox needs are there and do what a small test expects. It does not mean that Firefox runs; the next gaps show when its code is compiled and started.
 
 | needed | state | size of the work |
 |---|---|---|
 | reserve addresses without memory, `madvise`, catch memory faults, code made at run time, 60 threads | **works** (97.2) | done |
-| `memfd`, `eventfd`, close-on-exec, `/proc/self/maps`, registers (`ucontext`) for a fault handler | missing | small, one after the other |
-| `epoll`, descriptors through sockets (`SCM_RIGHTS`), 1024 descriptors in a process | missing | medium |
-| an address space larger than 2 GByte | missing: the page numbers of the book, `USER_HI` and the exception handler all assume 2 GByte | large, touches swapping |
-| dynamic linking (`dlopen`): Firefox is one huge library, a static build is not supported upstream | missing | large |
-| Rust with its standard library for Ulix (#108). A tool chain for `aarch64-unknown-linux-musl` might do, because Ulix has the system calls of Linux; not installed, not tried | missing | medium |
+| `memfd`, `eventfd`, close-on-exec, `/proc/self/maps`, registers (`ucontext`) for a fault handler | **works** (97.2) | done |
+| `epoll`, descriptors through sockets (`SCM_RIGHTS`), 1024 descriptors in a process | **works** (97.2) | done |
+| an address space larger than 2 GByte | **works**: 4 TByte (97.2) | done |
+| dynamic linking (`dlopen`) | **works** with a small library (97.2) | done in the kernel |
+| files larger than 64 MByte: `libxul.so` is bigger | **works**: up to 2 GByte (97.2) | done |
+| one copy of a library for all processes | **works**: five processes with the same 8 MByte take 8.5 MByte together (97.2) | done |
+| Rust with its standard library for Ulix (#108) | **works** for the Rust parts of the JavaScript engine, with the target `aarch64-unknown-linux-musl` (97.8) | done for the engine |
+| the JavaScript engine | **works** as a program of its own (97.8) | done in qemu |
 | musl: upstream supports glibc only; distributions with musl carry patches | missing | medium |
 | a window back end ("widget") for `winsrv`, fonts (fontconfig, FreeType, HarfBuzz), clipboard, input | missing | very large. The other way, GTK with Wayland, needs all of GTK and a compositor |
-| the build itself: Firefox configured for a system it does not know | not started | very large |
+| the build itself: Firefox configured for a system it does not know | the JavaScript engine is built (97.8), the browser is not started | very large |
 | memory: a Pi 4B with less than 4 GByte, several processes | open | the page of YouTube alone may need more than 1 GByte |
 
 Add-ons are JavaScript programs that use the inside of Firefox (WebExtensions). They work in Firefox and nowhere else, so they come at the very end and no smaller browser is a step towards them.
@@ -2095,6 +2098,29 @@ Add-ons are JavaScript programs that use the inside of Firefox (WebExtensions). 
 - **Mistake found:** a write to a `PROT_NONE` page repeated for ever, and the process could not even be killed. It ends now, or its handler runs.
 - **`O_NONBLOCK` for pipes** (`fcntl`, `pipe2`). It was ignored; a program that filled its own pipe slept for ever.
 - **Raw mode of the terminal** ends with the program that asked for it, and no longer with any helper process that it started.
+
+The second round, everything that `ffneeds` still said "no" to:
+
+- **Addresses up to 4 TByte.** Code, heap, stack and small mappings stay below 2 GByte, mappings that do not fit there lie between 4 GByte and 4 TByte (Firefox allows 1000 memories of WebAssembly modules with 4 GByte of addresses each). One entry in a higher page table reserves 2 MByte or 1 GByte, so 8 GByte of reserved addresses cost almost nothing (`map_lazy`, chapter "Memory").
+- **Demand paging.** Private memory from `mmap` gets its frames at the first access. The price: when RAM and swap are full, the program ends at the access and not with an error of `mmap`. A single request larger than the RAM is still refused.
+- **`eventfd` and `epoll`** (new chapter `lit/events.nw`), with `EPOLLET` and `EPOLLONESHOT`. `epoll_wait` still asks every file of the set.
+- **Descriptors through `AF_UNIX` sockets** (`SCM_RIGHTS`), up to 253 in a message.
+- **`memfd_create`** with seals; shared memory up to 1 GByte (was 16 MByte), and `MAP_PRIVATE` of it.
+- **Close-on-exec** everywhere (`O_CLOEXEC`, `SOCK_CLOEXEC`, `F_SETFD`, ...). The flag was ignored before: every program got all descriptors of its parent.
+- **1024 descriptors in a process** (`MAX_PFD`, was 64). They are no longer in the `TCB` but in a page of their own for each process (`own_files`, given back by `arch_threads_reap`): with a `TCB` of more than 4 KByte the scheduler, which looks at all of them for zombies each time it runs, touched a thousand pages, and swapping took nearly twice as long. The programs `ps` and `top` need no `MAX_PFD` any more (section 60 and 63). 256 sockets (was 64), 128 pipes (was 64), 256 regions of shared memory (was 32).
+- **Dynamic linking.** `elf.c` loads position independent programs (`ET_DYN`) and the dynamic linker that they name (`PT_INTERP`). `/lib/ld-musl-aarch64.so.1` is musl, built a second time as a shared library. `ffneeds` is the first program that uses it; all others are still linked statically.
+- **`ucontext`.** A signal handler gets the interrupted registers in the layout of Linux and may change them.
+- `posix_spawn`, `pread`, `pwrite`, `fallocate`, `/proc/self/maps`.
+- **Memory of the tables.** The bigger tables cost 5 MByte at first, and the stress test failed with 128 MByte: the machine did little else than swap. The descriptors of a process are therefore a page that comes with `fork` and goes with the process, a pipe gets its buffer at first use, and only the 64 sockets that can be datagram sockets have a queue. A mistake on the way: the page stayed with the process *number*. The book hands out the numbers in turn, so after a thousand programs every number had a page.
+- **Files of more than 64 MByte** (third round). The tenth zone number of an inode, unused until now, leads to a *triple indirect* zone with the numbers of more double indirect zones. Changed in `ulix-book.nw` (`fileblocktozone`, `mx_create_new_zone`, `mx_free_zones`, new `mx_free_group`), in the kernel's own reader `minixfs.c`, and in `minix_add.py` and `minix_check.py`. The limit is 2 GByte, because a position in a file is a signed 32-bit number. `lseek`, `ftruncate` and `pwrite` refuse what lies behind it; `lseek` to 4 GByte went to 0 before. The root disk has 128 MByte (`ROOT_ZONES`): a Firefox needs a bigger one.
+- **Mistakes that the test of the big files found:** a hole in a file (a block that was never written) read as block 0 of the disk and not as zeros; a new block that was written only in part kept old data of a deleted file in the rest; `statfs` always said 16 MByte free (the file manager showed it), now it counts; the program `sync` said "done", but its system call did not exist on ARM64.
+
+- **One copy of a file in memory** (fourth round; `lit/memory.nw`, "One copy of a file for all programs"). The kernel notes for each frame which page of which file it holds. `mmap` and `exec` ask for the page and get the frame that another program has already, read-only; the first write to a private mapping makes a copy, as after `fork`. A page is kept as long as somebody uses it: there is no cache of files that nobody has mapped, so nothing has to be cleaned up. When a file changes, the Minix code says so (`mx_file_changed` in `ulix-book.nw`) and its pages are forgotten; who has mapped them keeps the old contents. Each frame has an entry of 16 bytes now (it was 2): 16 MByte with 4 GByte of RAM.
+  - A shared mapping that was made for reading cannot be made writable with `mprotect` any more (`EACCES`); before, the writes were silently lost.
+  - `ftruncate` writes the inode to the disk at once, as `write` always did.
+  - Still open: a mapping is read completely when it is made, not page by page at the first access; a shared page that is swapped out comes back as a private one; a shared mapping that may be written has its own copy in each process.
+
+Limits that stay: the tables of the whole system are smaller than those of one process (256 open files on disks, 128 pipes, 256 sockets, 128 epoll sets), so one program can use them up; `AF_UNIX` has streams only (no `SOCK_SEQPACKET`, no datagrams); no `timerfd`, `signalfd`, `inotify`; a socket that is sent through itself and then closed is never freed; the addresses of a program are the same at every start.
 
 ### 97.3 The film player `/musl/video`
 
@@ -2112,12 +2138,20 @@ Shows pages as text in the terminal, no pictures, no JavaScript. It was a test o
 
 ### 97.6 Tests
 
-- `make ffneeds-test`: with 256 MByte of RAM; what works today must go on working.
+- `make ffneeds-test`: with 256 MByte of RAM; what works today must go on working. It also runs `/musl/ipctest` (39 checks: the details of `eventfd`, `epoll`, `SCM_RIGHTS`, `memfd`, close-on-exec, `posix_spawn`).
+- `make bigfile-test` (also a job `bigfile` of `parallel_check.sh`): a file of 70 MByte on a bigger root disk read in every way, then written, cut and deleted across the 64 MByte border on a second disk; the free blocks are counted, and the host examines both disks afterwards. `make fs-host-test` has a file of 68 MByte for the tools.
+- `make share-test` (job `share`): `/musl/sharetest` looks at the free memory while five processes hold the same mapping, or run the same program, and then tries to see wrong data: writes of others, files that were changed, cut or deleted since, inode numbers used again, writing and mapping at the same time.
 - `make video-test`: every picture of an H.264 clip compared by checksum, window, sound, keys, http, https with good and bad certificates.
 - `make links-test`: http, https, redirection, keys, a form.
 - `make socket-test` has three more checks for `O_NONBLOCK`.
 
-Also run after the kernel changes (jobs of `parallel_check.sh`): el1, m-v3-2, ram64, verify, rpi4, rpi4shell, shell, console, libc, python, httpd, archive, nano, socket, pty, telnet, ssh, daemon, usbhot, mixer, guikernel, winterm, desktop, files, gl, bt. `make pcheck` was not run.
+Also run after the second round (jobs of `parallel_check.sh`): el1, el2, m-v3-2, ram64, two, verify, rpi4, rpi4shell, rpi4console, shell, shell3, console, libc, python, httpd, archive, nano, links, socket, net, netd, listen, pty, telnet, ssh, daemon, usbhot, usbaudio, audio, mixer, guikernel, lvgl, gui, winterm, desktop, files, gl, bt, video; and `tools/stress_test.py` with 4 CPUs and 128 MByte next to the kernel before these changes (same number of rounds in the file, fork and socket modes; the `mmap` mode is somewhat slower). `make pcheck` was not run, and nothing of this has run on a Pi.
+
+After the third round (big files): `bigfile`, `fs-host-test`, 32 jobs, and the stress test with 128 and 96 MByte. With 96 MByte it found a mistake of the second round: `fork` waited for the disk (`own_files`) while the new entry of the process table still named the parent of its former owner, whose `wait` then saw a child that was not its own. Six runs were right after the correction. One run stopped at a false alarm that is still there: the watchdog of the kernel lock (`bkl_lock`) subtracts two times without a sign, and reports a wait of 295147905179 ms when the counter runs back by a few ticks.
+
+After the fourth round (one copy of a file): `share`, 25 jobs (rpi4, el1, el2, ram64, m-v3-2, two, verify, shell, rpi4shell, libc, python, archive, files, ffneeds, bigfile, share, guikernel, socket, httpd, telnet, pty, desktop, video, gl, links), and six runs of the stress test with 96 and 128 MByte, all without a failure. Not on a Pi.
+
+`socket_test.py` used the same TCP port as `httpd_test.py` (45172) and failed when both ran at once; it has 45173 now. `video_test.py` waits for the large window instead of looking once.
 
 By hand, on the Mac's own CPU (hvf): 1080p with 30 pictures a second plays to the end over http. This says **nothing** about the speed of the Pi. Not tested: VP9, VP8, HEVC, live streams, a separate sound file.
 
@@ -2127,3 +2161,52 @@ By hand, on the Mac's own CPU (hvf): 1080p with 30 pictures a second plays to th
 2. `startx`, then the same file by double click: window and sound;
 3. a real film with 720p from a stick, first with `-b`: below about 30 pictures a second it cannot be played smoothly;
 4. `/musl/ffneeds`.
+
+### 97.8 The build of Firefox
+
+The source is there: `third_party/firefox`, a shallow submodule at the tag of Firefox 140.17.0 ESR, 4.8 GByte on the disk. The first goal is SpiderMonkey, its JavaScript engine, because it can be built and tested as a program of its own (`js`). `arm64/tools/firefox/configure-js.sh` configures it for `aarch64-unknown-linux-musl`; nothing in the submodule is changed. What we know:
+
+- The clang of Xcode can compile for Ulix, so no other LLVM is needed so far. `ulix-clang` gives it the headers of musl and libc++ and the GNU linker.
+- Rust cannot be a submodule that we build, because it needs a finished Rust compiler to be built. `arm64/tools/fetch-firefox-tools.sh` loads Rust 1.86.0 with the library for `aarch64-unknown-linux-musl` and builds `cbindgen` from `third_party/cbindgen`; everything goes to `arm64/host-tools`.
+- `make js` builds the shell `js` for Ulix: a static program of 38 MByte without debug data. It is built as a developer build (`--disable-release`, still optimised), because Mozilla's last check of a release build expects a dynamic section, and with `--enable-gczeal`, which Mozilla's tests use.
+
+**The engine runs in qemu**, with its compilers (JIT), WebAssembly, garbage collection in the background and worker threads. It is not on the normal disk image. Not tried on a Pi. This is the engine alone: no window, no web page, no add-on.
+
+What the engine showed to be missing or wrong, all done:
+
+- `prctl` (names of threads) and `getrusage` did not exist.
+- A memory fault in one thread ended only this thread, and the others waited for it for ever. Now the whole program ends.
+- A program got its first 15 arguments and 2 KByte of text; the rest was dropped without a word. Now 1024 arguments and as many variables, 48 KByte of text each, and `E2BIG` for more.
+- An undefined instruction always ended the program; now it is the signal `SIGILL` if there is a handler. The code of a WebAssembly module reports its errors with one.
+- The environment of `execve` was copied before the lock of `exec` was taken, so two programs that started at the same time could get each other's (found by reading, not by a test).
+- The address space grew from 1 to 4 TByte, and the `Makefile` did not know that `arch_swap.c`, `arch_thread.c` and `linux_abi.c` depend on `arch_pte.h`; a kernel of old and new parts killed programs.
+
+Tests: `make js-test` runs `libc/jstest.js` (23 checks) with all compilers, without the last one, and with the interpreter alone. `make jit-test` runs a sample of Mozilla's own tests, judged by Mozilla's rules (`JIT_EVERY=1` for all).
+
+The whole collection has been run once (qemu, 9 machines): 8618 tests, 8319 passed, 270 skipped by their own conditions, 29 failed. Repeated with 3 GByte, four processors and ten minutes each, 19 of the 29 passed (they had needed more time or memory), 5 failed again and 5 were not run, because all three machines stopped before with a kernel exception. What the failures were:
+
+- `/dev/null` could not be opened like a new file (`O_CREAT | O_TRUNC`, what `program > /dev/null` does): corrected, with a check in `filetest`.
+- **The kernel crashed when it swapped out a page above 2 GByte** (seen in the log of one of the three machines): `write_swap_page` and `read_swap_page` of the book computed `frameno*PAGE_SIZE` with 32 bits. This would have hit a Raspberry Pi with more than 2 GByte as well. Corrected in the book; the tests that crashed have *not* been repeated with the corrected kernel yet.
+- Two tests expect something else than Ulix: `math-fdlibm-sincostan` wants the C library to compute differently from Mozilla's fdlibm (musl is fdlibm), `check-splay` depends on the speed of the machine. Two tests need the time zone of Mozilla's runner (`TZ=PST8PDT`), which `jitrun` now sets. `bug690933` and `bug-1263355-33` are not explained.
+- Several machines reported a processor that waited more than 2 s for the kernel lock. Not explained; the host was heavily loaded.
+
+### 97.9 The browser around the engine (work in progress: Firefox does not run yet)
+
+Firefox knows GTK as its only window system on Unix, and GTK needs about a dozen libraries and an X or Wayland server. Ulix has a window server of its own, so Firefox gets a window system of its own, `ulix`. The submodule is not touched: `tools/firefox/prepare-source.sh` copies it to `host-tools/firefox-src` (5 GByte) and `patch-source.py` changes the copy. Every change names the text it replaces, so a new version of Firefox stops the script instead of building something half right. Our own files are in `tools/firefox/widget-ulix`: the event loop (a pipe, the socket of the window server and `poll`), the windows, colours and sizes, and the graphics platform (fonts are files in `/usr/share/fonts`, read by Firefox' FreeType as on Android; everything is drawn by the processor). `tools/firefox/configure-browser.sh` configures (default) or builds (`configure-browser.sh build -j4`).
+
+| step | state |
+| --- | --- |
+| `configure` of the whole browser, without GTK | done: 1494 `moz.build` files |
+| compile C++ and Rust | done: the last run showed no error up to the point where it was stopped |
+| link `libxul.so` and the program `firefox` | not finished: the last attempt was stopped while the linker ran |
+| start without a screen (`--headless`) | never tried; `make-disk.py` (a root disk with Firefox) and `start_test.py` (a picture of a page, in qemu) are written, but have never run |
+| windows, menus, keyboard and mouse through `winsrv` | written (`widget-ulix/nsWindow.cpp`), compiled, never run |
+| sound, clipboard of the desktop, file dialogs | not written |
+| add-ons, YouTube | need all of the above |
+
+The browser is the second program here with shared libraries: `ulix-clang` links them (`-shared`, or `ULIX_DYNAMIC=1` for a program), against musl's `libc.so`; each library contains the C++ library.
+
+New in the window server for this: a client learns where its window is (`x`, `y` in `wp_configure`, and the event `WP_E_MOVED` after the user has moved it), because Firefox places its menus itself. \
+The sources are changed; no disk image has been built and no test run with it yet.
+
+Left out on purpose: WebRTC, crash reporter, sandbox, updater, accessibility, joysticks (`udev`), netlink, DMA buffers.

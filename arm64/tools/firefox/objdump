@@ -1,0 +1,5 @@
+#!/bin/sh
+# configure refuses a program that contains the C++ library, because the many libraries of a browser would each have a copy. It asks objdump for the headers to find out.
+# The JavaScript shell is a single program without any shared library, so there is only one copy: give no answer to that question, then configure goes on.
+[ "$1" = --private-headers ] && exit 1
+exec "$(xcrun -f llvm-objdump)" "$@"

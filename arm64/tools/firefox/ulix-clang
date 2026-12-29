@@ -1,0 +1,22 @@
+#!/bin/sh
+# The C and C++ compiler for Firefox on Ulix (called as ulix-clang or ulix-clang++): clang of the Mac with the headers of musl and libc++, linked by the GNU linker
+# of the kernel's tool chain (ld/ld). ../../libc must be built. Firefox needs clang; everything else that is foreign here is compiled with GCC (libc/musl-c++).
+HERE=$(cd "$(dirname "$0")" && pwd)
+LIBC=$HERE/../../libc
+SYSROOT=$LIBC/build/sysroot
+CXXLIB=$HERE/../../host-tools/firefox-js/cxx                    # the C++ library with threads (libcxx.mk)
+case "$0" in *++) CC=clang++  CXXINC="-nostdinc++ -isystem $CXXLIB/include -isystem $HERE/../../../third_party/llvm-project/libcxx/include" ;; *) CC=clang CXXINC= ;; esac
+FLAGS="--target=aarch64-linux-musl -mno-outline-atomics -nostdinc $CXXINC -isystem $HERE/include -isystem $SYSROOT/include -isystem $($CC -print-resource-dir)/include"
+for a in "$@"; do case "$a" in -c|-E|-S|-fsyntax-only) exec $CC $FLAGS "$@" ;; esac; done
+GCCLIB=$(dirname "$(aarch64-elf-gcc -print-libgcc-file-name)")
+SHARED=                                                        # a shared library, or a program that loads some (ULIX_DYNAMIC=1, the browser)?
+for a in "$@"; do case "$a" in -shared) SHARED=library ;; esac; done
+[ -z "$SHARED" ] && [ -n "$ULIX_DYNAMIC" ] && SHARED=program
+if [ -n "$SHARED" ]; then                                      # position independent, with musl as libc.so (as ffneeds in ../../libc/Makefile)
+  START= KIND=
+  [ $SHARED = program ] && START="$SYSROOT/lib/Scrt1.o" && KIND="-pie -Wl,-dynamic-linker,/lib/ld-musl-aarch64.so.1"
+  exec $CC $FLAGS -B"$HERE/ld" -Wno-unused-command-line-argument -nostdlib -nostartfiles $KIND -Wl,-z,max-page-size=4096 -Wl,-z,separate-code -Wl,-z,noexecstack -Wl,--eh-frame-hdr \
+    -L"$LIBC/build/musl-shared/lib" -L"$SYSROOT/lib" -L"$GCCLIB" $START "$SYSROOT/lib/crti.o" "$GCCLIB/crtbegin.o" "$@" "$CXXLIB/lib/libc++.a" "$CXXLIB/lib/libunwind.a" -lc -lgcc "$GCCLIB/crtend.o" "$SYSROOT/lib/crtn.o"
+fi
+exec $CC $FLAGS -B"$HERE/ld" -Wno-unused-command-line-argument -static -nostdlib -nostartfiles -T "$LIBC/musl.ld" -z max-page-size=4096 -z noexecstack -L"$SYSROOT/lib" -L"$(dirname "$(aarch64-elf-gcc -print-libgcc-file-name)")" \
+  "$SYSROOT/lib/crt1.o" "$SYSROOT/lib/crti.o" "$(aarch64-elf-gcc -print-file-name=crtbegin.o)" "$@" "$CXXLIB/lib/libc++.a" "$CXXLIB/lib/libunwind.a" "$SYSROOT/lib/libc.a" -lgcc "$(aarch64-elf-gcc -print-file-name=crtend.o)" "$SYSROOT/lib/crtn.o"

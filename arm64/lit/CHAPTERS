@@ -10,6 +10,7 @@ tlsuser
 ssh
 pipes
 sockets
+events
 daemons
 kerneltests
 userland

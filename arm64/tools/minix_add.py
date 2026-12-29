@@ -8,7 +8,8 @@ usage: minix_add.py IMAGE [--grow=ZONES] [--mkdir=PATH ...] [--chmod=PATH:OCTAL 
 PATH may name a directory ("/bin/ls"); the directory must exist. If PATH already exists, the old
 file is removed first and its inode and zones are freed. --grow enlarges the file system to ZONES
 zones first (more room for write tests). Needed because mkfs.minix and mounting a Minix image are
-not available on macOS. Files up to 7 direct + 256 indirect + 256 * 256 double indirect zones (64 MByte) are supported.
+not available on macOS. Files may have up to 2 GByte (the limit of the kernel): 7 direct zones, 256
+indirect ones, 256 * 256 double indirect ones (up to 64 MByte), and more groups of 256 * 256 through the triple indirect zone.
 
 --link=NEWPATH=OLDPATH makes a second name (a hard link, no second copy) for a file that is already on the image,
 after all files were added (/bin/python for /musl/python).
@@ -94,9 +95,13 @@ class Fs:
         z, out = ino['zones'], [x for x in ino['zones'][:7] if x]
         if z[7]:
             out.append(z[7]); out += [x for x in struct.unpack('<256I', self.zone_data(z[7])) if x]
-        if z[8]:
-            out.append(z[8])
-            for ind in struct.unpack('<256I', self.zone_data(z[8])):
+        groups = [z[8]]                                    # the double indirect zones: one in the inode, the others in the triple indirect zone
+        if z[9]:
+            out.append(z[9]); groups += struct.unpack('<256I', self.zone_data(z[9]))
+        for g in groups:
+            if not g: continue
+            out.append(g)
+            for ind in struct.unpack('<256I', self.zone_data(g)):
                 if ind: out.append(ind); out += [x for x in struct.unpack('<256I', self.zone_data(ind)) if x]
         return out
 
@@ -110,9 +115,10 @@ class Fs:
         if n < 7: return z[n]
         n -= 7
         if n < 256: return struct.unpack_from('<I', self.d, z[7] * ZONE + 4 * n)[0] if z[7] else 0
-        n -= 256
-        if not z[8]: return 0
-        ind = struct.unpack_from('<I', self.d, z[8] * ZONE + 4 * (n // 256))[0]
+        group, n = divmod(n - 256, 65536)
+        dbl = z[8] if group == 0 else struct.unpack_from('<I', self.d, z[9] * ZONE + 4 * (group - 1))[0] if z[9] else 0
+        if not dbl: return 0
+        ind = struct.unpack_from('<I', self.d, dbl * ZONE + 4 * (n // 256))[0]
         return struct.unpack_from('<I', self.d, ind * ZONE + 4 * (n % 256))[0] if ind else 0
 
     def new_zone(self):
@@ -130,6 +136,7 @@ class Fs:
             struct.pack_into('<I', self.d, z[7] * ZONE + 4 * (n - 7), new)
         else:
             m = n - 7 - 256
+            if m >= 65536: sys.exit('map_zone: directories do not get that big')
             if not z[8]: z[8] = self.new_zone()
             slot = z[8] * ZONE + 4 * (m // 256)
             ind = struct.unpack_from('<I', self.d, slot)[0]
@@ -197,12 +204,23 @@ class Fs:
         self.put_inode(nr, ino)
 
     # ---- files ----
+    def double_indirect(self, zl):
+        """a double indirect zone for the data zones ZL (65536 at most): up to 256 indirect zones with 256 numbers each"""
+        dbl, blocks = self.alloc_zone(), []
+        for i in range(0, len(zl), 256):
+            part = zl[i:i + 256]
+            b = self.alloc_zone()
+            self.put_zone(b, struct.pack('<256I', *(part + [0] * (256 - len(part)))))
+            blocks.append(b)
+        self.put_zone(dbl, struct.pack('<256I', *(blocks + [0] * (256 - len(blocks)))))
+        return dbl
+
     def add_file(self, path, data, mode=0o100755, uid=0, gid=0, times=None):
         dirpath, _, name = path.rpartition('/')
         if len(name.encode()) > self.nlen: sys.exit('name too long (%d characters at most): %s' % (self.nlen, name))
         dirnr = self.resolve_dir(dirpath or '/')
         nz = (len(data) + ZONE - 1) // ZONE
-        if nz > 7 + 256 + 256 * 256: sys.exit('file too large: ' + path)
+        if len(data) > 0x7fffffff: sys.exit('file too large: ' + path)
         off, old = self.lookup(dirnr, name)
         if old: self.free_file(old)                        # replace: free inode and zones of the old file
         nr = self.alloc_inode()
@@ -216,15 +234,12 @@ class Fs:
             ind = self.alloc_zone()
             self.put_zone(ind, struct.pack('<256I', *(part + [0] * (256 - len(part)))))
             zones[7] = ind
-        if nz > 7 + 256:                                   # a double indirect block: up to 256 blocks of 256 zones
-            dbl, blocks = self.alloc_zone(), []
-            for i in range(7 + 256, nz, 256):
-                part = zl[i:i + 256]
-                b = self.alloc_zone()
-                self.put_zone(b, struct.pack('<256I', *(part + [0] * (256 - len(part)))))
-                blocks.append(b)
-            self.put_zone(dbl, struct.pack('<256I', *(blocks + [0] * (256 - len(blocks)))))
-            zones[8] = dbl
+        if nz > 7 + 256: zones[8] = self.double_indirect(zl[7 + 256:7 + 256 + 65536])
+        if nz > 7 + 256 + 65536:                           # the triple indirect zone: the numbers of more double indirect ones
+            tri = self.alloc_zone()
+            groups = [self.double_indirect(zl[i:i + 65536]) for i in range(7 + 256 + 65536, nz, 65536)]
+            self.put_zone(tri, struct.pack('<256I', *(groups + [0] * (256 - len(groups)))))
+            zones[9] = tri
         t = int(time.time())
         self.put_inode(nr, dict(mode=mode, nlinks=1, uid=uid, gid=gid, size=len(data), times=times or (t, t, t), zones=zones))
         if old: self.set_entry(dirnr, off, nr, name)
