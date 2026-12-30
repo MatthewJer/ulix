@@ -110,6 +110,13 @@ change(f, '#include <android/log.h>\n#define ALOG(args...) __android_log_print(A
 change('gfx/webrender_bindings/moz.build', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):', 'if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "ulix"):')
 change('toolkit/moz.configure', 'if toolkit in ("windows", "gtk", "android"):', 'if toolkit in ("windows", "gtk", "android", "ulix"):')      # printing to PDF
 
+# a window with a new size starts with an empty picture (nsWindow::StartRemoteDrawingInRegion): draw all of it, as for GTK, and not only what has changed
+f = 'gfx/webrender_bindings/RenderCompositorSWGL.h'
+change(f, '#ifdef MOZ_WIDGET_GTK', '#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ULIX)')
+f = 'gfx/webrender_bindings/RenderCompositorSWGL.cpp'
+for first in ('  if (mLastRenderWidgetSize', "  // We're requested", '  mRequestFullRender = true;\n#endif'):
+    change(f, '#ifdef MOZ_WIDGET_GTK\n' + first, '#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ULIX)\n' + first)
+
 # --- what only Linux has: DMA buffers, joysticks through udev, the netlink socket --------------------------------------------------------------------------
 change('dom/webgpu/moz.build', 'if CONFIG["OS_TARGET"] == "Linux":', 'if CONFIG["OS_TARGET"] == "Linux" and CONFIG["MOZ_WIDGET_TOOLKIT"] != "ulix":')
 not_here('dom/webgpu/ExternalTexture.cpp')

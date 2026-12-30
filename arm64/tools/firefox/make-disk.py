@@ -24,7 +24,8 @@ starter = result + '.starter'                                # /musl/firefox
 subprocess.run([os.path.join(ARM64, 'libc/musl-cc'), '-O1', '-o', starter, os.path.join(HERE, 'launch.c')], check=True,
                env=dict(os.environ, MUSL_LDSCRIPT=os.path.join(ARM64, 'libc/musl.ld')))
 subprocess.run([sys.executable, os.path.join(TOOLS, 'mark_musl.py'), starter], check=True)
-files += [('/etc/ld-musl-aarch64.path', paths), ('/musl/firefox', starter)]
+files += [('/etc/ld-musl-aarch64.path', paths), ('/musl/firefox', starter),
+          ('/firefox/test-page.html', os.path.join(HERE, 'test-page.html'))]     # for start_test.py and window_test.py
 files += [tuple(a.split('=', 1)) for a in sys.argv[4:]]
 size = sum(os.path.getsize(f) for _, f in files)
 zones = (os.path.getsize(disk) + size * 101 // 100) // 1024 + 200 * 1024          # and 200 MByte for the profile and the cache

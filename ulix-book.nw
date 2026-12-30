@@ -22077,6 +22077,7 @@ struct mx_fsinfo {
   int ninodes, zones, imap_blocks, zmap_blocks, firstdatazone;
   int log_zone_size, max_size, magic, state;
   int dirent_size, name_len;     // 32 and 30 (version 2), 64 and 60 (version 3)
+  int zmap_full;                 // that many blocks at the start of the zone bitmap have no free zone
 };
 @ %def mx_fsinfo
 
@@ -22114,6 +22115,7 @@ struct mx_fsinfo *mx_fs (int device) {
     fs->zmap_blocks = s2->s_zmap_blocks;  fs->firstdatazone = s2->s_firstdatazone;
     fs->log_zone_size = s2->s_log_zone_size;  fs->max_size = s2->s_max_size;  fs->magic = s2->s_magic;  fs->state = s2->s_state;
   }
+  fs->zmap_full = 0;                                     // not known yet
   fs->device = device;
   return fs;
 }
@@ -22224,6 +22226,8 @@ void mx_set_clear_zmap_bit (int device, int i, int value) {
   readblock (device, zmap_start + i/8192, (byte*)&block);
   <<set bit [[i]] from block [[block]] to [[value]]>>
   writeblock (device, zmap_start + i/8192, (byte*)&block);  
+  if (value == 0 && i/8192 < mx_fs (device)->zmap_full)
+    mx_fs (device)->zmap_full = i/8192;       // a free zone: mx_request_block must look here again
 };
 @ %def mx_set_clear_imap_bit mx_set_clear_zmap_bit
 where setting the bit from a block looks like this in both cases:
@@ -22378,18 +22382,21 @@ int mx_request_block (int device) {
   int zmap_blocks = sblock->zmap_blocks;
   int data_start  = sblock->firstdatazone;
   int i, index;
-  for (i = 0;  i < zmap_blocks;  i++) {              // all ZMAP blocks
+  for (i = sblock->zmap_full;  i < zmap_blocks;  i++) {   // all ZMAP blocks that may have a free zone
     readblock (device, zmap_start + i, (byte*)&block);
     index = findZeroBitAndSet ((byte*)&block, no_zones);
     if (index != -1) {                               // found one!
       writeblock (device, zmap_start + i, (byte*)&block);
       return i*8192 + index + data_start - 1;        // convert to zone number
     }
+    sblock->zmap_full = i + 1;                       // nothing here: do not look again until a zone is freed
   }
   return -1;                                         // found nothing
 };
 @ %def mx_request_inode mx_request_block
 Note that [[mx_request_inode]] simply returns the bit position of a free entry. On the other hand, [[mx_request_block]] returns a block number which is \emph{not} identical to the bit position since the zone bitmap holds no bits for the early blocks in the filesystem.
+
+A file that grows asks for every block separately, and the free zones of a disk that is nearly full are at the end of the bitmap. If each search began at the first block of the bitmap, a new block would cost more the fuller the disk is: with 400~MByte in use, writing 4~MByte took 17 seconds. So [[mx_fsinfo]] remembers how many blocks at the start are full ([[zmap_full]]), and [[mx_clear_zmap_bit]] corrects this number when a zone there becomes free. The search still finds the first free zone.
 
 
 \subsection{Reading and Writing Inodes}

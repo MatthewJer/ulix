@@ -170,6 +170,10 @@ void nsWindow::Show(bool aState) {
 }
 
 void nsWindow::Configured(const wp_configure& aNew) {
+  if (mWindowType == WindowType::Popup) {                 // Firefox chooses size and place of a menu. This answer may be to an older question: a preview
+    Invalidate(mBounds);                                  // of a tab grows while it opens, and must not get its first size back
+    return;
+  }
   LayoutDeviceIntRect old = mBounds;
   mBounds = LayoutDeviceIntRect(aNew.x, aNew.y, aNew.buf.width, aNew.buf.height);
   nsSizeMode mode = aNew.state == WP_S_MINIMISED ? nsSizeMode_Minimized : aNew.state == WP_S_NORMAL ? nsSizeMode_Normal

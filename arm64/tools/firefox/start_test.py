@@ -10,9 +10,8 @@ from minix_check import Minix
 opts = dict(a[2:].split('=', 1) for a in sys.argv[3:])
 kernel, disk = sys.argv[1:3]
 port = int(os.environ.get('QEMU_PORT', 47970))
-page = "data:text/html,<body style='background:rgb(0,90,160);color:white;font-size:60px'><p id=p>no script</p><script>p.textContent='Ulix '+6*7</script>"
 fast = ['-accel', 'hvf', '-cpu', 'host'] if os.environ.get('QEMU_FAST') == '1' else ['-cpu', 'cortex-a72']      # QEMU_FAST=1: on the processor of a Mac
-command = opts.get('command', 'MOZ_CRASHREPORTER_DISABLE=1 ./firefox --headless --no-remote --profile /tmp/profile --screenshot /tmp/shot.png "%s"' % page)
+command = opts.get('command', '/musl/firefox --no-remote --profile /tmp/profile --screenshot /tmp/shot.png file:///firefox/test-page.html')
 qemu = subprocess.Popen(['nice', 'qemu-system-aarch64', '-M', 'virt', *fast, '-m', opts.get('ram', '3072'), '-smp', '2', '-display', 'none', '-monitor', 'none', '-kernel', kernel,
     '-drive', 'file=%s,format=raw,if=none,id=hd0' % disk, '-device', 'virtio-blk-device,drive=hd0', '-device', 'virtio-rng-device', '-serial', 'tcp:127.0.0.1:%d,server=on,wait=on' % port])
 log = b''

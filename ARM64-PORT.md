@@ -2085,7 +2085,7 @@ The goal is the full Firefox, with add-ons and films from YouTube. **It does not
 | the JavaScript engine | **works** as a program of its own (97.8) | done in qemu |
 | musl: upstream supports glibc only; distributions with musl carry patches | missing | medium |
 | a window back end ("widget") for `winsrv`, fonts (fontconfig, FreeType, HarfBuzz), clipboard, input | missing | very large. The other way, GTK with Wayland, needs all of GTK and a compositor |
-| the build itself: Firefox configured for a system it does not know | the browser is built and draws a page without a window (97.9) | the window, the network and everything after it |
+| the build itself: Firefox configured for a system it does not know | the browser runs in a window of the desktop and shows pages from the disk, in qemu (97.9) | the network and everything after it |
 | memory: a Pi 4B with less than 4 GByte, several processes | open | the page of YouTube alone may need more than 1 GByte |
 
 Add-ons are JavaScript programs that use the inside of Firefox (WebExtensions). They work in Firefox and nowhere else, so they come at the very end and no smaller browser is a step towards them.
@@ -2190,7 +2190,7 @@ The whole collection has been run once (qemu, 9 machines): 8618 tests, 8319 pass
 - Two tests expect something else than Ulix: `math-fdlibm-sincostan` wants the C library to compute differently from Mozilla's fdlibm (musl is fdlibm), `check-splay` depends on the speed of the machine. Two tests need the time zone of Mozilla's runner (`TZ=PST8PDT`), which `jitrun` now sets. `bug690933` and `bug-1263355-33` are not explained.
 - Several machines reported a processor that waited more than 2 s for the kernel lock. Not explained; the host was heavily loaded.
 
-### 97.9 The browser around the engine (work in progress: a first page without a window)
+### 97.9 The browser around the engine (work in progress: a window with pages from the disk)
 
 Firefox knows GTK as its only window system on Unix, and GTK needs about a dozen libraries and an X or Wayland server. Ulix has a window server of its own, so Firefox gets a window system of its own, `ulix`. The submodule is not touched: `tools/firefox/prepare-source.sh` copies it to `host-tools/firefox-src` (5 GByte) and `patch-source.py` changes the copy. Every change names the text it replaces, so a new version of Firefox stops the script instead of building something half right. Our own files are in `tools/firefox/widget-ulix`: the event loop (a pipe, the socket of the window server and `poll`), the windows, colours and sizes, and the graphics platform (fonts are files in `/usr/share/fonts`, read by Firefox' FreeType as on Android; everything is drawn by the processor). `tools/firefox/configure-browser.sh` configures (default) or builds (`configure-browser.sh build -j4`).
 
@@ -2199,10 +2199,11 @@ Firefox knows GTK as its only window system on Unix, and GTK needs about a dozen
 | `configure` of the whole browser, without GTK | done: 1494 `moz.build` files |
 | compile and link the whole browser | done; the package has 276 MByte |
 | start without a screen (`--headless`) | done in qemu, with 3 GByte: a page from the disk with a script is loaded in a process of its own, drawn, and saved as a picture (`start_test.py`) |
-| windows, menus, keyboard and mouse through `winsrv` | written (`widget-ulix/nsWindow.cpp`), compiled, never run |
+| windows, menus, keyboard and mouse through `winsrv` | done in qemu (`window_test.py`, and by hand): tabs, menus, context menu, typing, wheel, moving, changing the size, minimising, closing. The whole test takes 2 minutes and 20 seconds on a Mac's processor with a throttled qemu |
+| dragging inside Firefox (tabs, text) | not written: there is no drag service, so nothing happens |
 | sound, clipboard of the desktop, file dialogs | not written |
-| pages from the network | not tried: the test machine had no network card; the service that tells Firefox about the network is missing |
-| end of the program | the shell reports `Killed`; not looked into |
+| pages from the network | not tried: the test machine had no network card |
+| end of the program | closing the window ends it properly. Before the correction below it took more than a minute, Firefox' own watchdog probably ended it then, and the shell said `Killed`; the run with `--screenshot`, where this was seen first, was not repeated |
 | add-ons, YouTube | need all of the above |
 
 The browser is the second program here with shared libraries: `ulix-clang` links them (`-shared`, or `ULIX_DYNAMIC=1` for a program), against musl's `libc.so`; each library contains the C++ library.
@@ -2222,6 +2223,12 @@ What the start needed, found one after the other; each of these was wrong or mis
 | `waitid` | missing |
 | `fork` in a thread, wait in another | the thread was the parent, not the process |
 | ask for memory that is writable and executable (the process of a page) | refused, and stays refused: the setting `javascript.options.content_process_write_protect_code` makes Firefox switch between the two |
+
+What the window needed: a full redraw after a change of size (Firefox draws only what is new, and the picture of the new size began empty: the preview of a tab stayed black), and two services that scripts of the browser take for granted (`ServicesUlix.cpp`): one for the time since the last input, one for the state of the network. The second always answers "probably connected".
+
+The end of the program was slow because of the file system: SQLite writes its databases in the main thread, and `mx_request_block` searched the bitmap of free zones from its beginning for every new block. On the disk with Firefox 4 MByte took 16.6 seconds, on the small root disk 4.8. `mx_fsinfo` remembers now which blocks of the bitmap are full (`zmap_full`, in `ulix-book.nw`): 1.3 and 0.5 seconds. Every program that writes gains from it.
+
+The title bar of the window server has no long dash and shows `?` in "Ulix — Nightly"; the panel, with another font, shows it.
 
 `/musl/firefox` (`launch.c`) sets `HOME` from `/etc/passwd` and starts the browser. When a program with libraries dies, the kernel prints where the code of the library begins and the chain of callers, which `addr2line` or `nm` turn into names. \
 Without a window nobody sees a message box; its text goes to the console.

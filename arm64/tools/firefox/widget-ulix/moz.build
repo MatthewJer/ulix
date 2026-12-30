@@ -10,6 +10,7 @@ SOURCES += [
     "nsWidgetFactory.cpp",
     "nsWindow.cpp",
     "OSPreferencesUlix.cpp",
+    "ServicesUlix.cpp",
     "win.c",  # the client library of the window server, from arm64/libc
 ]
 
