@@ -639,7 +639,7 @@ runs the driver's [[poll]] until what he waits for has arrived. A flag [[busy]] 
 static u64 now_ms (void) {                                       // milliseconds from the counter of the generic timer
   u64 freq, now;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (now));
   return now / (freq / 1000);
 }
 

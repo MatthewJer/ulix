@@ -879,7 +879,7 @@ int proc_test (void) {
   capture_stop (&out);
   arch_threads_reap ();
   CHECK (pid > 0 && thread_table[pid].exitcode == 0, "/musl/threadtest finished with exit status 0 (no failed checks)");
-  CHECK (count_in (out, "user FAIL") == 0 && count_in (out, "user ok:") == 21, "all 21 thread checks of the musl program passed");
+  CHECK (count_in (out, "user FAIL") == 0 && count_in (out, "user ok:") == 22, "all 22 thread checks of the musl program passed");
   CHECK (count_in (out, "not implemented") == 0, "the thread test needed no Linux system call that the kernel does not have");
   char *chan_argv[] = { "chantest", 0 };                    // message channels between processes, shared futexes
   capture_start ();

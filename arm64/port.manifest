@@ -46,6 +46,9 @@ global startup_errno
 global dev_directory
 global dev_status
 global buffer_changes
+global buffer_memory
+global buffer_cache_size
+global buffer_dirty
 function check_perms
 function dev_read
 function dev_stat
@@ -63,6 +66,8 @@ function buffer_store
 function buffer_write
 function buffer_sync
 function buffer_contains
+function buffer_row
+function buffer_find
 global buffer_cache
 
 # threads: ready/blocked queues, scheduler, mutexes and kernel semaphores

@@ -1039,7 +1039,7 @@ static int  same (const u8 *a, const u8 *b, int n) { for (int i = 0; i < n; i++)
 u64 net_now_ms (void) {                       // the counter of the generic timer runs at a fixed frequency
   u64 freq, count;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (count));
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (count));
   return count / (freq / 1000);
 }
 
@@ -2643,7 +2643,7 @@ static u8 echo_from[16];                                          // ... and who
 static u64 now_us (void) {
   u64 freq, count;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (count));
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (count));
   return count * 1000 / (freq / 1000);
 }
 
@@ -3256,7 +3256,7 @@ void syscall_icmp_recv (context_t *r) {
 void syscall_clock_us (context_t *r) {
   unsigned long long freq, count;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (count));
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (count));
   eax_return ((unsigned)(count * 1000000 / freq));
 }
 

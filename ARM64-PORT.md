@@ -2206,7 +2206,7 @@ Firefox knows GTK as its only window system on Unix, and GTK needs about a dozen
 | sound | done in qemu, by hand: `cubeb_ulix.c` connects Firefox to the mixer `mixd` (one thread for each stream). A tone of 440 Hz was recorded for 5 seconds without a gap |
 | video | done in qemu, by hand: WebM (VP9 with Opus) from the disk of the Mac and from the internet, also in pieces from a script (Media Source Extensions, the way of YouTube), with sound. For the speed see below |
 | end of the program | closing the window ends it properly. Before the correction below it took more than a minute, Firefox' own watchdog probably ended it then, and the shell said `Killed`; the run with `--screenshot`, where this was seen first, was not repeated |
-| YouTube | the page loads, but the player asks for a login ("Sign in to confirm you're not a bot") before it plays anything. No video has been played there |
+| YouTube | the page loads, but the player asks for a login ("Sign in to confirm you're not a bot") before it plays anything. No video has been played there. `make try-firefox URL=https://...` opens a window of qemu in which a person can log in |
 | add-ons | not tried |
 
 The browser is the second program here with shared libraries: `ulix-clang` links them (`-shared`, or `ULIX_DYNAMIC=1` for a program), against musl's `libc.so`; each library contains the C++ library.
@@ -2239,7 +2239,18 @@ Without a window nobody sees a message box; its text goes to the console.
 Left out on purpose: WebRTC, crash reporter, sandbox, updater, accessibility, joysticks (`udev`), netlink, DMA buffers.
 
 **Speed of videos.** The test machine was throttled on purpose (two processors in the background class of macOS), everything is decoded and drawn by the processor. A video of 560x320 lost 7 of 151 pictures in the best run and about 18 % in others. \
-"Big Buck Bunny" from the internet, with 60 pictures per second, lost about 90 % at 854x480 and 80 % at 426x240, and its sound had gaps of up to 0.9 and 0.4 seconds. The board has not been measured; it will hardly be faster.
+"Big Buck Bunny" from the web server of the Mac, 854x480 with 60 pictures per second, at first lost 83 to 92 % of its pictures. It plays in real time now, with about 19 pictures a second on the screen (two thirds are left out). What was in the way was not the decoding:
+
+| found by measuring who holds the kernel lock | now |
+| --- | --- |
+| a script of Firefox (`SearchService.sys.mjs`) repeats a reload of the search engines without any pause until the first loading is done. On a PC that is over at once; here the main thread did nothing else for minutes, 47000 times a second | `patch-source.py`: once a second |
+| the buffer cache of the book had 512 blocks and looked at all of them for every access; old blocks with high counters never left, so new ones replaced each other. Firefox reads the same databases again and again: 5000 to 12000 requests to the disk each second | rows of 16 blocks, counters that go down (`ulix-book.nw`, "A Simple Buffer Cache"), and 16 MByte when the machine has 512 MByte of RAM or more. At most 512 blocks wait to be written, as before |
+| the C library maps a library as a whole and then each segment again: every page was read from the disk twice | the old pages go one by one, after the new ones are found (`linux_mmap`) |
+| the counters for the page replacement took the access flag from every page, all the time: tens of thousands of faults | not while more than 64 MByte are in use and more than 64 MByte (and an eighth of the RAM) are free. The first version counted only with an eighth left, and the swap tests with 64 and 128 MByte failed: there were no numbers to choose a page by |
+| the idle process was woken 26000 times a second | it sleeps for a tick |
+| `cntpct_el0` traps to qemu on a Mac's own processor, 8 microseconds for each `clock_gettime` | `cntvct_el0`; on the board both are the same |
+
+Still slow: mapping reads the whole library at once and in small requests; interrupts of the disk go to the first processor only. The board has not been measured.
 
 **What the videos needed:**
 
@@ -2255,4 +2266,6 @@ Left out on purpose: WebRTC, crash reporter, sandbox, updater, accessibility, jo
 - The player of Wikimedia Commons plays its film without sound: Firefox does not open a stream there. The same file on a page of our own has sound.
 - Once in about 80 starts of the machine a program was killed at its start (`EC=0x24`, `FAR=0x6474e551`, `ELR=0x409174`, process 14), and no login prompt came. The address is the number of a program header (`PT_GNU_STACK`), so a pointer in the C library's start code was wrong. It did not happen again in 57 starts with the same kernel and 12 with the older one; whether the older one has the fault is not known.
 
-**Tests** with this state: `share`, `libc`, `shell` and `window_test.py` passed. The card image with Firefox (`make sd-pi.img DISK=firefox.img`, 1 GByte) boots to the login on qemu's `raspi4b`; Firefox did not finish loading there, because that machine is emulated and slow. `make pcheck` was not run.
+In qemu a page is there 18 seconds after the machine is switched on.
+
+**Tests** with this state: the kernel tests (64 and 128 MByte; the disk was examined afterwards), the stress test (90 seconds, 4 CPUs, 128 MByte), `share`, `libc`, `shell`, `files`, `bigfile`, `socket`, `mixer`, `daemon` and `window_test.py` passed. `make verify` stops the machine after 45 seconds, too early for the emulated processor when the Mac is slow, and then reports a swap file in the middle of a change; with enough time the disk was clean. The card image with Firefox (`make sd-pi.img DISK=firefox.img`, 1 GByte) boots to the login on qemu's `raspi4b`, and `firefox --version` answers there; a page is too much for that emulated machine. `make pcheck` was not run.

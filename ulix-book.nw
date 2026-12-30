@@ -25466,12 +25466,16 @@ struct buffer_entry {
   byte dirty;   // true if not written to disk
 };
 @ %def buffer_entry
-The cache is just an array of buffer entries:
+The cache is just an array of buffer entries. A machine with a lot of memory can replace the array by a
+bigger one when it starts:
 <<global variables>>=
-struct buffer_entry buffer_cache[BUFFER_CACHE_SIZE];
+struct buffer_entry buffer_memory[BUFFER_CACHE_SIZE];
+struct buffer_entry *buffer_cache = buffer_memory;
+int buffer_cache_size = BUFFER_CACHE_SIZE;   // number of entries, a multiple of BUFFER_ROW
+int buffer_dirty = 0;                        // so many entries are not written to disk
 lock buffer_lock;
 unsigned int buffer_changes[64];   // counts the writes; several blocks share a counter
-@ %def buffer_cache buffer_lock buffer_changes
+@ %def buffer_memory buffer_cache buffer_cache_size buffer_dirty buffer_lock buffer_changes
 and the kernel lock [[buffer_lock]] protects against parallel access attempts.
 
 The lock alone is not enough. [[readblock]] does not hold it while it waits for the
@@ -25491,10 +25495,10 @@ Here's how we initialize the buffer cache at system start:
 \index{kernel lock!for the disk buffer}%
 \index{buffer cache!kernel lock}%
 <<initialize system>>=
-memset (buffer_cache, 0, sizeof (buffer_cache));
+memset (buffer_memory, 0, sizeof (buffer_memory));
 debug_printf ("nulled buffer cache; size: %d\n",     // REMOVE_DEBUGGING_CODE
-              sizeof (buffer_cache));                // REMOVE_DEBUGGING_CODE
-for (int i = 0;  i < BUFFER_CACHE_SIZE;  i++) {
+              sizeof (buffer_memory));               // REMOVE_DEBUGGING_CODE
+for (int i = 0;  i < buffer_cache_size;  i++) {
   buffer_cache[i].blockno = 
   buffer_cache[i].dev     = -1;
   buffer_cache[i].dirty   = 0;
@@ -25517,6 +25521,34 @@ boolean buffer_contains (int dev, int blockno);
 The functions for reading and writing buffer entries have the same
 signatures as the \linebreak [[readblock]] and [[writeblock_raw]] functions.
 
+How do we find a block in the cache? Looking at all the entries is fine for 512 of them, but not for
+the 16384 of a big cache, and it happens with every access. So a block may not lie anywhere: its number
+says in which \emph{row} of 16 entries it must be, and we search only this row. Blocks that follow
+each other on the disk belong to different rows, so all the rows fill up equally.
+
+<<constants>>=
+#define BUFFER_ROW 16
+@ %def BUFFER_ROW
+
+%nouse
+<<function prototypes>>=
+int buffer_row (int dev, int blockno);
+int buffer_find (int dev, int blockno);
+@
+<<function implementations>>=
+int buffer_row (int dev, int blockno) {      // the first entry of the row
+  return ((unsigned int) blockno + dev) % (buffer_cache_size / BUFFER_ROW) * BUFFER_ROW;
+}
+
+int buffer_find (int dev, int blockno) {     // the entry with this block, -1: it is not in the cache
+  int row = buffer_row (dev, blockno);
+  for (int i = row;  i < row + BUFFER_ROW;  i++) {
+    if ((buffer_cache[i].dev == dev) && (buffer_cache[i].blockno == blockno)) { return i; }
+  }
+  return -1;
+}
+@ %def buffer_row buffer_find
+
 Reading is the simpler task, so we start with that:
 
 <<function implementations>>=
@@ -25528,16 +25560,7 @@ int buffer_read (int dev, int blockno, char *block) {
                   dev, blockno, block);                       // REMOVE_DEBUGGING_CODE
 
     // check if buffer cache holds the requested block
-    int pos = -1;  // position in the cache
-    for (int i = 0;  i < BUFFER_CACHE_SIZE;  i++) {
-      if ((buffer_cache[i].dev == dev) && (buffer_cache[i].blockno == blockno)) {
-        // found it!
-        pos = i;
-        debug_printf ("DEBUG: in buffer_read, found "         // REMOVE_DEBUGGING_CODE
-                      "entry pos = %d\n", pos);               // REMOVE_DEBUGGING_CODE
-        break;
-      }
-    }
+    int pos = buffer_find (dev, blockno);  // position in the cache
     if (pos == -1) { mutex_unlock (buffer_lock); return -1; }  // not found
     
     // we found it: copy the contents, update the counter
@@ -25553,7 +25576,8 @@ for the block we want to write. Otherwise it's pretty much the same:
 <<constants>>=
 #define BUFFER_CLEAN 0
 #define BUFFER_DIRTY 1
-@ %def BUFFER_CLEAN BUFFER_DIRTY
+#define BUFFER_MAX_DIRTY 512    // never have more blocks than this waiting for the disk
+@ %def BUFFER_CLEAN BUFFER_DIRTY BUFFER_MAX_DIRTY
 
 [[buffer_store]] does the work; its last argument is the value that the change
 counter of the block had when the caller got the data.
@@ -25571,12 +25595,7 @@ int buffer_store (int dev, int blockno, char *block, char dirtyflag, unsigned in
     debug_printf ("DEBUG: buffer_write (%d,%d,%x) "     // REMOVE_DEBUGGING_CODE
                   "entered\n", dev, blockno, block);    // REMOVE_DEBUGGING_CODE
     // check if buffer cache already holds the requested block
-    int pos = -1;              // position in the cache
-    for (int i = 0;  i < BUFFER_CACHE_SIZE;  i++) {
-      if ((buffer_cache[i].dev == dev) && (buffer_cache[i].blockno == blockno)) {
-        pos = i; break;        // found it!
-      }
-    }
+    int pos = buffer_find (dev, blockno);   // position in the cache
   
     // if not found, create it
     if (pos == -1) { <<buffer cache: find or create free entry; sets [[pos]]>> }
@@ -25586,11 +25605,13 @@ int buffer_store (int dev, int blockno, char *block, char dirtyflag, unsigned in
                   "memcpy (%x,%x,%x)\n", pos,           // REMOVE_DEBUGGING_CODE
                   buffer_cache[pos].buf, block,         // REMOVE_DEBUGGING_CODE
                   BLOCK_SIZE);                          // REMOVE_DEBUGGING_CODE
-    if ((pos >= 0) && (pos < BUFFER_CACHE_SIZE)) {
+    if ((pos >= 0) && (pos < buffer_cache_size)) {
       memcpy (buffer_cache[pos].buf, block, BLOCK_SIZE);
       if ((int)buffer_cache[pos].count < 254)
         buffer_cache[pos].count++;
-        buffer_cache[pos].dirty = dirtyflag;      
+      buffer_dirty += dirtyflag - buffer_cache[pos].dirty;    // both are 0 or 1
+      buffer_cache[pos].dirty = dirtyflag;
+      if (buffer_dirty >= BUFFER_MAX_DIRTY) { buffer_sync (0); }
     } else {                                            // REMOVE_DEBUGGING_CODE
       debug_printf ("ERROR in buffer_write; index pos " // REMOVE_DEBUGGING_CODE
                     "= %d out of range\n", pos);        // REMOVE_DEBUGGING_CODE
@@ -25610,7 +25631,8 @@ a new one is not a problem as long as there remain free entries:
 
 <<buffer cache: find or create free entry; sets [[pos]]>>=
 pos = -1;  // new search
-for (int i = 0;  i < BUFFER_CACHE_SIZE;  i++) {
+int row = buffer_row (dev, blockno);
+for (int i = row;  i < row + BUFFER_ROW;  i++) {
   if (buffer_cache[i].dev == -1) {
     pos = i;  break;     // this one is free
   }
@@ -25631,31 +25653,28 @@ This code prepares the buffer cache entry by setting its
 also zero out the buffer's contents, but this is not needed since
 it will be overwritten immediately.
 
-Finally we need to say how to find an entry when all entries are in
+Finally we need to say how to find an entry when all entries of the row are in
 use. This asks for a replacement strategy and we'll implement a
-simple ``least often used'' strategy.
+simple ``least often used'' strategy. ``Often'' must mean ``often in the recent past'': a block
+that was read a hundred times an hour ago would otherwise stay for ever, and the new blocks, which
+start with a small counter, would only replace each other. So whenever a block has to go, the
+counters of the other blocks in the row go down by one.
 
 <<buffer cache: free an entry; sets [[pos]]>>=
-begin_buffer_search:              // find first clean entry
+begin_buffer_search:              // find the clean entry that was accessed least often
 pos = -1;
-for (int i = 0;  i < BUFFER_CACHE_SIZE;  i++) {
-  if (buffer_cache[i].dirty == false) {
-    pos = i;  break;              // end loop
+for (int i = row;  i < row + BUFFER_ROW;  i++) {
+  if (buffer_cache[i].dirty == false &&
+      (pos == -1 || buffer_cache[i].count < buffer_cache[pos].count)) {
+    pos = i;                      // update candidate
   }
 }
 if (pos == -1) {
-  buffer_sync (0);                // all buffers are dirty
+  buffer_sync (0);                // all buffers of the row are dirty
   goto begin_buffer_search;
 }
-
-int least_used_val = buffer_cache[pos].count;
-
-for (int i = pos+1;  i < BUFFER_CACHE_SIZE;  i++) {
-  if (buffer_cache[i].count < least_used_val && buffer_cache[i].dirty == false) {
-    // this entry is clean and was accessed less often
-    least_used_val = buffer_cache[i].count;
-    pos = i;  // update candidate
-  }
+for (int i = row;  i < row + BUFFER_ROW;  i++) {
+  if (buffer_cache[i].count > 0) { buffer_cache[i].count--; }
 }
 @
 
@@ -25674,11 +25693,12 @@ be acquired:
 void buffer_sync (boolean lock_buffer) {
   _set_statusline ("[B]", 34);
   if (lock_buffer) mutex_lock (buffer_lock);
-    for (int i = 0;  i < BUFFER_CACHE_SIZE;  i++) {
+    for (int i = 0;  i < buffer_cache_size && buffer_dirty > 0;  i++) {
       if (buffer_cache[i].dirty == true) {
         writeblock_raw (buffer_cache[i].dev, buffer_cache[i].blockno, 
                         (char*)buffer_cache[i].buf, DONT_UPDATE_BUF);
         buffer_cache[i].dirty = false;
+        buffer_dirty--;
       }
     }
   if (lock_buffer) mutex_unlock (buffer_lock);
@@ -25695,13 +25715,7 @@ boolean buffer_contains (int dev, int blockno) {
   // don't use the buffer before the scheduler_ is up
   if (!scheduler_is_active) { return false; }
   
-  // check if buffer cache holds this block
-  for (int i = 0;  i < BUFFER_CACHE_SIZE;  i++) {
-    if ((buffer_cache[i].dev == dev) && (buffer_cache[i].blockno == blockno)) {
-      return true;  // found it!
-    }
-  }
-  return false;
+  return buffer_find (dev, blockno) != -1;   // does the buffer cache hold this block?
 }
 @ %def buffer_contains
 

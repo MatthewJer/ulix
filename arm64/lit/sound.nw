@@ -356,7 +356,7 @@ int audio_irq;
 static u64 microseconds (void) {
   u64 f, c;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (c));
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (c));
   return c / (f / 1000000);
 }
 
@@ -854,7 +854,7 @@ static int hdmi_start (int rate) {
   cache_clean (cb, sizeof cb);
   DMA_CONBLK = BUS (&cb[0]);
   gic_enable (audio_irq);
-  started_at = ({ u64 f, c; __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f)); __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (c)); c / (f / 1000000); });
+  started_at = ({ u64 f, c; __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f)); __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (c)); c / (f / 1000000); });
   DMA_CS = CS_GO;
   return 0;
 }
@@ -869,7 +869,7 @@ static void hdmi_stop (void) {
   const struct port *p = cur;
   u64 f, c;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (c));
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (c));
   u64 us = c / (f / 1000000) - started_at;
   if (interrupts && us) printf ("audio: %u interrupts in %u ms: the output ran at about %u Hz\n", interrupts, (u32) (us / 1000),
                                 (u32) ((u64) interrupts * AUDIO_PERIOD * 1000000 / us));

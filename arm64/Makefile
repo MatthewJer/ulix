@@ -622,6 +622,10 @@ video-test: ulix-shell.bin $(DISK)
 links-test: ulix-shell.bin $(DISK)
 	QEMU_PORT=$${QEMU_PORT:-47970} python3 tools/links_test.py ulix-shell.bin $(DISK)
 
+# Firefox in a window of qemu, to try it by hand: make try-firefox URL=https://... (firefox.img: tools/firefox/make-disk.py)
+try-firefox: ulix-shell.bin firefox.img
+	python3 tools/firefox/try-firefox.py ulix-shell.bin firefox.img $(if $(URL),'$(URL)')
+
 # what Firefox needs from the system (chapter "What Firefox Needs" of lit/firefox.nw)
 ffneeds-test: ulix-shell.bin $(DISK)
 	python3 tools/ffneeds_test.py ulix-shell.bin $(DISK)

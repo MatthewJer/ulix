@@ -422,7 +422,7 @@ extern void arch_resign (void), arch_poll_pause (void);        // arch_thread.c:
 
 static int may_yield = 0;                                      // the threads are running (set by usb_hotplug)
 
-static u64 counter (void) { u64 t;  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (t));  return t; }
+static u64 counter (void) { u64 t;  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (t));  return t; }
 static u64 counter_hz (void) { u64 f;  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (f));  return f; }
 
 static void usb_msleep (int ms) {
@@ -753,8 +753,8 @@ static int bulk (struct slot *s, int in, u64 pa, u32 len) {    // one bulk trans
   wr32 (db, 4 * s->id, in ? m->in_dci : m->out_dci);
   u64 freq, t0, now;                                           // two seconds, measured with the counter of the timer
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (t0));
-  do { ev_poll ();  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now)); } while (!s->bulk_done[k] && now - t0 < 2 * freq);
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (t0));
+  do { ev_poll ();  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (now)); } while (!s->bulk_done[k] && now - t0 < 2 * freq);
   if (!s->bulk_done[k]) { printf ("usb: bulk %s transfer of %u bytes timed out\n", in ? "in" : "out", len);  return -1; }
   int c = s->bulk_code[k];
   if (c == 1 || c == 13) return 0;                             // success or a short packet

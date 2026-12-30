@@ -291,7 +291,7 @@ static void rng200_init (void) {
   rng200[RNG_CTRL / 4] = rng200[RNG_CTRL / 4] | 1;               // enable
 }
 
-static u64 counter (void) { u64 c; __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (c)); return c; }
+static u64 counter (void) { u64 c; __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (c)); return c; }
 
 static int rng200_read (u8 *out, int max) {
   u64 freq;  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));

@@ -313,12 +313,17 @@ void arch_thread_exit (void) {
 }
 
 @
-the book's buffer cache initialization
+the book's buffer cache initialization. The 512 blocks of the book are enough for a shell. Firefox keeps its settings, its history and what it has loaded in
+databases, and reads the same few MByte of them again and again: with 512 blocks nearly every one of these accesses went to the disk. A machine with
+512 MByte or more gives 16 MByte to the cache.
 
 <<arch_thread.c: arch_buffer_init>>=
 void arch_buffer_init (void) {
-  memset (buffer_cache, 0, sizeof (buffer_cache));
-  for (int i = 0; i < BUFFER_CACHE_SIZE; i++) {
+  extern u64 arch_ram_frames (void);
+  int many = 16384;
+  u64 pa = arch_ram_frames () >= 512 * 256 ? alloc_frames_contig ((many * sizeof (struct buffer_entry) + PAGE_SIZE - 1) / PAGE_SIZE) : 0;
+  if (pa) { buffer_cache = KVA (pa);  buffer_cache_size = many; }
+  for (int i = 0; i < buffer_cache_size; i++) {
     buffer_cache[i].blockno = buffer_cache[i].dev = -1;
     buffer_cache[i].dirty = 0;
   }
@@ -743,7 +748,7 @@ static u64 build_linux_stack (byte *page, u64 base, u64 sp, int argc, u64 *ptrs)
   sp -= 16;                                              // sixteen random bytes
   u64 rnd_va = sp, t;
   if (random_get (page + (sp - base), 16) < 0) {         // no generator on this machine: the cycle counter is enough for a canary
-    __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (t));
+    __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (t));
     for (int i = 0; i < 16; i++) { t = t * 6364136223846793005UL + 1442695040888963407UL; page[sp - base + i] = t >> 56; }
   }
   u64 auxv[] = { AT_PHDR, elf_phdr_va, AT_PHENT, 56, AT_PHNUM, elf_phnum, AT_PAGESZ, PAGE, AT_RANDOM, rnd_va, AT_BASE, elf_interp_base, AT_ENTRY, elf_entry, 0, 0 };
@@ -1234,7 +1239,7 @@ static void thread_clear_tid (void) {
   if (a && user_to_phys (a, 1)) { *(int *) a = 0; futex_wake_address (a, 0x7fffffff); }
 }
 
-static unsigned long long counter_now (void) { unsigned long long c; __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (c)); return c; }
+static unsigned long long counter_now (void) { unsigned long long c; __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (c)); return c; }
 
 // the main thread ends the process once the other threads are gone
 static void main_thread_ends_process (context_t *r, int code) {
@@ -1647,20 +1652,13 @@ void *u_sbrk (int incr) {
 the idle system call: wait for the next interrupt ([[x86]]: sti; hlt; cli)
 
 <<arch_thread.c: arch_syscall_idle>>=
-// The idle process ([idle], what [[init]] turns into) calls [[idle]] in a loop, and [[arch_idle]] waits for the next interrupt: the timer, 10 ms away.
-// In the round robin that cost every other process a whole time slice per round: a process that sleeps for a disk request and is woken by the
-// interrupt of the SD card had to wait behind the idle process, about 30 ms per request on the Pi (the card needs less than 1 ms), and 4000
-// requests to import a few modules of Python made the web server take more than five minutes to start. So the idle process only waits when nobody else can run.
-static int others_ready (void) {
-  for (thread_id t = thread_table[0].next; t != 0; t = thread_table[t].next)
-    if (t > 1 && t != current_task && thread_table[t].state == TSTATE_READY) return 1;
-  return 0;
-}
+// The idle process ([idle], what [[init]] turns into) calls [[idle]] in a loop. On the x86 it runs when nobody else can. Here every CPU has an idle thread for
+// that, and in the round robin the process is only in the way. Waiting for the next interrupt in it cost every other process a time slice per round (about 30 ms
+// for each request to the SD card of the Pi). Giving the CPU away when others are ready was better, but the process stayed in the queue: next to the
+// many threads of Firefox, which run for a moment and sleep again, it came up 26000 times a second and took a tenth of the time. So it sleeps for one tick.
+extern int input_wait_tick (void);                       // linux_abi.c
 
-void arch_syscall_idle (context_t *r) {
-  if (others_ready ()) { arch_resign ();  return; }
-  arch_idle ();
-}
+void arch_syscall_idle (context_t *r) { input_wait_tick (); }
 
 @
 \section{Platform glue between the kernel code taken from ulix-book.nw (ulix-port.c)}

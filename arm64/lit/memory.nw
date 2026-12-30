@@ -1215,11 +1215,17 @@ void syscall_get_free_frames (context_t *r) {
 @
 timer tasks of the book that concern paging; called from the timer interrupt
 
+Counting has a price: every page whose access flag was cleared costs a fault when it is used the next time, and the fault takes the kernel lock. Firefox with its
+hundreds of MByte had tens of thousands of such faults a second, while nothing was ever paged out. So there is no counting when a lot of memory is in use
+(it would be expensive) \emph{and} a lot is free (it would be useless). A lot is 64 MByte, and for the free memory at least an eighth of the RAM: the swapper starts
+at a sixteenth, and then there must be numbers to choose by. A machine with 128 MByte or less counts all the time.
+
 <<arch_swap.c: arch_paging_timer_tasks>>=
 void arch_paging_timer_tasks (void) {
   if (!scheduler_is_active) return;
   if ((system_ticks % 10) == 0) {
-    arch_update_counters ();
+    long much = 64 * 256, unused = (long) arch_ram_frames () - frames_in_use;            // (frames of 4 KByte)
+    if (frames_in_use < much || unused < much || unused < (long) arch_ram_frames () / 8) arch_update_counters ();
     if (swapper_lock->bq.next) mutex_unlock (swapper_lock);
   }
   if ((system_ticks % 50) == 5) arch_rescale_counters ();

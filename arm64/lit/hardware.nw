@@ -952,7 +952,7 @@ struct percpu {
   int depth;                               // how often this CPU took the lock (nested exceptions)
   // for the diagnosis of a hang (smp_dump): where a CPU came into the kernel, since when it holds the lock, whether it is alive
   volatile u64 hb;                         // heartbeat: timer interrupts that this CPU has handled (stops when it is stuck with interrupts masked)
-  volatile u64 locked_at;                  // counter value (cntpct) when this CPU took the lock
+  volatile u64 locked_at;                  // counter value (cntvct) when this CPU took the lock
   volatile u64 entry_elr, entry_lr;        // where the exception that brought it into the kernel came from
   volatile u32 entry_kind;
   volatile int waiting;                    // it spins for the lock
@@ -990,7 +990,9 @@ static volatile int bkl_owner = -1;
 static inline u64 bkl_irq_off (void) { u64 d; __asm__ volatile ("mrs %0, daif; msr daifset, #2" : "=r" (d) :: "memory"); return d; }
 static inline void bkl_irq_back (u64 d) { __asm__ volatile ("msr daif, %0" :: "r" (d) : "memory"); }
 
-static inline u64 cnt_now (void) { u64 v; __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (v)); return v; }
+// All times are read from the virtual counter (cntvct). On the board it is the same as the physical one (cntpct), because start.S sets the offset to 0. In a virtual
+// machine on a Mac the physical one is not there: every reading leaves the machine and is answered by qemu, and bkl_lock reads it at every entry of the kernel.
+static inline u64 cnt_now (void) { u64 v; __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (v)); return v; }
 
 // A CPU that waits for the lock for more than two seconds says so once (the lock is held for microseconds): the other CPUs, their heartbeat, where
 // they came in and where the waiting CPU came from. Without it a frozen kernel on the real board says nothing. (Few reports, so the console is not flooded.)
@@ -1335,9 +1337,9 @@ void smp_start (void) {
       spin_table_release (plat_cpu_release (i), n);
     } else continue;                                   // no way to start this CPU
     u64 t0, now, freq;
-    __asm__ volatile ("mrs %0, cntpct_el0; mrs %1, cntfrq_el0" : "=r" (t0), "=r" (freq));
+    __asm__ volatile ("mrs %0, cntvct_el0; mrs %1, cntfrq_el0" : "=r" (t0), "=r" (freq));
     do {
-      __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
+      __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (now));
     } while (!pc[n].online && now - t0 < freq);        // up to one second
     if (pc[n].online) { printf ("SMP: CPU %d online (MPIDR 0x%lx)\n", n, m); ncpus_online++; n++; }
     else printf ("SMP: CPU %d did not start\n", n);
@@ -1385,8 +1387,8 @@ The complete file is put together from these parts:
 static inline void delay_us (u32 us) {
   u64 freq, start, now;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (start));
-  do __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now)); while ((now - start) * 1000000 / freq < us);
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (start));
+  do __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (now)); while ((now - start) * 1000000 / freq < us);
 }
 #endif
 

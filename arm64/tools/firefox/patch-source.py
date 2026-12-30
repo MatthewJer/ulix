@@ -163,6 +163,12 @@ put('media/libcubeb/src/cubeb_ulix.c', open(os.path.join(HERE, 'cubeb_ulix.c')).
 for name in ('mixer.h', 'mixcore.h'):
     put('media/libcubeb/src/' + name, open(os.path.join(HERE, '../../libc', name)).read())
 
+# --- a reload of the search engines that comes too early tries again, without any pause, until the first loading is done. Here that takes minutes, and the main thread
+# of the browser would do nothing else: once a second is enough ----------------------------------------------------------------------------------------------
+f = 'toolkit/components/search/SearchService.sys.mjs'
+change(f, '      Services.tm.idleDispatchToMainThread(() => {\n        if (!this.#maybeReloadDebounce) {', '      ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs").setTimeout(() => {\n        if (!this.#maybeReloadDebounce) {')
+change(f, '        this._maybeReloadEngines(changeReason).catch(console.error);\n      }, 10000);', '        this._maybeReloadEngines(changeReason).catch(console.error);\n      }, 1000);')
+
 # --- settings ----------------------------------------------------------------------------------------------------------------------------------------------
 # Ulix has no memory that is writable and executable at once. The process of a web page asks for some by default (the main process does not).
 f = 'modules/libpref/init/all.js'

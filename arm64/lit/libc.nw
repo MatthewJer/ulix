@@ -601,6 +601,8 @@ static int unmap_range (u64 va, u64 len) {                         // 0, or -1: 
   the kernel remembers the file (a table of 16 entries: address range, a duplicate of the file descriptor, offset, size); \texttt{msync} and \texttt{munmap} write the
   pages back, nothing else does, and a program that ends without \texttt{munmap} loses its changes. So a file is not a way for two programs to talk to each other here.
   Reading takes time, and other threads of the program go on meanwhile. So the whole range is marked as taken first ([[map_lazy]]): a second [[mmap]] must not find the same addresses free.
+  The C library loads a library in two steps: it maps the whole file, to get one range of addresses, and then maps each segment again over its part of that range (\texttt{MAP\_FIXED}).
+  The second mapping wants the pages that the first one has just read. So the old pages do not go before the new ones are there, but one by one: [[file_frame]] still finds them in memory.
 \end{itemize}
 
 <<linux_abi.c: memory>>=
@@ -691,6 +693,7 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
   int lazy = (flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED_);    // only addresses: the memory comes with the first access (page_fill)
   if (lazy && (prot & 7) && !(flags & MAP_NORESERVE) && len >> 12 > arch_ram_frames ()) return -LE_ENOMEM;       // this can never work: say so now
   u64 base;
+  int replace = 0;
   if (flags & MAP_FIXED_NOREPLACE) {
     if (!mmap_area (addr, len)) return -LE_EINVAL;
     if (!range_is_free (l0, addr, len)) return -LE_EEXIST;
@@ -698,7 +701,8 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
   } else if (flags & MAP_FIXED) {
     if (!mmap_area (addr, len)) return -LE_EINVAL;
     base = addr;
-    if (unmap_range (base, len) != 0) return -LE_ENOMEM;          // MAP_FIXED replaces what was there
+    replace = gfd >= 0 && !range_is_free (l0, base, len);         // MAP_FIXED replaces what was there: a file page by page, see above
+    if (!replace && unmap_range (base, len) != 0) return -LE_ENOMEM;
   } else if (addr && mmap_area (addr, len) && range_is_free (l0, addr, len)) base = addr;      // (the program wishes for this place, and it is free)
   else {
     base = find_free (l0, len, MMAP_LO, MMAP_HI);
@@ -714,7 +718,7 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     unmap_range (base, len);
     return -LE_ENOMEM;
   }
-  if (map_lazy (l0, base, base + len, 0) != 0) { unmap_range (base, len);  return -LE_ENOMEM; }      // taken: reading the file sleeps, and another thread may call mmap meanwhile
+  if (!replace && map_lazy (l0, base, base + len, 0) != 0) { unmap_range (base, len);  return -LE_ENOMEM; }      // taken: reading the file sleeps, and another thread may call mmap meanwhile
   long here = 0, size = 0;
   if (gfd >= 0) { here = u_lseek (gfd, 0, 1);  size = u_lseek (gfd, 0, 2);  u_lseek (gfd, here, 0); }       // (the position of the file belongs to the program: it is put back)
   for (u64 va = base; va < base + len; va += 4096) {
@@ -741,7 +745,7 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     if (gfd >= 0) u_lseek (gfd, here, 0);
     if (pa == 1) { unmap_range (base, len);  return -LE_EIO; }
     if (pa && (prot & PROT_EXEC)) sync_icache (KVA (pa), 4096);
-    if (!pa || map_page_in (l0, va, pa, pageflags) != 0) {
+    if (!pa || (replace && unmap_range (va, 4096) != 0) || map_page_in (l0, va, pa, pageflags) != 0) {
       printf ("[kernel] mmap: %s at page %lu of %lu (frames in use: %ld)\n", pa ? "cannot map" : "no free frame", (va - base) >> 12, len >> 12, frames_in_use);
       if (pa) free_frame (pa);
       unmap_range (base, len);                              // all or nothing
@@ -836,7 +840,7 @@ struct ts { long sec, nsec; };
 static unsigned long long counter_ns (void) {           // nanoseconds on the counter, without overflow
   unsigned long long freq, count;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
-  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (count));
+  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (count));
   return (count / freq) * 1000000000ULL + (count % freq) * 1000000000ULL / freq;
 }
 
