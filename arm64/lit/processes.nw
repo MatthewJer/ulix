@@ -1026,8 +1026,13 @@ static int u_execv_loading (char *filename, char *const argv[], memaddress *news
   address_spaces[current_as].memend   = image_end;      // the program break starts behind the image
   if (address_spaces[current_as].refcount > 1) smp_stop_others ();   // threads of this program on other CPUs must leave user mode first
   arch_swap_release_as (current_as);                     // the old program's pages in the swap file
-  asid_flush (current_as);                               // entries of the old program must not survive
-  arch_activate_as (current_as);
+  // Entries of the old program must not survive in the TLB. As long as the old tables are active, the CPU may read them at any time, even for an access that it only
+  // expects, and put the entries back. So the old tables go first (address space 1 has no user pages), then the entries, and then the new tables come. With the
+  // flush in front, a new program now and then found the stack of the old one and crashed with its first instructions.
+  addr_space_id as = current_as;
+  arch_activate_as (1);
+  asid_flush (as);
+  arch_activate_as (as);
   free_user_space (old);
   *newstack = sp;
   return (int)entry;

@@ -6,7 +6,7 @@ window is closed. The mouse belongs to the window after a click into it; ctrl+al
 import re, signal, socket, subprocess, sys, time
 
 kernel, disk = sys.argv[1:3]
-address = sys.argv[3] if len(sys.argv) > 3 else 'file:///firefox/p.html'
+address = sys.argv[3] if len(sys.argv) > 3 else 'file:///firefox/test-page.html'
 if not re.fullmatch(r'[\w:/.?=%~#@+,-]+', address, re.ASCII): sys.exit('this address cannot be typed into the shell of Ulix, which has no quotes')
 port = 47970
 serial = socket.create_server(('127.0.0.1', port))

@@ -658,7 +658,19 @@ static u64 file_frame (int gfd, long pos, long size, int share) {
   return share ? file_page_add (pa, device, ino, pos >> 12, changes) : pa;
 }
 
-static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off) {
+// May the pages of this file be read later, when they are needed? Then the file should not change under the program. The kernel does not forbid that (Linux does not, either), so
+// it is done only for the files of the system: they belong to root, and nobody else may write them. They change only when somebody installs another version.
+extern u64  lazy_file (int gfd, unsigned ino);                   // arch_swap.c
+extern int  lazy_mapping;                                        // so many threads are in linux_mmap (see lazy_files_sweep)
+extern void kill_hold_inc (void), kill_hold_dec (void);
+static u64 read_later (int gfd) {                                // what lazy_file says, 0: read it now
+  if ((gfd >> 8) != FS_MINIX || !mx_status[gfd & 0xff].int_inode) return 0;
+  struct int_minix2_inode *in = mx_status[gfd & 0xff].int_inode;
+  int of_system = in->i_uid == 0 && !(in->i_mode & 022);
+  return in->device == DEV_HDA && in->clean && of_system ? lazy_file (gfd, in->ino) : 0;
+}
+
+static long linux_mmap_inner (u64 addr, u64 len, int prot, int flags, int fd, long off) {
   u64 l0 = arch_as_l0 (current_as), flagbits = prot_flags (prot);
   if (!len) return -LE_EINVAL;
   if (len > USER_END - USER_BIG) return -LE_ENOMEM;               // more than the whole range: Linux says ENOMEM (malloc of a huge size relies on it)
@@ -694,6 +706,7 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
   if (lazy && (prot & 7) && !(flags & MAP_NORESERVE) && len >> 12 > arch_ram_frames ()) return -LE_ENOMEM;       // this can never work: say so now
   u64 base;
   int replace = 0;
+  u64 later = gfd >= 0 && !((flags & MAP_SHARED_) && (prot & PROT_WRITE)) ? read_later (gfd) : 0;
   if (flags & MAP_FIXED_NOREPLACE) {
     if (!mmap_area (addr, len)) return -LE_EINVAL;
     if (!range_is_free (l0, addr, len)) return -LE_EEXIST;
@@ -701,7 +714,7 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
   } else if (flags & MAP_FIXED) {
     if (!mmap_area (addr, len)) return -LE_EINVAL;
     base = addr;
-    replace = gfd >= 0 && !range_is_free (l0, base, len);         // MAP_FIXED replaces what was there: a file page by page, see above
+    replace = gfd >= 0 && !later && !range_is_free (l0, base, len);         // MAP_FIXED replaces what was there: a file page by page, see above
     if (!replace && unmap_range (base, len) != 0) return -LE_ENOMEM;
   } else if (addr && mmap_area (addr, len) && range_is_free (l0, addr, len)) base = addr;      // (the program wishes for this place, and it is free)
   else {
@@ -741,6 +754,11 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
       continue;
     }
     long pos = off + (long) (va - base);
+    if (later) {                                                  // no frame: the entry says which page of which file belongs here (behind the end of the file: zeros)
+      u64 fl = pos < size ? pageflags : flagbits;
+      if (map_page_in (l0, va, pos < size ? later + pos : 0, (fl & ~PTE_VALID) | PTE_LAZY) != 0) { unmap_range (base, len);  return -LE_ENOMEM; }
+      continue;
+    }
     u64 pa = gfd >= 0 && pos < size ? file_frame (gfd, pos, size, !write_back) : alloc_frame_try ();      // (zeroed; swaps a page out if the RAM is full)
     if (gfd >= 0) u_lseek (gfd, here, 0);
     if (pa == 1) { unmap_range (base, len);  return -LE_EIO; }
@@ -756,6 +774,15 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     for (int i = 0; i < 16; i++)
       if (!fmaps[i].used) { fmaps[i] = (struct fmap) { 1, u_reopen (gfd), current_as, base, len, off, size };  break; }
   return base;
+}
+
+static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off) {
+  kill_hold_inc ();                                               // (a signal must not end the thread before it has counted down)
+  lazy_mapping++;
+  long r = linux_mmap_inner (addr, len, prot, flags, fd, off);
+  lazy_mapping--;
+  kill_hold_dec ();
+  return r;
 }
 
 static long linux_msync (u64 addr, u64 len) {
@@ -789,7 +816,11 @@ static long linux_mprotect (u64 addr, u64 len, int prot) {
   for (u64 va = addr; va < addr + len; va += step) {
     u64 *e = range_entry (l0, va, addr + len, &step);
     if (!e || !*e) return -LE_ENOMEM;                             // (another thread unmapped it meanwhile)
-    if (*e & PTE_LAZY) { *e = (flagbits & ~PTE_VALID) | PTE_LAZY;  continue; }        // no frame yet: it gets one with the first access that is allowed
+    if (*e & PTE_LAZY) {                                          // no frame yet: it gets one with the first access that is allowed
+      u64 of_file = *e & PTE_ADDR, copy = of_file && !(flagbits & PTE_RO) ? PTE_RO | PTE_COW : 0;      // (a page of a file: the first write makes a copy)
+      *e = (flagbits & ~PTE_VALID) | PTE_LAZY | of_file | copy | (of_file ? *e & PTE_SEALED : 0);
+      continue;
+    }
     if (!(*e & PTE_VALID) && page_in (current_as, va >> 12) != 0) return -LE_ENOMEM;
     e = pte_of (l0, va);
     u64 old = *e, pa = old & PTE_ADDR, ne = pa | flagbits | (old & (PTE_SHARED | PTE_SEALED));

@@ -171,8 +171,10 @@ change(f, '        this._maybeReloadEngines(changeReason).catch(console.error);\
 
 # --- settings ----------------------------------------------------------------------------------------------------------------------------------------------
 # Ulix has no memory that is writable and executable at once. The process of a web page asks for some by default (the main process does not).
+# Firefox keeps three processes ready for the next web pages. It means to keep only one on a computer with 4 GByte or less, but the product 4096 * 1024 * 1024 does not fit
+# into its 32 bits, so that never happens. One is enough: when a page takes it, the next one is started.
 f = 'modules/libpref/init/all.js'
-texts[f] = open(os.path.join(ORIG, f)).read() + '\n#ifdef MOZ_WIDGET_ULIX\npref("javascript.options.content_process_write_protect_code", true);\n#endif\n'
+texts[f] = open(os.path.join(ORIG, f)).read() + '\n#ifdef MOZ_WIDGET_ULIX\npref("javascript.options.content_process_write_protect_code", true);\npref("dom.ipc.processPrelaunch.fission.number", 1);\n#endif\n'
 
 for name, text in texts.items():
     put(name, text)

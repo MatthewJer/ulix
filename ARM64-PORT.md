@@ -2250,7 +2250,7 @@ Left out on purpose: WebRTC, crash reporter, sandbox, updater, accessibility, jo
 | the idle process was woken 26000 times a second | it sleeps for a tick |
 | `cntpct_el0` traps to qemu on a Mac's own processor, 8 microseconds for each `clock_gettime` | `cntvct_el0`; on the board both are the same |
 
-Still slow: mapping reads the whole library at once and in small requests; interrupts of the disk go to the first processor only. The board has not been measured.
+Still slow: interrupts of the disk go to the first processor only. (Mapping a library read all of it at once; section 97.10.) The board has not been measured.
 
 **What the videos needed:**
 
@@ -2264,8 +2264,35 @@ Still slow: mapping reads the whole library at once and in small requests; inter
 **Known faults, not cleared up:**
 
 - The player of Wikimedia Commons plays its film without sound: Firefox does not open a stream there. The same file on a page of our own has sound.
-- Once in about 80 starts of the machine a program was killed at its start (`EC=0x24`, `FAR=0x6474e551`, `ELR=0x409174`, process 14), and no login prompt came. The address is the number of a program header (`PT_GNU_STACK`), so a pointer in the C library's start code was wrong. It did not happen again in 57 starts with the same kernel and 12 with the older one; whether the older one has the fault is not known.
+- Once in about 80 starts of the machine a program was killed at its start (`EC=0x24`, `FAR=0x6474e551`, `ELR=0x409174`, process 14), and no login prompt came. The address is the number of a program header (`PT_GNU_STACK`), so a pointer in the C library's start code was wrong. It did not happen again in 57 starts with the same kernel and 12 with the older one; whether the older one has the fault is not known. Probably this was the fault in `exec` that section 97.10 describes; there is no proof.
 
 In qemu a page is there 18 seconds after the machine is switched on.
 
 **Tests** with this state: the kernel tests (64 and 128 MByte; the disk was examined afterwards), the stress test (90 seconds, 4 CPUs, 128 MByte), `share`, `libc`, `shell`, `files`, `bigfile`, `socket`, `mixer`, `daemon` and `window_test.py` passed. `make verify` stops the machine after 45 seconds, too early for the emulated processor when the Mac is slow, and then reports a swap file in the middle of a change; with enough time the disk was clean. The card image with Firefox (`make sd-pi.img DISK=firefox.img`, 1 GByte) boots to the login on qemu's `raspi4b`, and `firefox --version` answers there; a page is too much for that emulated machine. `make pcheck` was not run.
+
+### 97.10 Less memory, a faster start
+
+Firefox with an almost empty page took about 690 MByte, and the user's board has less than 4 GByte. No leak was found: the desktop does not grow, eight terminal windows give their memory back, and after the end of Firefox all but 0.2 MByte is free again. Firefox is just big. What changed, without taking a feature away:
+
+| | |
+| --- | --- |
+| **Pages of program files are read when they are needed** (`file_fill` in `lit/memory.nw`, `read_later` in `lit/libc.nw`) | `mmap` of a library reads nothing. The entry of the page table says which page of which file belongs there, the first access reads it with its neighbours (64 KByte). Only for files that belong to root and that nobody else may write, since the contents must not change under the program |
+| **The same pages go first when memory is short** (`drop_file_pages`) | they are on the disk already, so nothing is written and the swap file may even be full (before, a full swap file meant "out of memory"). One round through the page tables frees many frames; before, every single frame cost a search through the tables of all programs |
+| **One spare process of Firefox, not three** (`patch-source.py`) | Firefox wants to keep only one on a computer with 4 GByte or less, but its product 4096 * 1024 * 1024 does not fit into 32 bits |
+| **A fault in `exec`** (`lit/processes.nw`, "Entries of the old program") | the TLB was flushed while the old page tables were still active, so the processor could read old entries again. A new program then found the stack of the old one and crashed with its first instructions. Seen once, in the dynamic linker, in a process of Firefox; not in the starts after the change |
+
+Measured in qemu with 3 GByte (memory in use about 80 to 90 seconds after the start; the times are from two runs in both orders):
+
+| | before | now |
+| --- | --- | --- |
+| page without contents: memory | 690 MByte | 532 MByte |
+| the same page is there after | 22 s | 10 s |
+| page of a YouTube video (the cookie dialog, no film): memory | about 920 MByte | about 850 MByte |
+
+With 1 GByte the YouTube page (again without a film) leaves about 200 MByte free. With 512 MByte Firefox starts and shows a page. The shell answers in a second or less; before `drop_file_pages` it took two to three seconds, and 11 MByte were free instead of 35 to 88.
+
+What is left is mostly Firefox's own data, which no file has. For a board with 1 GByte the next steps would be compressed pages in memory (LZ4) and a swap file of more than 64 MByte. The board has not been measured.
+
+**Tests** with this state: `window_test.py`, `libc`, `share`, `files`, `bigfile`, the stress test and the kernel tests with 64 and 128 MByte passed, the disks were clean. One of four runs with 128 MByte failed in `sigtest` ("the handler ran several times"): the parent sends its 30 signals without waiting for the child, and on a slowed-down computer the child may not run in between often enough. `make pcheck` was not run.
+
+The card image with Firefox boots to the login on qemu's `raspi4b`; `firefox --version` and `sharetest` pass there. A video of 560x320 with sound plays on a machine with 1 GByte, about 500 MByte stay free. Its speed could not be judged: the Mac was busy with other work, and the film ran much too slowly with the old and the new kernel alike.

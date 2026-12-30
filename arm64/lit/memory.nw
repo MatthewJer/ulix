@@ -392,6 +392,8 @@ u64 file_page_add (u64 pa, int device, unsigned ino, unsigned page, unsigned cha
   return pa;
 }
 
+u64 file_page_of (u64 pa) { return plat_is_ram (pa, PAGE_SIZE) ? frames[FRAME (pa)].file_page : 0; }
+
 void file_page_forget (u64 pa) {            // from now on the frame is an ordinary one
   if (!plat_is_ram (pa, PAGE_SIZE) || !frames[FRAME (pa)].file_page) return;
   unsigned *n = file_page_chain (frames[FRAME (pa)].file_page);
@@ -475,7 +477,7 @@ int map_lazy (u64 l0_pa, u64 va, u64 end, u64 flags) {      // 0, or -1: no memo
     while (lvl < 3 && ((1UL @<< (39 - 9 * lvl)) > size || (va & ((1UL @<< (39 - 9 * lvl)) - 1)) || end - va < (1UL @<< (39 - 9 * lvl)))) lvl++;
     u64 *e = walk_level (KVA (l0_pa), va, 1, lvl);
     if (!e || *e) return -1;
-    *e = (flags & ~(PTE_VALID | PTE_ADDR)) | PTE_LAZY;
+    *e = (flags & ~PTE_VALID) | PTE_LAZY;                 // (a page of a file keeps its number, see page_fill)
     va += 1UL @<< (39 - 9 * lvl);
   }
   return 0;
@@ -701,6 +703,8 @@ extern int  asid_16bit;
 extern long frames_in_use;
 extern u64  arch_ram_frames (void);
 
+static int file_page_drop (u64 *e, addr_space_id as, u64 va);   // section "Pages of a file that nobody has read yet"
+
 unsigned int mmu_p (addr_space_id id, unsigned int pageno) { return (unsigned int)-1; }        // the book's swap functions call it when no frame number is given
 
 static void flush_page (addr_space_id as, u64 va) {
@@ -872,6 +876,7 @@ int page_out (int as, int pageno) {
   u64 *e = pte_of (l0, va);
   if (!e || !(*e & PTE_VALID)) return -1;                  // fail: page not found
   u64 pa = *e & PTE_ADDR;
+  if (file_page_drop (e, as, va)) return 0;                          // (nothing to write)
   if (frame_refcount (pa) < 1 || (*e & PTE_SHARED)) return -1;       // not a page of the RAM, or a shared mapping (its frame has to stay where it is)
   // The swap file grows with the pages written to it (the disk is small).  It must not take the whole disk: ordinary files
   // need room, too.  A page that already owns a block of the file is written over it and needs nothing.
@@ -1026,6 +1031,134 @@ int page_fill (u64 l0, u64 va) {                            // 1: the page has i
   return e && (*e & PTE_VALID);                             // (another thread was faster, or there is no memory)
 }
 
+@
+\paragraph{Pages of a file that nobody has read yet.} The library of Firefox has 200~MByte, and a start uses less than half of them. So the mapping of a program file (which files these are, decides
+[[linux_mmap]]) reads nothing. Its entries have [[PTE_LAZY]], too, and in the place where the address of the frame would stand they say what belongs here: the number of the file in the table
+[[lazy_files]] (upper bits) and the number of the page in the file (lower 20 bits). An entry with zero there is a page of zeros, as above.
+
+The first access reads not only the one page but the 16 pages of the 64~KByte around it, as far as they belong to the same mapping: a program that needs one page of a library soon needs its neighbours,
+and the SD card needs about as long for 64~KByte as for 4. Pages that another program has in memory already cost no access to the disk at all.
+
+It works in the other direction, too. When memory gets short, a page of such a file need not be written to the swap file: the disk has it already, and nobody could change it in memory (the first write to a
+private mapping makes a copy, which is an ordinary page). [[file_page_drop]] turns the entry back into the promise, and the frame is free at once.
+
+The table keeps every file open, so that the contents stay even if somebody deletes the file. Nobody counts how many entries of page tables use a file. When the table is full, [[lazy_files_sweep]] looks through
+the page tables of all programs and closes the files that are not mentioned any more.
+
+<<arch_swap.c: USER_STACK_TOP>>=
+#define LAZY_FILES   64
+#define LAZY_PAGE(e) ((unsigned) ((e) >> 12) & 0xfffff)
+#define LAZY_FILE(e) ((unsigned) (((e) & PTE_ADDR) >> 32))
+#define AROUND       16                                     // so many pages are read together
+extern u64  file_page_find (int device, unsigned ino, unsigned page), file_page_add (u64 pa, int device, unsigned ino, unsigned page, unsigned changes);
+extern unsigned file_page_changes (unsigned ino);
+extern u64  file_page_of (u64 pa);                          // the device, the inode and the page as one number, 0: the frame is no page of a file
+extern long minix_read (unsigned ino, unsigned offset, void *buf, unsigned len);
+extern void kill_hold_inc (void), kill_hold_dec (void);
+
+static struct { int gfd;  unsigned ino; } lazy_files[LAZY_FILES];       // number 0 is not used. All files are on the root disk (minix_read reads no other)
+
+static void lazy_files_mark (u64 table_pa, int lvl, char *used) {
+  u64 *t = KVA (table_pa);
+  for (int i = 0; i < 512; i++) {
+    if (lvl < 3 && (t[i] & PTE_VALID)) lazy_files_mark (t[i] & PTE_ADDR, lvl + 1, used);
+    else if (t[i] & PTE_LAZY) used[LAZY_FILE (t[i]) % LAZY_FILES] = 1;
+  }
+}
+
+int lazy_mapping = 0;                                       // so many threads are in linux_mmap: they may have asked for a file and not made the entries yet
+
+static void lazy_files_sweep (void) {
+  if (lazy_mapping > 1) return;                             // (not now: the caller reads its file at once)
+  char used[LAZY_FILES];
+  memset (used, 0, sizeof used);
+  for (int as = 2; as < MAX_ADDR_SPACES; as++)
+    if (address_spaces[as].status != AS_FREE && arch_as_l0 (as)) lazy_files_mark (arch_as_l0 (as), 0, used);
+  for (int i = 1; i < LAZY_FILES; i++)
+    if (lazy_files[i].ino && !used[i]) { int gfd = lazy_files[i].gfd;  lazy_files[i].ino = 0;  u_close (gfd); }
+}
+
+u64 lazy_file (int gfd, unsigned ino) {                     // what the entry of page 0 of the file has to say (add the number of the page * 4096), 0: the table is full
+  extern int u_reopen (int gfd);
+  for (int tries = 0; tries < 2; tries++) {
+    int place = 0;
+    for (int i = 1; i < LAZY_FILES; i++) {
+      if (lazy_files[i].ino == ino) return (u64) i @<< 32;
+      if (!lazy_files[i].ino && !place) place = i;
+    }
+    if (place) {
+      int own = u_reopen (gfd);
+      if (own < 0) return 0;
+      if (lazy_files[place].ino) { u_close (own);  continue; }           // (another program was faster while we opened it)
+      lazy_files[place].gfd = own;  lazy_files[place].ino = ino;
+      return (u64) place @<< 32;
+    }
+    lazy_files_sweep ();
+  }
+  return 0;
+}
+
+static void lazy_enter (u64 *e, u64 pa) {                   // the frame pa is what the entry has promised
+  if (!(*e & PTE_UXN)) sync_icache (KVA (pa), PAGE);
+  *e = pa | (*e & ~(PTE_ADDR | PTE_LAZY)) | PTE_VALID | PTE_AF;
+}
+
+static u64 *lazy_neighbour (u64 l0, u64 va, u64 want, int i, int here) {        // the entry i pages after the first of the group, if it belongs to the same mapping and is empty
+  u64 *e = pte_of (l0, va + (i - here) * PAGE);
+  return e && (*e & PTE_LAZY) && (*e & PTE_AP_USER) && (*e & PTE_ADDR) == want + (i - here) * PAGE ? e : 0;
+}
+
+static int file_fill (u64 l0, u64 va, u64 want) {           // want: what the entry of va says. 1: repeat the access
+  static unsigned char group[AROUND * PAGE] __attribute__ ((aligned (64)));
+  static lock group_lock = NULL;
+  unsigned ino = lazy_files[LAZY_FILE (want)].ino;
+  int here = va / PAGE % AROUND, first = -1, last = -1, ok = 1;
+  va &= ~(PAGE - 1);
+  if (here > (int) LAZY_PAGE (want)) here = LAZY_PAGE (want);                   // (the file begins here)
+  for (int i = 0; i < AROUND; i++) {
+    u64 *e = lazy_neighbour (l0, va, want, i, here), pa;
+    if (!e) continue;
+    if ((pa = file_page_find (DEV_HDA, ino, LAZY_PAGE (*e)))) lazy_enter (e, pa);
+    else { if (first < 0) first = i;  last = i; }
+  }
+  if (lazy_neighbour (l0, va, want, here, here)) {
+    kill_hold_inc ();
+    if (!group_lock) group_lock = get_new_lock ("file pages");
+    mutex_lock (group_lock);
+      unsigned changes = file_page_changes (ino), start = LAZY_PAGE (want) - here + first;
+      long bytes = (last - first + 1) * PAGE, got = minix_read (ino, start * PAGE, group, bytes);
+      if (got < 0) ok = 0;
+      else memset (group + got, 0, bytes - got);                                // (behind the end of the file)
+      for (int i = first; ok && i <= last; i++) {
+        if (!lazy_neighbour (l0, va, want, i, here)) continue;
+        u64 pa = alloc_frame_try ();                                            // (may wait: look at the entry again)
+        if (!pa) { ok = i > here;  break; }
+        memcpy (KVA (pa), group + (i - first) * PAGE, PAGE);
+        pa = file_page_add (pa, DEV_HDA, ino, start + i - first, changes);
+        u64 *e = lazy_neighbour (l0, va, want, i, here);
+        if (e) lazy_enter (e, pa);
+        else free_frame (pa);
+      }
+    mutex_unlock (group_lock);
+    kill_hold_dec ();
+  }
+  __asm__ volatile ("dsb ishst; isb");
+  return ok;
+}
+
+static int file_page_drop (u64 *e, addr_space_id as, u64 va) {                  // 1: the page is only a promise again
+  u64 pa = *e & PTE_ADDR, name = file_page_of (pa);
+  if (!name || !(*e & PTE_RO) || name >> 52 != DEV_HDA) return 0;
+  for (int i = 1; i < LAZY_FILES; i++)
+    if (lazy_files[i].ino == (unsigned) (name >> 20)) {
+      *e = (*e & ~(PTE_ADDR | PTE_VALID)) | PTE_LAZY | (u64) i @<< 32 | (name & 0xfffff) @<< 12;
+      flush_page (as, va);
+      free_frame (pa);
+      return 1;
+    }
+  return 0;
+}
+
 static int arch_user_fault_inner (u64 va);                                                  // DBG-HTTP
 
 int arch_user_fault (u64 va) {                                                              // DBG-HTTP
@@ -1042,7 +1175,10 @@ static int arch_user_fault_inner (u64 va) {                                     
   u64 l0 = arch_as_l0 (current_as);
   if (!l0) return 0;
   u64 *e = pte_of (l0, va);
-  if (e && (*e & PTE_LAZY)) return (*e & PTE_AP_USER) ? page_fill (l0, va) : 0;
+  if (e && (*e & PTE_LAZY)) {
+    if (!(*e & PTE_AP_USER)) return 0;
+    return *e & PTE_ADDR ? file_fill (l0, va, *e & PTE_ADDR) : page_fill (l0, va);
+  }
   if (!e || (!(*e & PTE_VALID) && !(*e & PTE_SWAPPED))) return grow_stack (l0, va);
   if (!(*e & PTE_VALID)) return page_in (current_as, va >> 12) == 0;
   if (!(*e & PTE_AF)) *e |= PTE_AF;
@@ -1155,12 +1291,48 @@ int arch_evict_one (void) {
   kill_hold_dec ();
   return r;
 }
+
+// The cheapest way to free memory: pages of program files, which are on the disk already (see "Pages of a file that nobody has read yet"). The loop goes round the
+// address spaces like the hand of a clock. A page that was used since the last round loses its access flag and gets a second chance; one that was not goes. A frame
+// that several programs share is free when the last of them has given it up. One call frees many frames, since looking through the tables costs more than the rest,
+// and it needs no room in the swap file.
+#define DROP_ENOUGH 64
+static void drop_walk (u64 table_pa, int lvl, u64 prefix, addr_space_id as, int *freed, int *used) {
+  u64 *t = KVA (table_pa);
+  for (int i = 0; i < 512; i++) {
+    u64 va = prefix | ((u64)i @<< (39 - 9 * lvl));
+    if (!(t[i] & PTE_VALID)) continue;
+    if (lvl < 3) { drop_walk (t[i] & PTE_ADDR, lvl + 1, va, as, freed, used);  continue; }
+    if (!(t[i] & PTE_RO) || !file_page_of (t[i] & PTE_ADDR)) continue;
+    if (t[i] & PTE_AF) { t[i] &= ~PTE_AF;  (*used)++;  continue; }
+    int last = frame_refcount (t[i] & PTE_ADDR) == 1;
+    if (file_page_drop (&t[i], as, va)) *freed += last;
+  }
+}
+
+static int drop_file_pages (void) {                        // how many frames are free now
+  static addr_space_id hand = 2;
+  static int rest = 0;                                     // so many calls do nothing, because the last round was not worth its time
+  int freed = 0;
+  if (rest > 0 && !swap_full) { rest--;  return 0; }
+  for (int n = 0; n < 2 * MAX_ADDR_SPACES && freed < DROP_ENOUGH; n++) {
+    int used = 0;
+    if (++hand >= MAX_ADDR_SPACES) hand = 2;
+    if (address_spaces[hand].status != AS_USED || !arch_as_l0 (hand) || hand == evict_protected) continue;
+    drop_walk (arch_as_l0 (hand), 0, 0, hand, &freed, &used);
+    if (used) flush_as (hand);                             // (or the CPUs would not notice the next access)
+  }
+  rest = freed < DROP_ENOUGH ? DROP_ENOUGH : 0;
+  return freed;
+}
+
 static int arch_evict_one_inner (void) {
   static thread_id owner = 0;
   if (swap_fd == -1 || !paging_lock || owner == current_task) return -1;
   if (current_task > 1) mutex_lock (paging_lock);
   else if (!mutex_try_lock (paging_lock)) return -1;
   owner = current_task;
+  if (drop_file_pages () > 0) { owner = 0;  mutex_unlock (paging_lock);  return 0; }
   if (swap_full) { owner = 0;  mutex_unlock (paging_lock);  return -1; }      // no room: nothing can be swapped out
   addr_space_id pick_as = -1;
   int pick_pageno = -1, themin = 0, r = -1;
