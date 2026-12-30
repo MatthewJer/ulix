@@ -81,7 +81,7 @@ try:
     s.expect(PROMPT, 'shell prompt')
     s.pump(3)
     # (program, number of checks it must have run; None: the program says it on its last line)
-    for prog, count in (('/musl/libctest', None), ('/musl/filetest', 49), ('/musl/localetest', 15), ('/musl/threadtest', 21)):
+    for prog, count in (('/musl/libctest', None), ('/musl/filetest', 49), ('/musl/localetest', 15), ('/musl/threadtest', 22)):
         s.send(prog + '\r')
         out = s.expect(PROMPT, '%s ran and the prompt is back' % prog, int(os.environ.get('LIBC_TIMEOUT', 300)))
         print(out[-8000:])

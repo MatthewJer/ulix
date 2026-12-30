@@ -559,10 +559,13 @@ static u64 *range_entry (u64 l0, u64 va, u64 end, u64 *step) {
 }
 
 // the highest free place for len bytes between lo and hi (the search goes downwards), 0 if there is none
+// (a browser has 200,000 pages here and calls mmap 250 times a second: one walk through all levels for each page took 3 ms per call)
 static u64 find_free (u64 l0, u64 len, u64 lo, u64 hi) {
   u64 end = hi, va = hi, size;                                     // [va, end) is free
   while (va > lo) {
-    u64 used = *entry_of (l0, va - 1, &size) != 0, start = (va - 1) & ~(size - 1);
+    u64 *e = entry_of (l0, va - 1, &size), start = (va - 1) & ~(size - 1);
+    int used = *e != 0;
+    while (((u64) e & 4095) && start > lo && (used || end - start < len) && (e[-1] != 0) == used && (size == 4096 || !(e[-1] & PTE_VALID))) { e--;  start -= size; }     // the neighbours in the same table
     va = start > lo ? start : lo;
     if (used) end = va;
     else if (end - va >= len) return end - len;
@@ -597,6 +600,7 @@ static int unmap_range (u64 va, u64 len) {                         // 0, or -1: 
   and \texttt{mprotect} does not add it ([[PTE_SEALED]]). For a shared mapping that may be written, every program has its own pages:
   the kernel remembers the file (a table of 16 entries: address range, a duplicate of the file descriptor, offset, size); \texttt{msync} and \texttt{munmap} write the
   pages back, nothing else does, and a program that ends without \texttt{munmap} loses its changes. So a file is not a way for two programs to talk to each other here.
+  Reading takes time, and other threads of the program go on meanwhile. So the whole range is marked as taken first ([[map_lazy]]): a second [[mmap]] must not find the same addresses free.
 \end{itemize}
 
 <<linux_abi.c: memory>>=
@@ -710,36 +714,37 @@ static long linux_mmap (u64 addr, u64 len, int prot, int flags, int fd, long off
     unmap_range (base, len);
     return -LE_ENOMEM;
   }
+  if (map_lazy (l0, base, base + len, 0) != 0) { unmap_range (base, len);  return -LE_ENOMEM; }      // taken: reading the file sleeps, and another thread may call mmap meanwhile
   long here = 0, size = 0;
   if (gfd >= 0) { here = u_lseek (gfd, 0, 1);  size = u_lseek (gfd, 0, 2);  u_lseek (gfd, here, 0); }       // (the position of the file belongs to the program: it is put back)
   for (u64 va = base; va < base + len; va += 4096) {
     if (fbpa) {                                                   // not cached: what the program writes is on the screen
       pageflags = (pageflags & ~PTE_ATTR (7)) | PTE_ATTR (2);
-      if (map_page_in (l0, va, fbpa + (va - base), pageflags) != 0) { unmap_range (base, va - base);  return -LE_ENOMEM; }
+      if (map_page_in (l0, va, fbpa + (va - base), pageflags) != 0) { unmap_range (base, len);  return -LE_ENOMEM; }
       continue;
     }
     if (v3d_gfd >= 0) {
       u64 vp = v3d_frame (v3d_gfd, off + (va - base));
       get_frame (vp);                                             // (the mapping stays valid when the object is closed)
       pageflags = (pageflags & ~PTE_ATTR (7)) | PTE_ATTR (2);
-      if (map_page_in (l0, va, vp, pageflags) != 0) { free_frame (vp);  unmap_range (base, va - base);  return -LE_ENOMEM; }
+      if (map_page_in (l0, va, vp, pageflags) != 0) { free_frame (vp);  unmap_range (base, len);  return -LE_ENOMEM; }
       continue;
     }
     if (shm) {                                                    // the same frames in every process that maps the region: one reference more for each page
       u64 sp = ushm_frame (shm_gfd, (off >> 12) + ((va - base) >> 12));
       get_frame (sp);
-      if (map_page_in (l0, va, sp, pageflags) != 0) { free_frame (sp);  unmap_range (base, va - base);  return -LE_ENOMEM; }
+      if (map_page_in (l0, va, sp, pageflags) != 0) { free_frame (sp);  unmap_range (base, len);  return -LE_ENOMEM; }
       continue;
     }
     long pos = off + (long) (va - base);
     u64 pa = gfd >= 0 && pos < size ? file_frame (gfd, pos, size, !write_back) : alloc_frame_try ();      // (zeroed; swaps a page out if the RAM is full)
     if (gfd >= 0) u_lseek (gfd, here, 0);
-    if (pa == 1) { unmap_range (base, va - base);  return -LE_EIO; }
+    if (pa == 1) { unmap_range (base, len);  return -LE_EIO; }
     if (pa && (prot & PROT_EXEC)) sync_icache (KVA (pa), 4096);
     if (!pa || map_page_in (l0, va, pa, pageflags) != 0) {
       printf ("[kernel] mmap: %s at page %lu of %lu (frames in use: %ld)\n", pa ? "cannot map" : "no free frame", (va - base) >> 12, len >> 12, frames_in_use);
       if (pa) free_frame (pa);
-      unmap_range (base, va - base);                              // all or nothing
+      unmap_range (base, len);                              // all or nothing
       return -LE_ENOMEM;
     }
   }
@@ -3915,6 +3920,7 @@ static void on_usr2 (int sig) { char here; handler_local = &here; }
 
 static void *write_to_nowhere (void *arg) { *(volatile int *) arg = 1;  return 0; }
 static void *give_up (void *arg) { (void) arg;  abort (); }
+static void *read_for_ever (void *arg) { char c;  return (void *) read (*(int *) arg, &c, 1); }
 
 int main (void) {
   pthread_t t, ts[4];
@@ -4040,6 +4046,13 @@ int main (void) {
   }
   int status = 0;
   CHECK (waitpid (pid, &status, 0) == pid && WIFEXITED (status) && WEXITSTATUS (status) == 7, "exit (7) while a second thread loops: the process ends, waitpid sees 7");
+
+  // the same with a thread that sleeps in read on an empty pipe: it has to be woken, or the end takes two seconds and looks like a kill
+  int ends[2];
+  long started = now_ms ();
+  if (pipe (ends) == 0 && (pid = fork ()) == 0) { pthread_create (&t, 0, read_for_ever, &ends[0]);  nap (50);  exit (7); }
+  CHECK (waitpid (pid, &status, 0) == pid && WIFEXITED (status) && WEXITSTATUS (status) == 7 && now_ms () - started < 1000, "exit (7) while a second thread sleeps in a pipe: the same, and at once");
+  close (ends[0]);  close (ends[1]);
 
   // a thread that makes a mistake ends the whole program, also when the main thread waits for it
   if ((pid = fork ()) == 0) { pthread_create (&t, 0, write_to_nowhere, 0);  pthread_join (t, 0);  exit (0); }

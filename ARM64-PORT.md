@@ -2066,7 +2066,7 @@ If a device is refused, the message of `btsetup` and the lines of `btsetup -i` (
 
 ## 97. Towards Firefox (branch `m5-bluetooth`; chapters `lit/firefox.nw`, `lit/film.nw`, `lit/links.nw`; milestone M9)
 
-The goal is the full Firefox, with add-ons and films from YouTube. **It does not run, and it is not close.** This section says what is missing, in the order in which it is needed, and what exists now.
+The goal is the full Firefox, with add-ons and films from YouTube. **In qemu it runs in a window, with pages, films and sound from the internet. Add-ons have not been tried, YouTube asks for a login, and nothing of it has run on a Pi.** This section says what was missing, in the order in which it is needed, and what exists now.
 
 ### 97.1 What Firefox needs
 
@@ -2081,11 +2081,11 @@ The goal is the full Firefox, with add-ons and films from YouTube. **It does not
 | dynamic linking (`dlopen`) | **works** with a small library (97.2) | done in the kernel |
 | files larger than 64 MByte: `libxul.so` is bigger | **works**: up to 2 GByte (97.2) | done |
 | one copy of a library for all processes | **works**: five processes with the same 8 MByte take 8.5 MByte together (97.2) | done |
-| Rust with its standard library for Ulix (#108) | **works** for the Rust parts of the JavaScript engine, with the target `aarch64-unknown-linux-musl` (97.8) | done for the engine |
+| Rust with its standard library for Ulix (#108) | **works** for the whole browser, with the target `aarch64-unknown-linux-musl` (97.8) | done |
 | the JavaScript engine | **works** as a program of its own (97.8) | done in qemu |
 | musl: upstream supports glibc only; distributions with musl carry patches | missing | medium |
-| a window back end ("widget") for `winsrv`, fonts (fontconfig, FreeType, HarfBuzz), clipboard, input | missing | very large. The other way, GTK with Wayland, needs all of GTK and a compositor |
-| the build itself: Firefox configured for a system it does not know | the browser runs in a window of the desktop and shows pages from the disk, in qemu (97.9) | the network and everything after it |
+| a window back end ("widget") for `winsrv`, fonts (fontconfig, FreeType, HarfBuzz), clipboard, input | window, fonts and input **work** in qemu (97.9); clipboard, dragging and file dialogs are missing | medium |
+| the build itself: Firefox configured for a system it does not know | the browser runs in a window of the desktop and shows pages from the disk and the internet, videos and sound, in qemu (97.9) | add-ons, YouTube, the board |
 | memory: a Pi 4B with less than 4 GByte, several processes | open | the page of YouTube alone may need more than 1 GByte |
 
 Add-ons are JavaScript programs that use the inside of Firefox (WebExtensions). They work in Firefox and nowhere else, so they come at the very end and no smaller browser is a step towards them.
@@ -2190,7 +2190,7 @@ The whole collection has been run once (qemu, 9 machines): 8618 tests, 8319 pass
 - Two tests expect something else than Ulix: `math-fdlibm-sincostan` wants the C library to compute differently from Mozilla's fdlibm (musl is fdlibm), `check-splay` depends on the speed of the machine. Two tests need the time zone of Mozilla's runner (`TZ=PST8PDT`), which `jitrun` now sets. `bug690933` and `bug-1263355-33` are not explained.
 - Several machines reported a processor that waited more than 2 s for the kernel lock. Not explained; the host was heavily loaded.
 
-### 97.9 The browser around the engine (work in progress: a window with pages from the disk)
+### 97.9 The browser around the engine (work in progress: a window with pages from the internet, video and sound)
 
 Firefox knows GTK as its only window system on Unix, and GTK needs about a dozen libraries and an X or Wayland server. Ulix has a window server of its own, so Firefox gets a window system of its own, `ulix`. The submodule is not touched: `tools/firefox/prepare-source.sh` copies it to `host-tools/firefox-src` (5 GByte) and `patch-source.py` changes the copy. Every change names the text it replaces, so a new version of Firefox stops the script instead of building something half right. Our own files are in `tools/firefox/widget-ulix`: the event loop (a pipe, the socket of the window server and `poll`), the windows, colours and sizes, and the graphics platform (fonts are files in `/usr/share/fonts`, read by Firefox' FreeType as on Android; everything is drawn by the processor). `tools/firefox/configure-browser.sh` configures (default) or builds (`configure-browser.sh build -j4`).
 
@@ -2201,10 +2201,13 @@ Firefox knows GTK as its only window system on Unix, and GTK needs about a dozen
 | start without a screen (`--headless`) | done in qemu, with 3 GByte: a page from the disk with a script is loaded in a process of its own, drawn, and saved as a picture (`start_test.py`) |
 | windows, menus, keyboard and mouse through `winsrv` | done in qemu (`window_test.py`, and by hand): tabs, menus, context menu, typing, wheel, moving, changing the size, minimising, closing. The whole test takes 2 minutes and 20 seconds on a Mac's processor with a throttled qemu |
 | dragging inside Firefox (tabs, text) | not written: there is no drag service, so nothing happens |
-| sound, clipboard of the desktop, file dialogs | not written |
-| pages from the network | not tried: the test machine had no network card |
+| clipboard of the desktop, file dialogs | not written |
+| pages from the network | done in qemu, by hand: `http`, and `https` with example.com, the German Wikipedia, Wikimedia Commons and the start page of YouTube. Arabic and Chinese text appears as boxes: there is no font for it |
+| sound | done in qemu, by hand: `cubeb_ulix.c` connects Firefox to the mixer `mixd` (one thread for each stream). A tone of 440 Hz was recorded for 5 seconds without a gap |
+| video | done in qemu, by hand: WebM (VP9 with Opus) from the disk of the Mac and from the internet, also in pieces from a script (Media Source Extensions, the way of YouTube), with sound. For the speed see below |
 | end of the program | closing the window ends it properly. Before the correction below it took more than a minute, Firefox' own watchdog probably ended it then, and the shell said `Killed`; the run with `--screenshot`, where this was seen first, was not repeated |
-| add-ons, YouTube | need all of the above |
+| YouTube | the page loads, but the player asks for a login ("Sign in to confirm you're not a bot") before it plays anything. No video has been played there |
+| add-ons | not tried |
 
 The browser is the second program here with shared libraries: `ulix-clang` links them (`-shared`, or `ULIX_DYNAMIC=1` for a program), against musl's `libc.so`; each library contains the C++ library.
 
@@ -2234,3 +2237,22 @@ The title bar of the window server has no long dash and shows `?` in "Ulix — N
 Without a window nobody sees a message box; its text goes to the console.
 
 Left out on purpose: WebRTC, crash reporter, sandbox, updater, accessibility, joysticks (`udev`), netlink, DMA buffers.
+
+**Speed of videos.** The test machine was throttled on purpose (two processors in the background class of macOS), everything is decoded and drawn by the processor. A video of 560x320 lost 7 of 151 pictures in the best run and about 18 % in others. \
+"Big Buck Bunny" from the internet, with 60 pictures per second, lost about 90 % at 854x480 and 80 % at 426x240, and its sound had gaps of up to 0.9 and 0.4 seconds. The board has not been measured; it will hardly be faster.
+
+**What the videos needed:**
+
+| Firefox did | Ulix |
+| --- | --- |
+| crashed on every page with a video (`HalParent::RecvModifyWakeLock`) | our `nsAppShell` never called `hal::Init` |
+| two threads called `mmap` for files at the same time | both could get the same addresses, because reading the file lets others run: `linux_mmap` marks the whole range as taken first (test `threads` in `sharetest`, which fails with the old kernel) |
+| ended while one of its threads slept in `read` on an empty pipe (since it has a sound server) | `exit_group` did not wake it, killed it after two seconds, and the shell said `Killed` although Firefox had ended properly (test in `threadtest`, which fails with the old kernel) |
+| many calls of `mmap` | 3.4 ms each: `find_free` walked through the page tables for every single page; it goes through neighbouring entries of one table now |
+
+**Known faults, not cleared up:**
+
+- The player of Wikimedia Commons plays its film without sound: Firefox does not open a stream there. The same file on a page of our own has sound.
+- Once in about 80 starts of the machine a program was killed at its start (`EC=0x24`, `FAR=0x6474e551`, `ELR=0x409174`, process 14), and no login prompt came. The address is the number of a program header (`PT_GNU_STACK`), so a pointer in the C library's start code was wrong. It did not happen again in 57 starts with the same kernel and 12 with the older one; whether the older one has the fault is not known.
+
+**Tests** with this state: `share`, `libc`, `shell` and `window_test.py` passed. The card image with Firefox (`make sd-pi.img DISK=firefox.img`, 1 GByte) boots to the login on qemu's `raspi4b`; Firefox did not finish loading there, because that machine is emulated and slow. `make pcheck` was not run.

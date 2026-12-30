@@ -282,3 +282,4 @@ libc/ipctest.c
 libc/bigtest.c
 libc/sharetest.c
 libc/jstest.js
+firefox.img

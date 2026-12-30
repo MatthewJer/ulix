@@ -431,6 +431,7 @@ The second part is the longer one, because each of its checks stands for a way t
 // pages of files are shared between processes. usage: sharetest DIRECTORY ("sharetest hold": wait until the standard input ends; for the test with exec)
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -586,6 +587,29 @@ static void changes (const char *dir) {
   unlink (other);
 }
 
+// two threads of one program map different parts of the file: reading them from the disk takes time, and they must not get the same addresses meanwhile
+static void *map_part (void *first) {
+  long p = *(long *) first, bad = 0;
+  int fd = open (name, O_RDONLY);
+  for (int i = 0; i < 12; i++) {
+    char *m = mmap (0, BIG / 4, PROT_READ, MAP_PRIVATE, fd, p * PAGE), *own = mmap (0, BIG / 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED || own == MAP_FAILED) { bad++;  continue; }
+    memset (own, 'x', BIG / 4);
+    for (long k = 0; k < BIG / 4 / PAGE; k++) bad += m[k * PAGE + 9] != letter (p + k, 1);
+    munmap (own, BIG / 4);  munmap (m, BIG / 4);
+  }
+  close (fd);
+  return (void *) bad;
+}
+static void threads (void) {
+  pthread_t t[2];
+  long first[2] = { 0, BIG / 2 / PAGE };
+  void *bad[2];
+  for (int i = 0; i < 2; i++) pthread_create (&t[i], 0, map_part, &first[i]);
+  for (int i = 0; i < 2; i++) pthread_join (t[i], &bad[i]);
+  check (!bad[0] && !bad[1], "threads: two that map files at the same time get different addresses");
+}
+
 // one process writes the file again and again while three map it. When the writer is done a new mapping must have what the file has
 static void race (void) {
   enum { PAGES = 16, ROUNDS = 25 };
@@ -635,6 +659,7 @@ int main (int argc, char **argv) {
   close (fd);
   memory ();
   programs (argv[0]);
+  threads ();
   privacy ();
   changes (argv[1]);
   race ();

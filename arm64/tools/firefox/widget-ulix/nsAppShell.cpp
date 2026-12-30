@@ -13,12 +13,14 @@
 
 #include "HeadlessScreenHelper.h"
 #include "gfxPlatform.h"
+#include "mozilla/Hal.h"
 #include "mozilla/widget/ScreenManager.h"
 #include "nsXULAppAPI.h"
 
 using namespace mozilla::widget;
 
 nsresult nsAppShell::Init() {
+  mozilla::hal::Init();                                   // (a video keeps the screen awake; without the table for that Firefox ends here)
   if (pipe2(mPipe, O_CLOEXEC | O_NONBLOCK) != 0) return NS_ERROR_FAILURE;
   if (XRE_IsParentProcess()) {                            // (the processes for the web pages have no windows)
     if (gfxPlatform::IsHeadless()) {

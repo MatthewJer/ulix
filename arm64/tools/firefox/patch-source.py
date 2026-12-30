@@ -154,6 +154,15 @@ change(f, '  MOZ_Crash(aFilename, aLine, aReason);', '  fprintf(stderr, "Rust pa
 change('toolkit/components/prompts/src/CommonDialog.sys.mjs', '    commonDialogEl.setAttribute("windowtype", "prompt:" + this.args.promptType);\n',
        '    commonDialogEl.setAttribute("windowtype", "prompt:" + this.args.promptType);\n    if (Cc["@mozilla.org/gfx/info;1"].getService(Ci.nsIGfxInfo).isHeadless) {\n      console.error("message box:", this.args.title, "-", this.args.text);\n    }\n')
 
+# --- sound: cubeb_ulix.c talks to the mixer of Ulix --------------------------------------------------------------------------------------------------------
+f = 'media/libcubeb/src/cubeb.c'
+change(f, '#if defined(USE_OSS)\nint\n', '#if defined(USE_ULIX)\nint\nulix_init(cubeb ** context, char const * context_name);\n#endif\n#if defined(USE_OSS)\nint\n')
+change(f, '    init_oneshot,\n', '    init_oneshot,\n#if defined(USE_ULIX)\n    ulix_init,\n#endif\n')
+change('media/libcubeb/src/moz.build', "FINAL_LIBRARY = 'xul'\n", "if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'ulix':\n    SOURCES += ['cubeb_ulix.c']\n    DEFINES['USE_ULIX'] = True\n\nFINAL_LIBRARY = 'xul'\n")
+put('media/libcubeb/src/cubeb_ulix.c', open(os.path.join(HERE, 'cubeb_ulix.c')).read())
+for name in ('mixer.h', 'mixcore.h'):
+    put('media/libcubeb/src/' + name, open(os.path.join(HERE, '../../libc', name)).read())
+
 # --- settings ----------------------------------------------------------------------------------------------------------------------------------------------
 # Ulix has no memory that is writable and executable at once. The process of a web page asks for some by default (the main process does not).
 f = 'modules/libpref/init/all.js'
