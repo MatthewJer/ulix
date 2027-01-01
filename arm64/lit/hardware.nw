@@ -733,7 +733,8 @@ static void exc_handler_locked (struct frame *f, int kind) {
     else if (bt_irq && irq == (u32)bt_irq) bt_interrupt ();                   // the Bluetooth chip
     else if (audio_irq && irq == (u32)audio_irq) { if (book_scheduler_on) { audio_pwm_irq (); disk_woke_someone = 1; } }   // sound
     else if (blk_is_irq ((int)irq)) { if (book_scheduler_on) { hd_interrupt (); disk_woke_someone = 1; } else blk_irq_ack (); }   // the disk
-    else if (irq < 16) ;                    // software interrupt from another CPU: entering the kernel was the point
+    else if (irq == SGI_WAKE) { if (book_scheduler_on) smp_called (); }        // another CPU wants a signal delivered (see smp_run_deferred), or has work for us
+    else if (irq < 16) ;                    // another software interrupt: entering the kernel was the point
     else if (irq < 1020) printf ("spurious IRQ %u\n", irq);
     if (irq == IRQ_TIMER && book_scheduler_on) {
       arch_note_user_state (f, from_user);                           // DBG-HTTP (before the switch: where was the program when its time ran out?)
@@ -871,6 +872,7 @@ void bkl_set_depth (int d);
 u64  smp_counter_freq (void);
 u64  smp_heartbeat_of (int cpu);
 void smp_heartbeat (void);                 // a timer interrupt of this CPU was handled
+void smp_called (void);                    // another CPU has work for this one (SGI_WAKE)
 void smp_note_entry (u64 elr, u64 lr, int kind);   // where the exception came from
 void smp_backtrace (void);
 void smp_dump (const char *why);           // every CPU: heartbeat, who holds the lock, where it came in
@@ -907,9 +909,9 @@ The complete file is put together from these parts:
 
 <<smp.c: smp_unmark>>
 
-<<smp.c: scheduler>>
-
 <<smp.c: smp_running_elsewhere>>
+
+<<smp.c: scheduler>>
 
 <<smp.c: deferred_sig>>
 
@@ -956,6 +958,7 @@ struct percpu {
   volatile u64 entry_elr, entry_lr;        // where the exception that brought it into the kernel came from
   volatile u32 entry_kind;
   volatile int waiting;                    // it spins for the lock
+  volatile int called;                     // it was idle and another CPU has sent it an interrupt: there is work
 };
 static struct percpu pc[MAX_CPUS];
 static int ncpus_online = 1;
@@ -1143,9 +1146,79 @@ static void smp_mark_others (void) {
 @
 ulix-port.o defines the book's scheduler as [[book_scheduler]] (renamed by the Makefile); all calls land here
 
+\paragraph{Who has slept goes first.} Round robin treats all threads the same: a thread that wakes up waits until every thread that calculates has had its 10~ms.
+With six busy threads a sound arrived in pieces of 20~ms with holes of 140~ms between them, which is a loud noise, and a click of the mouse waited as long.
+A thread that sleeps most of the time needs the CPU only for a moment, so it gets it at once. Three small changes do that, and the book's scheduler stays as it is:
+\begin{itemize}
+\item [[deblock]] (wrapped like the scheduler) remembers the threads that were woken, in their order;
+\item before the book's scheduler chooses, the thread that ran until now goes to the end of the ready queue (so the front is the thread that has waited longest, wherever we are
+  in the queue), and the first woken thread goes to the front;
+\item after [[FAVOURS]] woken threads in a row one of the others gets its turn: threads that wake each other all the time cannot keep the others away for ever.
+\end{itemize}
+A CPU without work sleeps until its next timer tick, up to 10~ms. A woken thread should not wait for that: [[deblock]] sends an interrupt to a CPU that is idle.
+If there is none, it interrupts a CPU whose thread \emph{calculates}, that is, a thread that has used up its last 10~ms without going to sleep. One sound of Firefox passes through a dozen
+threads before it is heard; a wait of up to 10~ms at each of them is too much.
+
 <<smp.c: scheduler>>=
+#define FAVOURS 8
+static thread_id woken[MAX_THREADS];                     // a ring: the threads that were woken and have not had their turn
+static unsigned woken_in, woken_out;
+static unsigned char is_woken[MAX_THREADS];              // 1: the thread is in the ring (at most once, so the ring is never too small)
+static unsigned char calculates[MAX_THREADS];            // 1: the thread has used up its time slice and has not slept since
+static int favours;                                      // woken threads that were preferred, one after the other
+extern void book_deblock (thread_id t, blocked_queue *q);
+
+static void call_a_cpu (void) {                          // there is work: for a CPU that is idle, or else for one that calculates
+  int me = smp_cpu (), best = -1;
+  for (int c = 0; c < MAX_CPUS; c++) {
+    if (c == me || !pc[c].online || pc[c].in_kernel || pc[c].called) continue;
+    if (pc[c].cur_task == 1) { best = c;  break; }
+    if (calculates[pc[c].cur_task]) best = c;
+  }
+  if (best < 0) return;
+  pc[best].called = 1;                                   // (until it has chosen a thread)
+  gic_send_sgi (best, SGI_WAKE);
+}
+
+void smp_called (void) { if (pc[smp_cpu ()].called) scheduler (0, SCHED_SRC_TIMER); }        // from the interrupt SGI_WAKE
+
+void deblock (thread_id t, blocked_queue *q) {
+  book_deblock (t, q);
+  if (!is_woken[t]) { is_woken[t] = 1;  woken[woken_in++ % MAX_THREADS] = t; }
+  calculates[t] = 0;
+  if (ncpus_online > 1) call_a_cpu ();
+}
+
+static void to_front (thread_id t) {                     // of the ready queue: behind thread 1, which is always the first
+  remove_from_ready_queue (t);
+  thread_id next = thread_table[1].next;
+  thread_table[t].prev = 1;  thread_table[t].next = next;
+  thread_table[1].next = t;  thread_table[next].prev = t;           // (the end of the queue is entry 0, whose prev is the last thread)
+}
+
+static void prefer_woken (void) {
+  if (current_task > 1 && thread_table[current_task].state == TSTATE_READY) {
+    remove_from_ready_queue (current_task);
+    add_to_ready_queue (current_task);
+  }
+  if (favours >= FAVOURS) { favours = 0;  return; }
+  while (woken_out != woken_in) {
+    thread_id t = woken[woken_out++ % MAX_THREADS];
+    is_woken[t] = 0;
+    if (t > 1 && t != current_task && thread_table[t].used && thread_table[t].state == TSTATE_READY && !smp_running_elsewhere (t)) {
+      to_front (t);
+      favours++;
+      return;
+    }
+  }
+  favours = 0;
+}
+
 void scheduler (context_t *r, int source) {
+  if (source == SCHED_SRC_TIMER && !pc[smp_cpu ()].called) calculates[current_task] = 1;
+  pc[smp_cpu ()].called = 0;
   if (ncpus_online > 1) smp_mark_others ();
+  if (scheduler_is_active) prefer_woken ();
   book_scheduler (r, source);                // (if it switches threads, arch_context_switch unmarks before the switch)
   smp_unmark ();
 }

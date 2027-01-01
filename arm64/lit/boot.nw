@@ -882,6 +882,8 @@ void kmain (void) {
             plat.ncpus, plat.gic_version, plat.nvirtio);
   else
     printf ("No device tree: using the defaults of the qemu virt machine\n");
+  extern void cpu_full_speed (void);
+  cpu_full_speed ();                               // a Raspberry Pi starts with 600 MHz (mbox.c)
   irq_init ();
 #ifdef CONSOLE_MODE
   console_main ();

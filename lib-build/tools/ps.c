@@ -1,7 +1,9 @@
 #include "../ulixlib.h"
 #define return exit(0)
 
-char *state_names[12] = { "---", "READY", "---", "FORK", "EXIT", "WAIT4", "ZOMBIE", "W_KEY", "W_FLP", "W_LCK", "STOP", "W_IDE" };
+char *state_names[16] = { "---", "READY", "---", "FORK", "EXIT", "WAIT4", "ZOMBIE", "W_KEY", "W_FLP", "W_LCK", "STOP", "W_IDE",
+                          "W_SER", "W_PIPE", "W_NET", "W_FUTX" };      // the last four: only the ARM64 port (serial disk, pipe or sound, network, futex or time)
+#define STATE(n) ((n) < 16 ? state_names[n] : "?")
 
 short tcount[1024] = { 0 };
 short showall;
@@ -32,9 +34,9 @@ int main (int argc, char* argv[]) {
       else
         plus = ' ';  // process does not have threads
       if (showall)
-        printf ("%4d%c %4d %4d %4d %4d tty%d %-6s %-15s %-23s\n", t.pid, plus, t.tid, t.ppid, t.uid, t.gid, t.terminal, state_names[t.state], t.cwd, t.cmdline);
+        printf ("%4d%c %4d %4d %4d %4d tty%d %-6s %-15s %-23s\n", t.pid, plus, t.tid, t.ppid, t.uid, t.gid, t.terminal, STATE (t.state), t.cwd, t.cmdline);
       else
-        printf ("%4d%c %4d %4d %4d tty%d %-6s %-15s %-28s\n", t.pid, plus, t.ppid, t.uid, t.gid, t.terminal, state_names[t.state], t.cwd, t.cmdline);
+        printf ("%4d%c %4d %4d %4d tty%d %-6s %-15s %-28s\n", t.pid, plus, t.ppid, t.uid, t.gid, t.terminal, STATE (t.state), t.cwd, t.cmdline);
     }
   }
   return;

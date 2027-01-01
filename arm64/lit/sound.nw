@@ -66,6 +66,10 @@ A driver has three functions: [[start]] the output at a rate, [[stop]] it, and (
 calls [[audio_period]] whenever it wants the next period. When several periods in a row were empty, everything has been played and the
 output is stopped.
 
+\paragraph{A program that is too slow.} If the frames come more slowly than the hardware plays them, the ring is empty again and again. Playing each little piece as soon as it is there
+makes a hole in every period, 47 of them in a second, and that is no longer music with gaps but a loud buzz. So after a hole the device \emph{collects}: it plays silence until four periods are
+waiting (85~ms). The gaps are longer then, but there are few of them, and what is between them sounds right.
+
 There are two kinds of output. The \emph{board} output is fixed: the PWM driver of the Pi, or the null driver where there is no PWM.
 A \emph{USB} output comes and goes (chapter~\ref{ch:usb}, section~\ref{src:usbaudio.c}). Each sound picks its output when it starts: the USB device
 if one is plugged in, else the board. A device that is pulled out during a sound calls [[audio_driver_gone]], and the rest of the sound goes to
@@ -133,6 +137,10 @@ static const struct audio_driver *drv;     // the output of the sound that plays
 static struct audio_stat st = { 48000, 0, 0, 0, 0 };
 static int quiet_periods;                  // periods in a row without any frame
 static int ticks_since_write, ticks_since_period;
+static int collecting;                     // the sound was interrupted: silence until enough frames are waiting
+#define COLLECT    (4 * AUDIO_PERIOD)      // enough to begin, and to go on after an interruption
+#define PLAYED_OUT 5                       // so many quiet periods: the last sound has left the buffers of every driver
+#define HDMI_HOLD  235                     // HDMI goes on with silence for 5 seconds: many monitors need a second or two after each start
 static int broken;                         // the hardware stopped asking for data
 static unsigned char carry[4];             // a write may end in the middle of a frame
 static int ncarry;
@@ -173,7 +181,7 @@ static void start (void) {
   if (!want) want = board;
   if (want != drv) { drv = want;  printf ("audio: driver %s\n", drv->name); }
   st.output = drv->kind;
-  quiet_periods = 0;  ticks_since_period = 0;
+  quiet_periods = 0;  ticks_since_period = 0;  collecting = 0;
   st.running = 1;
   printf ("audio: start, %u Hz, %u frames waiting\n", st.rate, ring_count (&ring));
   int failed = drv->start (st.rate) != 0;
@@ -194,13 +202,20 @@ static void stop (void) {
 }
 
 int audio_period (unsigned int *frames) {
-  unsigned real = ring_get (&ring, frames, AUDIO_PERIOD);
   ticks_since_period = 0;
+  if (ring_count (&ring) >= COLLECT || ticks_since_write >= 5) collecting = 0;     // enough, or the program sends no more: this is the rest
+  if (collecting && ring_count (&ring) > 0) {
+    for (int i = 0; i < AUDIO_PERIOD; i++) frames[i] = 0;
+    return 1;
+  }
+  unsigned real = ring_get (&ring, frames, AUDIO_PERIOD);
   st.played += real;
   if (real == 0) quiet_periods++;
   else { quiet_periods = 0;  if (real < AUDIO_PERIOD) st.underruns++; }
   if (real) pipe_wake ();                  // there is room again
-  if (quiet_periods > 4) { stop ();  return 0; }          // more than the buffers of any driver: all has been heard
+  if (real < AUDIO_PERIOD) collecting = 1;
+  if (quiet_periods == PLAYED_OUT) pipe_wake ();         // more than the buffers of any driver: all has been heard (audio_idle)
+  if (quiet_periods >= (drv->kind == OUTPUT_HDMI ? HDMI_HOLD : PLAYED_OUT)) { stop ();  return 0; }
   return 1;
 }
 
@@ -217,14 +232,15 @@ int audio_write (const void *buf, int n) {
     }
     ring_put (&ring, f, k);
   }
-  if (!st.running && ring_count (&ring) >= 4 * AUDIO_PERIOD) start ();
+  if (!st.running && ring_count (&ring) >= COLLECT) start ();
   return done;
 }
 
 void audio_tick (void) {
   if (!drv) return;
+  ticks_since_write++;
   if (!st.running) {
-    if (ring_count (&ring) > 0 && ++ticks_since_write >= 5) start ();
+    if (ring_count (&ring) > 0 && ticks_since_write >= 5) start ();
     return;
   }
   if (drv == &null_driver) { null_tick ();  return; }
@@ -238,8 +254,11 @@ void audio_tick (void) {
 
 void audio_pwm_irq (void) { if (drv && drv->irq) drv->irq (); }       // (the name is older than the HDMI driver)
 
-int audio_idle (void) { return !st.running && ring_count (&ring) == 0; }
-void audio_set_rate (int rate) { st.rate = rate;  usbaudio_set_rate (rate); }
+int audio_idle (void) { return ring_count (&ring) == 0 && (!st.running || quiet_periods >= PLAYED_OUT); }
+void audio_set_rate (int rate) {
+  if (st.running && rate != st.rate) stop ();                 // (HDMI, which still sends silence with the old rate)
+  st.rate = rate;  usbaudio_set_rate (rate);
+}
 int audio_get_rate (void) { return st.rate; }
 
 void audio_driver_gone (const struct audio_driver *d) {       // from the USB thread: the device of the sound is no more

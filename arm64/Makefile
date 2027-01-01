@@ -9,7 +9,12 @@ CROSS ?= aarch64-elf-
 CC    = $(CROSS)gcc
 LD    = $(CROSS)ld
 OBJCOPY = $(CROSS)objcopy
-CFLAGS = -I$(GENDIR) -mno-outline-atomics -O0 -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
+# The kernel is optimised: without it every copy and every system call takes several times as long. The options after -O2 keep promises that the code of the
+# kernel relies on: pointers of different types may name the same bytes, numbers wrap around, address 0 is an address, loops are not turned into calls of
+# memcpy (which would call itself), and every function has a frame for the backtraces. No auto-inc-dec: a register of a device must not be accessed with "and add 4 to the
+# address", which a virtual machine on a Mac cannot emulate. make OPT=-O0 builds a kernel that is easy to follow in a debugger.
+OPT = -O2 -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -fno-tree-loop-distribute-patterns -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-auto-inc-dec
+CFLAGS = -I$(GENDIR) -mno-outline-atomics $(OPT) -g -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -std=c99 -Wall
 
 # the programs linked with musl besides /muslhello64: they live in the directory /musl of the disk (see lit/libc.nw)
 MUSL_NAMES = ipctest bigtest sharetest cat ls filetest readtest fdtest threadtest sockettest localetest sockext chantest cxxtest cxxtest2 libctest resolvtest stress winsize evtest fbdemo fbbench play unixtest mixd mixctl mixtest wifisetup wifid btsetup btd shmtest gktest ptypool winsrv startx winterm ffneeds
@@ -258,7 +263,7 @@ $(GENFILES): ../ulix-book.nw ulix-arm64.nw Makefile $(GENDIR)/pfd-$(PORT_PFD).st
 $(GENDIR)/ulix-port.c $(GENDIR)/ulix-api.h: $(GENFILES) port.manifest tools/port.py Makefile
 	python3 tools/port.py $(GENDIR) port.manifest $(GENDIR)/ulix-port.c
 	# several CPUs (smp.c): the book's scheduler () and u_kill () are wrapped; the wrappers have the book's names
-	sed -i.bak -e 's/^void scheduler (context_t \*r, int source) {/void book_scheduler (context_t *r, int source) {/' \
+	sed -i.bak -e 's/^void scheduler (context_t \*r, int source) {/void book_scheduler (context_t *r, int source) {/' -e 's/^void deblock (thread_id t, blocked_queue \*q) {/void book_deblock (thread_id t, blocked_queue *q) {/' \
 	           -e 's/^int u_kill (int pid, int signo) {/int book_u_kill (int pid, int signo) {/' -e 's/^void mutex_lock (lock lockvar) {/void book_mutex_lock (lock lockvar) {/' \
 	           -e 's/^int u_read (int fd, void \*buf, int nbyte) {/int book_u_read (int fd, void *buf, int nbyte) {/' -e 's/^int u_write (int fd, void \*buf, int nbyte) {/int book_u_write (int fd, void *buf, int nbyte) {/' \
 	           -e 's/^int u_close (int fd) {/int book_u_close (int fd) {/' -e 's/^int u_reopen (int fd) {/int book_u_reopen (int fd) {/' -e 's/^int u_open (char \*path, int oflag, int open_link) {/int book_u_open (char *path, int oflag, int open_link) {/' \
@@ -266,10 +271,10 @@ $(GENDIR)/ulix-port.c $(GENDIR)/ulix-api.h: $(GENFILES) port.manifest tools/port
 	           -e 's/^int u_stat (const char \*path, struct stat \*buf) {/int book_u_stat (const char *path, struct stat *buf) {/' -e 's/^int u_unlink (const char \*path) {/int book_u_unlink (const char *path) {/' -e 's/^int u_rmdir (const char \*path) {/int book_u_rmdir (const char *path) {/' -e 's/^int u_chdir (const char \*path) {/int book_u_chdir (const char *path) {/' \
 	           -e 's/^int u_link (const char \*path, const char \*path2) {/int book_u_link (const char *path, const char *path2) {/' -e 's/^int u_symlink (const char \*path, const char \*path2) {/int book_u_symlink (const char *path, const char *path2) {/' -e 's/^int u_ftruncate (int fd, int length) {/int book_u_ftruncate (int fd, int length) {/' -e 's/^int u_mkdir (const char \*path, int mode) {/int book_u_mkdir (const char *path, int mode) {/' \
 	           -e 's/^int u_getdent (const char \*path, int index, struct dir_entry \*buf) {/int book_u_getdent (const char *path, int index, struct dir_entry *buf) {/' -e 's/^int u_readlink (char \*path, char \*restrict buf, size_t bufsize) {/int book_u_readlink (char *path, char *restrict buf, size_t bufsize) {/' -e 's/^int u_chown (const char \*path, short owner, short group) {/int book_u_chown (const char *path, short owner, short group) {/' -e 's/^int u_chmod (const char \*path, word mode) {/int book_u_chmod (const char *path, word mode) {/' -e 's/^int mx_pathname_to_ino (int device, const char \*path) {/int book_mx_pathname_to_ino (int device, const char *path) {/' $(GENDIR)/ulix-port.c && rm $(GENDIR)/ulix-port.c.bak   # DBG-HTTP: readblock and mx_pathname_to_ino are timed in dbg_http.c (only with debug=http)
-	grep -q 'book_scheduler (context_t' $(GENDIR)/ulix-port.c && grep -q 'book_u_kill (int' $(GENDIR)/ulix-port.c && grep -q 'book_mutex_lock (lock' $(GENDIR)/ulix-port.c && grep -q 'book_u_read (int' $(GENDIR)/ulix-port.c && grep -q 'book_u_write (int' $(GENDIR)/ulix-port.c && grep -q 'book_u_close (int' $(GENDIR)/ulix-port.c && grep -q 'book_u_reopen (int' $(GENDIR)/ulix-port.c && grep -q 'book_u_open (char' $(GENDIR)/ulix-port.c && grep -q 'book_u_mkdir (const' $(GENDIR)/ulix-port.c && grep -q 'book_u_stat (const' $(GENDIR)/ulix-port.c && grep -q 'book_u_chmod (const' $(GENDIR)/ulix-port.c
+	grep -q 'book_scheduler (context_t' $(GENDIR)/ulix-port.c && grep -q 'book_deblock (thread_id' $(GENDIR)/ulix-port.c && grep -q 'book_u_kill (int' $(GENDIR)/ulix-port.c && grep -q 'book_mutex_lock (lock' $(GENDIR)/ulix-port.c && grep -q 'book_u_read (int' $(GENDIR)/ulix-port.c && grep -q 'book_u_write (int' $(GENDIR)/ulix-port.c && grep -q 'book_u_close (int' $(GENDIR)/ulix-port.c && grep -q 'book_u_reopen (int' $(GENDIR)/ulix-port.c && grep -q 'book_u_open (char' $(GENDIR)/ulix-port.c && grep -q 'book_u_mkdir (const' $(GENDIR)/ulix-port.c && grep -q 'book_u_stat (const' $(GENDIR)/ulix-port.c && grep -q 'book_u_chmod (const' $(GENDIR)/ulix-port.c
 	python3 tools/fatpatch.py $(GENDIR)/ulix-port.c        # the FS_FAT cases of the book's file system layer (chapter "Mounting")
 
-BOOKFLAGS = -mno-outline-atomics -std=gnu99 -O0 -g -ffreestanding -nostdlib -nostdinc -fno-builtin -fno-stack-protector \
+BOOKFLAGS = -mno-outline-atomics -std=gnu99 $(OPT) -g -ffreestanding -nostdlib -nostdinc -fno-builtin -fno-stack-protector \
             -mgeneral-regs-only -Wall -Wno-unused -Wno-pointer-sign -I$(GENDIR)
 
 ulix-port.o: $(GENDIR)/ulix-port.c

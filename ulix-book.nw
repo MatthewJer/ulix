@@ -25001,7 +25001,7 @@ int dev_getdent (const char *path, int index, struct dir_entry *buf);
 <<function implementations>>=
 int dev_stat (const char *path, struct stat *buf) {
   int devices[] = { -1, 0, 0, DEV_FD0, DEV_FD1, DEV_HDA, DEV_HDB, DEV_KMEM };
-  int dev_inode;
+  int dev_inode = -1;                                  // -1: not found
 
   for (int i = 0;  i < 7;  i++) {                      // get the inode number
     if (strequal (path+1, dev_directory[i].name)) {

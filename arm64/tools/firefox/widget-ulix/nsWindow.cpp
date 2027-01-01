@@ -136,7 +136,7 @@ void nsWindow::OpenWindow() {
   LayoutDeviceIntPoint at = popup ? mBounds.TopLeft() : LayoutDeviceIntPoint(WP_AUTO, WP_AUTO);
   {
     std::lock_guard<std::mutex> hold(sLock);
-    mWin = win_create(popup ? WP_K_POPUP : WP_K_NORMAL, at.x, at.y, std::max(mBounds.width, 1), std::max(mBounds.height, 1), "Firefox");
+    mWin = win_create(popup ? WP_K_POPUP : WP_K_NORMAL, at.x, at.y, std::max(mBounds.width, 1), std::max(mBounds.height, 1), "Nightly");     // (the name of builds that are not Mozilla's: "Firefox" is a trademark)
     if (!mWin) return;
     mWin->user = this;
     mCopied = 0;

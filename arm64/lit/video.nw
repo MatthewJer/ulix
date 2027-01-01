@@ -63,6 +63,26 @@ int mbox_property (u32 *buf) {                       // buf: 16-byte aligned, bu
   return -1;
 }
 @
+
+\paragraph{Full speed.} The firmware starts the kernel with the ARM cores at their lowest speed, 600~MHz, and expects the operating system to ask for more when there is work.
+Linux does that all the time; we ask once, for the highest speed, right after the start. A core with nothing to do sleeps in [[wfi]] anyway. The firmware watches the
+temperature itself and slows the cores down when the chip gets too hot.
+
+<<mbox.c>>=
+static u32 clock_tag (u32 tag, u32 clock, u32 hz) {       // a tag about a clock: returns the rate in the answer, 0: no answer
+  static u32 msg[9] __attribute__ ((aligned (64)));
+  int n = tag == 0x00038002 ? 3 : 2;                      // (setting a rate has a third value, "do not touch the turbo setting": 0)
+  msg[0] = 4 * (6 + n);  msg[2] = tag;  msg[3] = 4 * n;  msg[4] = 0;  msg[5] = clock;  msg[6] = hz;  msg[7] = 0;  msg[8] = 0;
+  return mbox_property (msg) < 0 ? 0 : msg[6];
+}
+
+void cpu_full_speed (void) {
+  if (!plat.mbox) return;
+  u32 before = clock_tag (0x00030002, 3, 0), max = clock_tag (0x00030004, 3, 0);      // clock 3: the ARM cores
+  if (max) clock_tag (0x00038002, 3, max);
+  printf ("CPU clock: %u MHz at the start, %u MHz now (highest: %u)\n", before / 1000000, clock_tag (0x00030002, 3, 0) / 1000000, max / 1000000);
+}
+@
 \section{A screen for qemu's \texttt{virt}: \texttt{ramfb} (see \texttt{ramfb.c})}
 \label{src:ramfb.c}
 

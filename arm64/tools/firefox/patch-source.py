@@ -173,8 +173,13 @@ change(f, '        this._maybeReloadEngines(changeReason).catch(console.error);\
 # Ulix has no memory that is writable and executable at once. The process of a web page asks for some by default (the main process does not).
 # Firefox keeps three processes ready for the next web pages. It means to keep only one on a computer with 4 GByte or less, but the product 4096 * 1024 * 1024 does not fit
 # into its 32 bits, so that never happens. One is enough: when a page takes it, the next one is started.
+# Films and sound are decoded in the process of the page. Firefox has two more processes for that, so that a mistake in a decoder is locked in the sandbox of its process;
+# there is no sandbox here. Every 20 ms of sound went to such a process and back, and on a busy machine half of them came too late.
+# One second of sound is kept ready instead of 0.2 (Firefox does the same on Macs with an ARM processor).
 f = 'modules/libpref/init/all.js'
-texts[f] = open(os.path.join(ORIG, f)).read() + '\n#ifdef MOZ_WIDGET_ULIX\npref("javascript.options.content_process_write_protect_code", true);\npref("dom.ipc.processPrelaunch.fission.number", 1);\n#endif\n'
+texts[f] = open(os.path.join(ORIG, f)).read() + '\n#ifdef MOZ_WIDGET_ULIX\npref("javascript.options.content_process_write_protect_code", true);\npref("dom.ipc.processPrelaunch.fission.number", 1);\n' \
+    'pref("media.rdd-process.enabled", false);\npref("media.utility-process.enabled", false);\npref("media.allow-audio-non-utility", true);\n' \
+    'pref("media.audio.audiosink.threshold_ms", "1000.0");\n#endif\n'
 
 for name, text in texts.items():
     put(name, text)

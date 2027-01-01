@@ -2019,6 +2019,8 @@ qemu has no V3D, and its device tree of the Pi has no node for one. So on a Rasp
 3. a triangle drawn by the GPU, with OpenGL or with Vulkan;
 4. the speed, and whether the memory is enough on 1 GByte.
 
+**First results from the board** (Pi 4B with 1 GByte): `/musl/cube vk` turns, so power, page table, jobs and shaders work. `/musl/cube gl` shows its first picture, a square, and never another one. In qemu the same program runs with the model of the GPU, and with softpipe the cube turns in its window; so the fault is between OpenGL and the real GPU, from the second picture on. Not found yet (#178).
+
 Order on the board: `/musl/v3dtest`, `/musl/gltest clear`, `/musl/gltest`, `/musl/vktest`, `/musl/vktest screen`, `/musl/cube gl`, `/musl/cube vk` (the last two in windows, after `startx`).
 
 For the PSP emulator later: the Vulkan backend is prepared (standard functions, `VK_KHR_display`, swapchain). Not there: a port of SDL or of PPSSPP itself, MSAA was not tried, and compute shaders and the texture unit were never run by the model.
@@ -2066,7 +2068,7 @@ If a device is refused, the message of `btsetup` and the lines of `btsetup -i` (
 
 ## 97. Towards Firefox (branch `m5-bluetooth`; chapters `lit/firefox.nw`, `lit/film.nw`, `lit/links.nw`; milestone M9)
 
-The goal is the full Firefox, with add-ons and films from YouTube. **In qemu it runs in a window, with pages, films and sound from the internet. Add-ons have not been tried, YouTube asks for a login, and nothing of it has run on a Pi.** This section says what was missing, in the order in which it is needed, and what exists now.
+The goal is the full Firefox, with add-ons and films from YouTube. **In qemu it runs in a window, with pages, films and sound from the internet. Add-ons have not been tried and YouTube asks for a login. On the Pi 4B it starts and shows a video, but slowly and with noise instead of sound (97.11, #177).** This section says what was missing, in the order in which it is needed, and what exists now.
 
 ### 97.1 What Firefox needs
 
@@ -2296,3 +2298,29 @@ What is left is mostly Firefox's own data, which no file has. For a board with 1
 **Tests** with this state: `window_test.py`, `libc`, `share`, `files`, `bigfile`, the stress test and the kernel tests with 64 and 128 MByte passed, the disks were clean. One of four runs with 128 MByte failed in `sigtest` ("the handler ran several times"): the parent sends its 30 signals without waiting for the child, and on a slowed-down computer the child may not run in between often enough. `make pcheck` was not run.
 
 The card image with Firefox boots to the login on qemu's `raspi4b`; `firefox --version` and `sharetest` pass there. A video of 560x320 with sound plays on a machine with 1 GByte, about 500 MByte stay free. Its speed could not be judged: the Mac was busy with other work, and the film ran much too slowly with the old and the new kernel alike.
+
+### 97.11 The first run on the board: noise instead of sound, and slow
+
+On the Raspberry Pi 4B with 1 GByte a video in Firefox was slow, its sound was noise, and about 90 % of the memory was in use. The noise could be repeated in qemu: `load.html`, a page with a video and six scripts that calculate without end, on two processors. The recording had 20 ms of sound, then a hole of 140 ms or more, all the time.
+
+| found | now |
+| --- | --- |
+| the firmware starts a Pi 4 with 600 MHz (known, not read on our board yet), and nobody asked it for more | `cpu_full_speed ()` (`mbox.c`) asks once for the highest speed; `CPU clock: ...` in the boot messages tells what came of it |
+| a thread that woke up waited behind every thread that calculates, 10 ms for each | woken threads go first, at most 8 in a row, and may interrupt a thread that calculates (`smp.c`; the book's scheduler is unchanged) |
+| a processor without work noticed new work at its next timer tick | it gets an interrupt |
+| the whole kernel was compiled with `-O0` | `-O2`, with options that keep the promises its code relies on (`OPT` in the Makefile; `make OPT=-O0` for the debugger) |
+| Firefox sent each 20 ms of sound to another process for decoding, and the film to a third one. These processes exist for the sandbox, which Ulix does not have | decoded in the process of the page; one second of sound is kept ready instead of 0.2 |
+| a program that is too slow for `/dev/audio` made a hole in every period of 21 ms: a buzz | after a hole the device collects 85 ms first |
+| HDMI was switched off after 0.1 s of silence and on again for the next sound; many monitors need a second or two each time | it sends silence for 5 s before it stops |
+| `ps` knew 12 of the 16 states of a thread, printed `(null)` and once crashed | all 16 |
+
+| the page with six scripts, two processors, 28 s | before | now |
+| --- | --- | --- |
+| pictures of the video shown | 24 | more than 440 |
+| silence in the recording | holes of about half a second in every second | 2.5 and 6.5 % (two runs) |
+
+Without the scripts the video plays in real time, without a gap in the sound. The memory did not become less: the two processes were small.
+
+**Firefox and the GPU.** Firefox still draws and decodes everything with the processor. WebRender, its drawing engine, needs OpenGL ES 3.0 or OpenGL 3.1, which Mesa's V3D driver offers. Missing is a "GL context provider" for Ulix in Firefox (our Mesa has neither EGL nor GLX, but OSMesa with the V3D driver, section 95), and the way of the finished picture into the window without too many copies. Before that somebody has to see that the V3D driver works on the board at all (section 95.6). The video decoder of the chip is a separate task.
+
+**Tests** with this state: the kernel tests (64 and 128 MByte), `libc`, `share`, `stress`, `files`, `bigfile`, `shell`, `socket`, `mixer`, `pty`, `daemon`, `audio`, `usbaudio`, `gui`, `desktop`, `winterm`, `usb_hotplug` and `window_test.py` passed; the card image boots on qemu's `raspi4b`. In the background class of macOS, with the Mac busy, `files`, `audio`, `usbaudio`, `gui` and `desktop` failed first; they passed when repeated (`files` in the same class, the others without the throttle). `make pcheck` was not run. qemu has neither HDMI sound nor a clock that changes: whether the noise is gone and how fast it is now, only the board can tell.
